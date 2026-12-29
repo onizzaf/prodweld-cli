@@ -1,0 +1,199 @@
+{
+  "schemaVersion": "1.0.0",
+  "updatedAt": "2026-12-27T00:00:00Z",
+  "sources": [
+    {
+      "name": "MDN Web Docs — Content-Security-Policy",
+      "url": "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Security-Policy"
+    },
+    {
+      "name": "MDN Web Docs — Deprecated and obsolete features",
+      "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Deprecated_and_obsolete_features"
+    },
+    {
+      "name": "MDN Web Docs — Permissions-Policy",
+      "url": "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Permissions-Policy"
+    },
+    {
+      "name": "WICG / W3C Permissions Policy Specification",
+      "url": "https://w3c.github.io/webappsec-permissions-policy/"
+    }
+  ],
+  "permissionsPolicyDirectives": [
+    {
+      "token": "ambient-light-sensor",
+      "severity": "P1",
+      "reason": "Deprecated sensor policy token removed or restricted across modern Chromium/Web specs and emits browser console warnings.",
+      "replacement": "Remove ambient-light-sensor from Permissions-Policy unless explicitly required by a supported origin trial."
+    },
+    {
+      "token": "attribution-reporting",
+      "severity": "P2",
+      "reason": "Legacy Privacy Sandbox attribution policy token deprecated or superseded across browser implementations.",
+      "replacement": "Remove unused attribution-reporting directives from Permissions-Policy."
+    },
+    {
+      "token": "battery",
+      "severity": "P2",
+      "reason": "Battery Status API policy token is deprecated in most browsers due to fingerprinting concerns.",
+      "replacement": "Remove battery from Permissions-Policy."
+    },
+    {
+      "token": "browsing-topics",
+      "severity": "P1",
+      "reason": "Topics API policy token is deprecated/unsupported across non-Chromium engines and sunsetting Privacy Sandbox deployments.",
+      "replacement": "Remove browsing-topics from Permissions-Policy."
+    },
+    {
+      "token": "conversion-measurement",
+      "severity": "P1",
+      "reason": "Obsolete Conversion Measurement API token removed from browsers.",
+      "replacement": "Remove conversion-measurement from Permissions-Policy."
+    },
+    {
+      "token": "document-domain",
+      "severity": "P1",
+      "reason": "document-domain Permissions-Policy directive is deprecated alongside the document.domain setter.",
+      "replacement": "Remove document-domain from Permissions-Policy and use postMessage() / Origin-Agent-Cluster instead."
+    },
+    {
+      "token": "execution-while-not-rendered",
+      "severity": "P2",
+      "reason": "Non-standard Page Lifecycle Permissions-Policy directive is not standardized and triggers unrecognized-feature warnings.",
+      "replacement": "Remove execution-while-not-rendered from Permissions-Policy."
+    },
+    {
+      "token": "execution-while-out-of-viewport",
+      "severity": "P2",
+      "reason": "Non-standard Page Lifecycle Permissions-Policy directive is not standardized and triggers unrecognized-feature warnings.",
+      "replacement": "Remove execution-while-out-of-viewport from Permissions-Policy."
+    },
+    {
+      "token": "interest-cohort",
+      "severity": "P1",
+      "reason": "FLoC interest-cohort directive is obsolete and triggers unrecognized feature warnings in modern browsers.",
+      "replacement": "Remove interest-cohort=() from Permissions-Policy."
+    },
+    {
+      "token": "join-ad-interest-group",
+      "severity": "P2",
+      "reason": "Protected Audience / FLEDGE policy token triggers unrecognized-feature warnings outside specific Chromium versions.",
+      "replacement": "Remove join-ad-interest-group from Permissions-Policy."
+    },
+    {
+      "token": "run-ad-auction",
+      "severity": "P2",
+      "reason": "Protected Audience / FLEDGE policy token triggers unrecognized-feature warnings outside specific Chromium versions.",
+      "replacement": "Remove run-ad-auction from Permissions-Policy."
+    }
+  ],
+  "httpHeaders": [
+    {
+      "header": "expect-ct",
+      "severity": "P2",
+      "reason": "Expect-CT header is obsolete as Certificate Transparency is enforced universally by browsers.",
+      "replacement": "Remove Expect-CT from HTTP response headers."
+    },
+    {
+      "header": "feature-policy",
+      "severity": "P1",
+      "reason": "Feature-Policy header is deprecated and replaced by Permissions-Policy.",
+      "replacement": "Migrate Feature-Policy directives to Permissions-Policy."
+    },
+    {
+      "header": "pragma",
+      "severity": "P2",
+      "reason": "HTTP Pragma header is an obsolete HTTP/1.0 cache directive with inconsistent behavior.",
+      "replacement": "Use Cache-Control (e.g. Cache-Control: no-store, no-cache) instead of Pragma."
+    },
+    {
+      "header": "public-key-pins",
+      "severity": "P1",
+      "reason": "HTTP Public Key Pinning (HPKP) is deprecated and removed from browsers due to high bricking risk.",
+      "replacement": "Remove Public-Key-Pins headers and rely on Certificate Transparency and CAA DNS records."
+    },
+    {
+      "header": "x-xss-protection",
+      "severity": "P2",
+      "reason": "X-XSS-Protection is deprecated and can introduce cross-site scripting vulnerabilities in legacy browsers.",
+      "replacement": "Remove X-XSS-Protection and enforce a strong Content-Security-Policy."
+    }
+  ],
+  "cspDirectives": [
+    {
+      "directive": "block-all-mixed-content",
+      "severity": "P2",
+      "reason": "CSP block-all-mixed-content is deprecated in favor of upgrade-insecure-requests and automatic HTTPS upgrading.",
+      "replacement": "Replace block-all-mixed-content with upgrade-insecure-requests."
+    },
+    {
+      "directive": "plugin-types",
+      "severity": "P2",
+      "reason": "CSP plugin-types is obsolete following the removal of NPAPI plugins across browsers.",
+      "replacement": "Remove plugin-types and set object-src 'none'."
+    },
+    {
+      "directive": "prefetch-src",
+      "severity": "P2",
+      "reason": "CSP prefetch-src was removed from the CSP Level 3 specification and is unsupported in modern browsers.",
+      "replacement": "Remove prefetch-src and use default-src or script-src/connect-src as appropriate."
+    },
+    {
+      "directive": "referrer",
+      "severity": "P1",
+      "reason": "CSP referrer directive is obsolete and ignored by modern browsers.",
+      "replacement": "Use the HTTP Referrer-Policy response header instead of CSP referrer."
+    },
+    {
+      "directive": "report-uri",
+      "requiresAbsent": "report-to",
+      "severity": "P2",
+      "reason": "CSP report-uri is deprecated unless paired with report-to or Reporting-Endpoints.",
+      "replacement": "Add Reporting-Endpoints and report-to alongside or in place of report-uri."
+    }
+  ],
+  "browserApis": [
+    {
+      "id": "appcache",
+      "pattern": "\\b(?:window\\.)?applicationCache\\b",
+      "severity": "P1",
+      "reason": "HTML5 ApplicationCache has been removed from all modern browsers.",
+      "replacement": "Migrate offline caching to Service Workers and the Cache Storage API."
+    },
+    {
+      "id": "document-domain-setter",
+      "pattern": "\\bdocument\\.domain\\s*=(?!=)",
+      "severity": "P1",
+      "reason": "Mutating document.domain is deprecated and disabled by default under Origin-Agent-Cluster.",
+      "replacement": "Use window.postMessage() or Channel Messaging API for cross-origin communication."
+    },
+    {
+      "id": "document-write",
+      "pattern": "\\bdocument\\.(?:write|writeln)\\s*\\(",
+      "severity": "P1",
+      "reason": "document.write() blocks HTML parsing, breaks in modules/async scripts, and introduces XSS risk.",
+      "replacement": "Use DOM APIs such as createElement(), append(), or textContent."
+    },
+    {
+      "id": "navigator-platform",
+      "pattern": "\\bnavigator\\.platform\\b",
+      "severity": "P2",
+      "reason": "navigator.platform is deprecated and frozen/reduced under User-Agent Reduction.",
+      "replacement": "Use feature detection or navigator.userAgentData when available."
+    },
+    {
+      "id": "sync-xhr",
+      "pattern": "\\.open\\s*\\([^,]+,[^,]+,\\s*false\\s*\\)",
+      "severity": "P1",
+      "reason": "Synchronous XMLHttpRequest on the main thread freezes UI rendering and is deprecated.",
+      "replacement": "Use async fetch() or asynchronous XMLHttpRequest."
+    },
+    {
+      "id": "unload-listener",
+      "pattern": "\\b(?:window|document|self|globalThis)\\.addEventListener\\s*\\(\\s*['\"]unload['\"]",
+      "severity": "P2",
+      "reason": "The unload event breaks Back/Forward Cache (bfcache) and is deprecated across browsers.",
+      "replacement": "Use pagehide or visibilitychange instead of unload."
+    }
+  ]
+}

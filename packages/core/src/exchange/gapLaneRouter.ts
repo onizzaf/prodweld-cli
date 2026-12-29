@@ -1,0 +1,450 @@
+/**
+ * Pure, zero-Node-dependency lane-fit router for `audit-exchange/v1` rule gap
+ * proposals. Classifies each gap deterministically into:
+ * - `in-lane-upgrade`: fold a new `bugClass` into an existing `Arc*` / `Weld*` auditor
+ * - `in-lane-new-auditor`: generalizable web/AI-app defect outside existing auditor domains
+ * - `out-of-lane-niche`: app-specific, subjective, or non-web-lane check (`wont-fix` candidate)
+ *
+ * P7 Browser / Cloudflare Worker safe: zero `node:*`, `playwright`, `typescript`,
+ * or Node-only `astHelper.ts` imports.
+ */
+import type { ExchangeRuleCatalogEntry, RuleGapProposal } from './schema.js';
+
+export type GapLaneVerdict =
+  | 'in-lane-upgrade'
+  | 'in-lane-new-auditor'
+  | 'out-of-lane-niche';
+
+export interface GapLaneClassification {
+  gapId: string;
+  laneVerdict: GapLaneVerdict;
+  recommendedTargetAuditorId?: string;
+  recommendedTargetProprietaryName?: string;
+  suggestedBugClass: string;
+  rationale: string;
+}
+
+interface NicheRule {
+  id: string;
+  test: (corpus: string, gap: RuleGapProposal) => boolean;
+  rationale: string;
+}
+
+interface UpgradeRouteRule {
+  auditorId: string;
+  proprietaryName: string;
+  test: (corpus: string, gap: RuleGapProposal) => boolean;
+  rationale: string;
+}
+
+function normalizeSlug(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[_\s]+/g, '-')
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function buildSearchCorpus(gap: RuleGapProposal): string {
+  return [
+    gap.gapId,
+    gap.ruleFamily,
+    gap.suggestedRuleId,
+    gap.title,
+    gap.genericPattern,
+    gap.whyMissed
+  ]
+    .filter((v): v is string => typeof v === 'string' && v.length > 0)
+    .join(' ')
+    .toLowerCase();
+}
+
+const OUT_OF_LANE_NICHE_RULES: readonly NicheRule[] = [
+  {
+    id: 'svg-text-over-stroke',
+    test: (c) =>
+      /\bsvg-text-over-stroke\b/.test(c) ||
+      /\bsvg-visual-legibility\b/.test(c) ||
+      (/grid\s*<line>/.test(c) && /backing\s*<rect>/.test(c)),
+    rationale:
+      'Data-viz / educational SVG chart styling check; high false-positive risk on general modern web apps and decorative inline SVGs.'
+  },
+  {
+    id: 'svg-colorblind-palette',
+    test: (c) =>
+      /\bsvg-colorblind\b/.test(c) ||
+      /\baccessibility-colorblind-svg\b/.test(c) ||
+      /\b(?:deuteranopia|protanopia|tritanopia)\b/.test(c) ||
+      (/flat fill/.test(c) && /delta-e/.test(c)),
+    rationale:
+      'Multi-series chart palette policy; too niche/noisy for ProdWeld general web + AI-app lane without chart-library semantics.'
+  },
+  {
+    id: 'forced-colors-legend-swatches',
+    test: (c) =>
+      /\baccessibility-forced-colors-swatches\b/.test(c) ||
+      /\bforced-colors-legend-pattern\b/.test(c) ||
+      (/\bforced-colors\b/.test(c) && /\blegend\b/.test(c) && /\bswatch/.test(c)),
+    rationale:
+      'Specialized CSS pattern-swatch chart legend edge case; outside general web app baseline checks.'
+  },
+  {
+    id: 'canvas-drawing-strokes',
+    test: (c) =>
+      /\bcanvas-pointer-resilience\b/.test(c) ||
+      /\bcanvas-stroke-bounds\b/.test(c) ||
+      /\bunbounded-strokes\b/.test(c) ||
+      (/drawing\s+canvas/.test(c) && /\bpointercancel\b/.test(c)) ||
+      /\bpalm-rejection\b/.test(c),
+    rationale:
+      'Drawing-app / whiteboard freehand stroke memory policy; inapplicable to non-drawing web apps.'
+  },
+  {
+    id: 'sibling-accent-hue-drift',
+    test: (c) =>
+      /\bdesign-system-accent-consistency\b/.test(c) ||
+      /\bsibling-primary-accent-hue-drift\b/.test(c) ||
+      /\baccent-hue-drift\b/.test(c),
+    rationale:
+      'Subjective design-system brand color preference; high FP rate on intentional multi-category color coding.'
+  },
+  {
+    id: 'virtual-keypad-widget',
+    test: (c) =>
+      /\bvirtual-keypad\b/.test(c) ||
+      /\btouch-input-focus-safety\b/.test(c),
+    rationale:
+      'Custom on-screen math keypad widget interaction; too specialized for general web/AI apps.'
+  },
+  {
+    id: 'svg-qr-roundtrip',
+    test: (c) =>
+      /\bsvg-qr-code-integrity\b/.test(c) ||
+      /\bsvg-qr-end-to-end-decode\b/.test(c) ||
+      /\bsvg-qr-roundtrip\b/.test(c),
+    rationale:
+      'Specialized inline SVG QR renderer verification; ProdWeld already tests its own QR matrix deterministically.'
+  },
+  {
+    id: 'non-web-native-runtime',
+    test: (c) =>
+      /\b(?:ios\s+swiftui|android\s+apk|kernel\s+driver|embedded\s+firmware|unreal\s+engine|unity\s+shader|fpga\s+verilog|bluetooth\s+ble\s+gatt)\b/.test(
+        c
+      ),
+    rationale:
+      'Outside ProdWeld modern web / TypeScript / API / cloud product lane (native mobile, embedded, or game-engine domain).'
+  }
+];
+
+const UPGRADE_ROUTE_RULES: readonly UpgradeRouteRule[] = [
+  // ArcFrame (vibe-code-structural) — React/TS lifecycle, Suspense route policy, browser feature detect, static JSX a11y/motion/clipboard
+  {
+    auditorId: 'vibe-code-structural',
+    proprietaryName: 'ArcFrame',
+    test: (c) =>
+      /\breact-effect-lifecycle-race\b/.test(c) ||
+      /\bchild-useeffect-unmount-clobbers\b/.test(c) ||
+      /\bspa-route-policy-enforcement\b/.test(c) ||
+      /\bsuspense-route-policy\b/.test(c) ||
+      /\blazy-route-policy-deferral\b/.test(c) ||
+      /\brestricted-browser-api-resilience\b/.test(c) ||
+      /\bunguarded-browser-feature-detect\b/.test(c) ||
+      /\bconditional-aria-live-mount\b/.test(c) ||
+      /\bjs-smooth-scroll-reduced-motion\b/.test(c) ||
+      /\bunchecked-clipboard-copy\b/.test(c) ||
+      (/\b(?:useeffect|uselayouteffect|suspense|react\.lazy|hydration|orm\s+n\+1|idempotency)\b/.test(
+        c
+      ) &&
+        !/\bweb\s+audio\b/.test(c)),
+    rationale:
+      'Fold into ArcFrame (vibe-code-structural): structural React/TypeScript lifecycle, route policy, or browser API resilience rule.'
+  },
+  // ArcBuffer (edge-cache-and-resilience) — API error Cache-Control, download error feedback, fetch().json() hygiene
+  {
+    auditorId: 'edge-cache-and-resilience',
+    proprietaryName: 'ArcBuffer',
+    test: (c) =>
+      /\bapi-error-cache-control\b/.test(c) ||
+      /\bapi-error-missing-no-store\b/.test(c) ||
+      /\bresilient-error-feedback\b/.test(c) ||
+      /\bcollapsed-download-error-feedback\b/.test(c) ||
+      /\bdownload-429\b/.test(c) ||
+      /\bfetch-json-unchecked\b/.test(c) ||
+      /\bcache-control\b.*\bno-store\b/.test(c) ||
+      /\b(?:outbound\s+fetch|abort\s*signal|csv\s+formula|edge\s+cache)\b/.test(c),
+    rationale:
+      'Fold into ArcBuffer (edge-cache-and-resilience): HTTP caching, fetch response resilience, or download error-handling hygiene.'
+  },
+  // ArcCompass (hash-router-query) — Hash router URL flags, case sensitivity, root location.search bypass
+  {
+    auditorId: 'hash-router-query',
+    proprietaryName: 'ArcCompass',
+    test: (c) =>
+      /\burl-policy-enforcement\b/.test(c) ||
+      /\burl-restriction-flag\b/.test(c) ||
+      /\bhash-router\b/.test(c) ||
+      (/\blocation\.search\b/.test(c) && /\bhash\b/.test(c)),
+    rationale:
+      'Fold into ArcCompass (hash-router-query): SPA hash-router query parameter normalization and pre-hash search handling.'
+  },
+  // WeldA11y (a11y) — Persistent aria-live + print chrome, forced-colors + prefers-reduced-motion, WCAG live rules
+  {
+    auditorId: 'a11y',
+    proprietaryName: 'WeldA11y',
+    test: (c) =>
+      /\baccessibility-live-regions-print\b/.test(c) ||
+      /\bpersistent-aria-live\b/.test(c) ||
+      /\baccessibility-forced-colors-motion\b/.test(c) ||
+      /\bforced-colors-and-reduced-motion\b/.test(c) ||
+      /\b(?:aria-live|role="status"|forced-colors|wcag|color-contrast|skip-link|landmark|alt-text)\b/.test(
+        c
+      ),
+    rationale:
+      'Fold into WeldA11y (a11y): live WCAG 2.2 AA accessibility, ARIA live-region, print-chrome, forced-colors, or reduced-motion enforcement.'
+  },
+  // WeldGauge (responsive) — Secondary-tab & scaled SVG touch target floors, mobile viewport geometry
+  {
+    auditorId: 'responsive',
+    proprietaryName: 'WeldGauge',
+    test: (c) =>
+      /\bmobile-touch-target-coverage\b/.test(c) ||
+      /\bsecondary-tab-and-svg-touch-target\b/.test(c) ||
+      /\bsecondary-tab-touch-target\b/.test(c) ||
+      /\b(?:touch-target|tap-target|horizontal\s+overflow|sticky\s+header|soft\s+keyboard|viewport\s+reflow)\b/.test(
+        c
+      ),
+    rationale:
+      'Fold into WeldGauge (responsive): multi-viewport touch-target floor, secondary tab sweep, or responsive geometry check.'
+  },
+  // WeldCanvas (rich-media-canvas) — Web Audio autoplay/burst/interrupted deadlock, media captions/motion/canvas
+  {
+    auditorId: 'rich-media-canvas',
+    proprietaryName: 'WeldCanvas',
+    test: (c) =>
+      /\bweb-audio-resilience\b/.test(c) ||
+      /\bweb-audio-autoplay\b/.test(c) ||
+      /\baudiocontext\b/.test(c) ||
+      /\b(?:web\s+audio|video\s+caption|unmuted\s+autoplay|rich-media)\b/.test(c),
+    rationale:
+      'Fold into WeldCanvas (rich-media-canvas): Web Audio context lifecycle, autoplay safety, or rich-media accessibility rule.'
+  },
+  // ArcChassis (infra-config) — Reserved /healthz paths, Dockerfile, Next.js/Vite config, IaC bindings
+  {
+    auditorId: 'infra-config',
+    proprietaryName: 'ArcChassis',
+    test: (c) =>
+      /\breserved-healthz\b/.test(c) ||
+      /\b(?:dockerfile|next\.config|vite\.config|cloud\s+run|app\s+engine|wrangler)\b/.test(c),
+    rationale:
+      'Fold into ArcChassis (infra-config): runtime platform, container, or framework configuration guardrail.'
+  },
+  // ArcConduit (api-framework-security) — Express/API HTML 404 fallback, shell exec, GraphQL/tRPC/cron
+  {
+    auditorId: 'api-framework-security',
+    proprietaryName: 'ArcConduit',
+    test: (c) =>
+      /\bapi-html-404\b/.test(c) ||
+      /\b(?:express|fastify|hono)\b.*\b(?:404|error\s+handler|middleware)\b/.test(c) ||
+      /\b(?:command\s+injection|shell\s+exec|trpc|cron\s+endpoint)\b/.test(c),
+    rationale:
+      'Fold into ArcConduit (api-framework-security): server framework routing, API error response, or execution safety check.'
+  },
+  // WeldEdge (security-perf) — Live HTTP headers, CSP, HSTS, SRI, cookies, Core Web Vitals
+  {
+    auditorId: 'security-perf',
+    proprietaryName: 'WeldEdge',
+    test: (c) =>
+      /\b(?:csp|content-security-policy|hsts|sri|subresource\s+integrity|core\s+web\s+vitals|set-cookie|security\s+headers)\b/.test(
+        c
+      ),
+    rationale:
+      'Fold into WeldEdge (security-perf): live HTTP edge header, CSP, cookie, or performance check.'
+  },
+  // ArcCrucible (injection-and-upload) — SQLi, SSRF, open redirect, mass assignment, path prefix, upload
+  {
+    auditorId: 'injection-and-upload',
+    proprietaryName: 'ArcCrucible',
+    test: (c) =>
+      /\b(?:sql\s+injection|sqli|ssrf|open\s+redirect|mass\s+assignment|file\s+upload|path\s+traversal|path-prefix)\b/.test(
+        c
+      ),
+    rationale:
+      'Fold into ArcCrucible (injection-and-upload): untrusted input sink, traversal, or upload validation check.'
+  },
+  // ArcParse (file-parsing-prototype) — Numeric parsing, Zip-Slip, prototype pollution, XXE, ReDoS
+  {
+    auditorId: 'file-parsing-prototype',
+    proprietaryName: 'ArcParse',
+    test: (c) =>
+      /\b(?:parseint|comma\s+strip|zip-slip|prototype\s+pollution|xxe|redos|catastrophic\s+backtracking)\b/.test(
+        c
+      ),
+    rationale:
+      'Fold into ArcParse (file-parsing-prototype): input parser, archive extraction, object-merge, or regex safety check.'
+  },
+  // ArcGovernor (llm-agent-security) — LLM / MCP / RAG / prompt injection / tool calling
+  {
+    auditorId: 'llm-agent-security',
+    proprietaryName: 'ArcGovernor',
+    test: (c) =>
+      /\b(?:mcp|llm|prompt\s+injection|rag\s+tenant|tool\s+poisoning|ai\s+agent)\b/.test(c),
+    rationale:
+      'Fold into ArcGovernor (llm-agent-security): AI agent, MCP, or LLM safety guardrail.'
+  },
+  // WeldInteract (interaction-resilience) — Dead controls, keyboard focus return, history/double-click
+  {
+    auditorId: 'interaction-resilience',
+    proprietaryName: 'WeldInteract',
+    test: (c) =>
+      /\b(?:dead\s+control|cosmetic\s+control|escape\s+focus|popover\s+focus|double-click|keyboard\s+focus)\b/.test(
+        c
+      ),
+    rationale:
+      'Fold into WeldInteract (interaction-resilience): live interactive control or focus-management check.'
+  },
+  // ArcVault (secrets) — Hardcoded credentials, env leaks, log secret leakage
+  {
+    auditorId: 'secrets',
+    proprietaryName: 'ArcVault',
+    test: (c) =>
+      /\b(?:secret\s+leak|hardcoded\s+secret|api\s+key\s+leak|log\s+secret|\.env\s+commit)\b/.test(c),
+    rationale:
+      'Fold into ArcVault (secrets): secret detection and credential-hygiene check.'
+  },
+  // ArcLatch (oauth-session-security) — OAuth, PKCE, session cookies, JWT expiration
+  {
+    auditorId: 'oauth-session-security',
+    proprietaryName: 'ArcLatch',
+    test: (c) =>
+      /\b(?:oauth|pkce|session\s+fixation|session\s+cookie|jwt\s+expir)\b/.test(c),
+    rationale:
+      'Fold into ArcLatch (oauth-session-security): OAuth, session, or token lifecycle guardrail.'
+  },
+  // ArcPipeline (github-actions-security) — GitHub Actions CI/CD workflows
+  {
+    auditorId: 'github-actions-security',
+    proprietaryName: 'ArcPipeline',
+    test: (c) =>
+      /\b(?:github\s+actions|workflow\s+permissions|unpinned\s+action|ci\s+script\s+injection)\b/.test(
+        c
+      ),
+    rationale:
+      'Fold into ArcPipeline (github-actions-security): GitHub Actions CI/CD workflow security rule.'
+  }
+];
+
+const PROPRIETARY_NAME_TO_AUDITOR_ID: Readonly<Record<string, string>> = Object.freeze({
+  ...Object.fromEntries(UPGRADE_ROUTE_RULES.map((r) => [r.proprietaryName, r.auditorId])),
+  ArcAuth: 'auth-and-cors',
+  ArcShield: 'auth-and-cors',
+  ArcVault: 'secrets',
+  ArcMirror: 'test-integrity',
+  ArcBastion: 'iac-cloud-security',
+  ArcCage: 'js-sandbox-ssti',
+  ArcCharter: 'launch-readiness',
+  ArcChrome: 'browser-extension-security',
+  ArcDesktop: 'desktop-electron-tauri',
+  ArcHost: 'host-header-dns-rebinding',
+  ArcLegacy: 'web-deprecation-repo',
+  ArcLinefeed: 'cross-os-determinism',
+  ArcPolicy: 'web-policy-hygiene',
+  ArcSandbox: 'test-isolation',
+  ArcSignal: 'cross-window-messaging',
+  ArcSocket: 'websocket-security',
+  ArcTactile: 'input-device-hygiene',
+  WeldConsent: 'privacy-consent',
+  WeldManifest: 'seo-and-discovery',
+  WeldMedia: 'media-and-pdf',
+  WeldPWA: 'pwa-mobile'
+});
+
+function extractAuditorFromCatalogDescription(description: string): string | undefined {
+  const match = /^((?:Arc|Weld)[A-Z][A-Za-z0-9]*)\s+[—-]/.exec(description.trim());
+  return match?.[1];
+}
+
+export function classifyGapLane(
+  gap: RuleGapProposal,
+  catalog?: readonly ExchangeRuleCatalogEntry[]
+): GapLaneClassification {
+  const suggestedBugClass =
+    normalizeSlug(gap.suggestedRuleId) ||
+    normalizeSlug(gap.ruleFamily) ||
+    normalizeSlug(gap.gapId) ||
+    'custom-gap-rule';
+
+  if (gap.generalizable === false) {
+    return {
+      gapId: gap.gapId,
+      laneVerdict: 'out-of-lane-niche',
+      suggestedBugClass,
+      rationale:
+        'Proposal is marked generalizable=false (app-specific defect outside general ProdWeld lane).'
+    };
+  }
+
+  const corpus = buildSearchCorpus(gap);
+
+  // 1. Check explicit out-of-lane / niche exclusions first to avoid noisy generic keyword matches.
+  for (const niche of OUT_OF_LANE_NICHE_RULES) {
+    if (niche.test(corpus, gap)) {
+      return {
+        gapId: gap.gapId,
+        laneVerdict: 'out-of-lane-niche',
+        suggestedBugClass,
+        rationale: niche.rationale
+      };
+    }
+  }
+
+  // 2. Check upgrade-first deterministic routes into existing Arc*/Weld* auditors.
+  for (const route of UPGRADE_ROUTE_RULES) {
+    if (route.test(corpus, gap)) {
+      return {
+        gapId: gap.gapId,
+        laneVerdict: 'in-lane-upgrade',
+        recommendedTargetAuditorId: route.auditorId,
+        recommendedTargetProprietaryName: route.proprietaryName,
+        suggestedBugClass,
+        rationale: route.rationale
+      };
+    }
+  }
+
+  // 3. Check live ruleCatalog for matching ruleFamily / ruleId to avoid auditor sprawl.
+  if (catalog && catalog.length > 0) {
+    const normFamily = normalizeSlug(gap.ruleFamily);
+    const normSuggested = normalizeSlug(gap.suggestedRuleId);
+    const matched = catalog.find(
+      (entry) =>
+        normalizeSlug(entry.ruleId) === normSuggested ||
+        normalizeSlug(entry.ruleFamily) === normFamily ||
+        entry.aliases.some(
+          (a) => normalizeSlug(a) === normSuggested || normalizeSlug(a) === normFamily
+        )
+    );
+    if (matched) {
+      const propName = extractAuditorFromCatalogDescription(matched.description);
+      const mappedAuditorId = propName ? PROPRIETARY_NAME_TO_AUDITOR_ID[propName] : undefined;
+      return {
+        gapId: gap.gapId,
+        laneVerdict: 'in-lane-upgrade',
+        ...(mappedAuditorId ? { recommendedTargetAuditorId: mappedAuditorId } : {}),
+        ...(propName ? { recommendedTargetProprietaryName: propName } : {}),
+        suggestedBugClass: matched.ruleId,
+        rationale: `Matches existing ArcCore catalog ruleFamily "${matched.ruleFamily}" (${matched.ruleId}); upgrade or alias existing auditor instead of scaffolding a duplicate.`
+      };
+    }
+  }
+
+  // 4. Generalizable web/API/cloud/JS/TS gap with no matching existing auditor -> new auditor candidate.
+  return {
+    gapId: gap.gapId,
+    laneVerdict: 'in-lane-new-auditor',
+    suggestedBugClass,
+    rationale:
+      'Generalizable defect outside existing Arc*/Weld* auditor domains; candidate for a new dedicated auditor only after confirming no existing auditor can absorb it cleanly.'
+  };
+}

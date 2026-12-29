@@ -1,0 +1,2626 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  DETERMINISTIC_CODEMOD_CATALOG,
+  planDeterministicCodemods,
+  type DeterministicCodemodId
+} from '../autofix/codemodRegistry.js';
+import { runVerifiedAutoFixWithChainZeroGate } from '../autofix/verifiedFixRunner.js';
+import { buildRuleCatalog, resolveRuleFamily } from '../exchange/catalog.js';
+import {
+  buildAndWriteDiscoveryFeed,
+  loadDiscoveryFeed
+} from '../exchange/discoveryFeed.js';
+import {
+  ingestFusionProposals,
+  loadFusionProposals,
+  renderFusionBacklogMarkdown,
+  updateFusionProposalStatus,
+  type FusionProposalStatus
+} from '../exchange/fusionProposals.js';
+import {
+  ingestFalsePositives,
+  loadFalsePositiveInbox,
+  renderFpBacklogMarkdown,
+  sortFpsForQueue,
+  updateFalsePositiveStatus
+} from '../exchange/fpQueue.js';
+import {
+  ingestGapProposals,
+  loadGapInbox,
+  loadRuleAliases,
+  promoteGap,
+  sortGapsForQueue,
+  updateGapStatus
+} from '../exchange/gapQueue.js';
+import { mapAuditReportToExchangeReport } from '../exchange/mapper.js';
+import {
+  AUDIT_EXCHANGE_SCHEMA_VERSION,
+  assertValidExchangeReport,
+  type FalsePositiveProposal
+} from '../exchange/schema.js';
+import { runStackRadar } from '../exchange/stackRadar.js';
+import { evaluateTaxonomyCoverage } from '../exchange/taxonomyCoverage.js';
+import { runCorpusHarvest } from '../calibration/corpusHarvester.js';
+import { mineFusionProposalsFromDir } from '../calibration/fusionMiner.js';
+import { mineOssBugPatterns } from '../calibration/ossBugMiner.js';
+import { buildAutonomousLoopSummary } from '../loops/autonomousLoopSummary.js';
+import {
+  buildGapPromotionBatchPlan,
+  verifyAndCloseImplementedGaps
+} from '../loops/promoteBatch.js';
+import { previewBlindSpotScaffold } from '../loops/blindSpotScaffold.js';
+import {
+  FORGE_MEGA_AUDITOR_DESCRIPTIONS,
+  FORGE_MEGA_AUDITOR_MAP
+} from '../runner/compoundChainCorrelator.js';
+import { runClientPack, slugifyClientName, verifyPackWeldShield } from '../loops/clientPack.js';
+import { discoverAuditors } from '../registry/auditorLoader.js';
+import { checkBadgeEligibility, renderVerifiedBadge, type BadgeEligibilityResult, type VerifiedBadgeBundle } from '../report/badgeRenderer.js';
+import { summarizeCompliance } from '../report/complianceMap.js';
+import { diffReports } from '../report/diff.js';
+import { renderCursorClaudeFixPlan } from '../report/fixPlanRenderer.js';
+import { renderDiffHtml, renderScorecardHtml } from '../report/htmlRenderer.js';
+import { renderHtmlToPdf } from '../report/pdfRenderer.js';
+import { renderRedTeamHuntPrompt } from '../report/redTeamPromptRenderer.js';
+import {
+  applyWeldShieldPublicTransform,
+  getAuditorProprietaryMeta,
+  mapAuditorIdToProprietaryName,
+  sanitizeTextForWeldShield,
+  toWeldShieldPublicJsonReport
+} from '../report/sanitization.js';
+import { renderSarif } from '../report/sarifRenderer.js';
+import {
+  buildWeldedShutProofModel,
+  renderWeldedShutMarkdown,
+  renderWeldedShutProofHtml
+} from '../report/weldedShutProof.js';
+import { collectRepoFiles, DEFAULT_IGNORE_DIRS, loadProdWeldConfig, runAudit } from '../runner/runAudit.js';
+import type { AuditReport, AuditTier } from '../types.js';
+import {
+  ALLOWED_ARTIFACT_FILES,
+  DashboardHttpError,
+  PACK_ID_RE,
+  RUN_ID_RE,
+  type ArtifactPreviewResponse,
+  type AuditorCatalogEntry,
+  type AuditorsResponse,
+  type AutofixApplyRequest,
+  type AutofixApplyResponse,
+  type AutofixPreviewRequest,
+  type AutofixPreviewResponse,
+  type AutonomousLoopsResponse,
+  type CompanionSessionsResponse,
+  type CreatePackRequest,
+  type CreatePackResponse,
+  type CreatePairingRequest,
+  type CreatePairingResponse,
+  type DashboardServerOptions,
+  type DiffRequest,
+  type DiffResponse,
+  type DiscoveryFeedResponse,
+  type DiscoveryRunnerMode,
+  type DiscoveryRunResponse,
+  type ForgeCatalogEntry,
+  type FusionProposalsResponse,
+  type ExchangeFpStatus,
+  type ExchangeGapStatus,
+  type ExchangeOverviewResponse,
+  type ExchangeSummaryResponse,
+  type FalsePositivesListResponse,
+  type IngestFpResult,
+  type IngestGapsApiRequest,
+  type IngestGapsApiResponse,
+  type PackIndexEntry,
+  type PacksListResponse,
+  type BuildGapBatchPlanApiRequest,
+  type PromoteGapApiRequest,
+  type PromoteGapApiResponse,
+  type VerifyCloseGapsApiRequest,
+  type ReportFalsePositiveRequest,
+  type RunDetailResponse,
+  type RunsListResponse,
+  type SessionResponse,
+  type SessionScope,
+  type StartedDashboardServer,
+  type StartRunRequest,
+  type TaxonomyCoverageResponse,
+  type UpdateFalsePositiveStatusRequest,
+  type UpdateFpStatusResult,
+  type UpdateGapStatusApiRequest,
+  type UpdateGapStatusApiResponse,
+  type UserGuideResponse
+} from './contract.js';
+import {
+  ApprovalsService,
+  type MonitoredRepoConfig
+} from './approvalsService.js';
+import type { ApprovalActionKind } from './approvalsActions.js';
+import { CompanionPairingStore, validateCompanionOrigin } from './companionPairing.js';
+import { HistoryStore } from './historyStore.js';
+import { encodeQrMatrix } from './qrMatrix.js';
+import { ScanManager } from './scanManager.js';
+import {
+  assertLocalHostHeader,
+  assertOperatorScope,
+  assertOriginAndFetchMetadata,
+  buildSecurityHeaders,
+  constantTimeTokenMatch,
+  formatClearSessionCookie,
+  formatHttpOnlySessionCookie,
+  generateLaunchToken,
+  isForwardedHttpsFromLoopback,
+  rateLimit,
+  readJsonBodyWithinLimit,
+  SessionStore,
+  SlidingWindowRateLimiter,
+  type DashboardSession
+} from './security.js';
+import { validateContainedArtifactPath, validateOperatorPath, validateTargetUrl } from './validation.js';
+import { buildZipBuffer } from './zipBuilder.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const VALID_TIERS = new Set<AuditTier>(['fast', 'push', 'release']);
+const VALID_GAP_STATUSES = new Set<ExchangeGapStatus>([
+  'proposed',
+  'accepted',
+  'implemented',
+  'wont-fix'
+]);
+const VALID_FP_STATUSES = new Set<ExchangeFpStatus>([
+  'open',
+  'confirmed-fix',
+  'wont-fix',
+  'resolved'
+]);
+const VALID_FP_SEVERITIES = new Set<'P0' | 'P1' | 'P2'>(['P0', 'P1', 'P2']);
+const PREVIEWABLE_EXTENSIONS = new Set(['.json', '.sarif', '.md', '.svg', '.html', '.txt']);
+const SSE_HEARTBEAT_MS = 15_000;
+const MAX_INGEST_JSON_BYTES = 512_000;
+const MAX_INGEST_PROPOSALS = 200;
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml; charset=utf-8',
+  '.png': 'image/png',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.sarif': 'application/sarif+json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.pdf': 'application/pdf'
+};
+
+function resolveDashboardExchangeDir(opts: {
+  exchangeDir?: string;
+  workspaceRoot?: string;
+  dataDir: string;
+}): string {
+  if (opts.exchangeDir && opts.exchangeDir.trim()) {
+    return path.resolve(opts.exchangeDir.trim());
+  }
+  if (opts.workspaceRoot) {
+    return path.join(opts.workspaceRoot, 'audit-exchange');
+  }
+  const cwdCandidate = path.join(process.cwd(), 'audit-exchange');
+  if (
+    fs.existsSync(path.join(cwdCandidate, 'gap-inbox.json')) ||
+    fs.existsSync(path.join(cwdCandidate, 'GAP_BACKLOG.md'))
+  ) {
+    return cwdCandidate;
+  }
+  return path.join(opts.dataDir, 'audit-exchange');
+}
+
+function validateSafeGapId(rawGapId: string): string {
+  const gapId = rawGapId.trim();
+  if (!gapId || gapId.length > 160 || /[\\/\u0000-\u001f\u007f]/.test(gapId)) {
+    throw new DashboardHttpError(400, 'Invalid gapId.');
+  }
+  return gapId;
+}
+
+function validateSafeFpId(rawFpId: string): string {
+  const fpId = rawFpId.trim();
+  if (!fpId || fpId.length > 160 || /[\\/\u0000-\u001f\u007f]/.test(fpId)) {
+    throw new DashboardHttpError(400, 'Invalid fpId.');
+  }
+  return fpId;
+}
+
+function readRequiredString(value: unknown, fieldName: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new DashboardHttpError(400, `${fieldName} must be a non-empty string.`);
+  }
+  return value.trim();
+}
+
+function buildDeterministicFpId(parts: {
+  auditorId: string;
+  ruleId: string;
+  reason: string;
+  sanitizedSnippet: string;
+}): string {
+  const norm = (v: string): string => v.trim().toLowerCase().replace(/\s+/g, ' ');
+  const digest = crypto
+    .createHash('sha256')
+    .update([norm(parts.auditorId), norm(parts.ruleId), norm(parts.reason), norm(parts.sanitizedSnippet)].join('::'))
+    .digest('hex')
+    .slice(0, 12);
+  return `fp-${digest}`;
+}
+
+function sanitizeScaffoldCommandArg(raw: string): string {
+  return raw.replace(/[\u0000-\u001f\u007f"`$;&|<>]/g, '').trim();
+}
+
+function formatOsvKevStatus(loops: AutonomousLoopsResponse): string {
+  if (!loops.osvAndKev.available) {
+    return 'Offline / N/A';
+  }
+  if (loops.osvAndKev.activelyExploitedCount > 0) {
+    return `${loops.osvAndKev.activelyExploitedCount} KEV Active`;
+  }
+  const total = loops.osvAndKev.patchedCount + loops.osvAndKev.unpatchedCount;
+  if (total === 0) {
+    return 'Clean';
+  }
+  return `${total} Advisor${total === 1 ? 'y' : 'ies'}`;
+}
+
+function resolveUiDir(explicitUiDir?: string): string {
+  if (explicitUiDir && explicitUiDir.trim()) {
+    return path.resolve(explicitUiDir);
+  }
+  const candidates = [
+    path.resolve(__dirname, 'ui'),
+    path.resolve(__dirname, '../../../../dist/ui'),
+    path.resolve(process.cwd(), 'dist/ui')
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(path.join(candidate, 'index.html'))) {
+      return candidate;
+    }
+  }
+  return candidates[1] ?? path.resolve(process.cwd(), 'dist/ui');
+}
+
+function resolveUserGuideMarkdownPath(): string | null {
+  const candidates = [
+    path.resolve(__dirname, 'USER_GUIDE.md'),
+    path.resolve(__dirname, '../../../../docs/USER_GUIDE.md'),
+    path.resolve(process.cwd(), 'docs/USER_GUIDE.md'),
+    path.resolve(process.cwd(), 'USER_GUIDE.md')
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function resolveUserGuidePdfPath(): string | null {
+  const candidates = [
+    path.resolve(__dirname, 'USER_GUIDE.pdf'),
+    path.resolve(__dirname, 'desktop/ProdWeld-User-Guide.pdf'),
+    path.resolve(__dirname, '../../../../dist/USER_GUIDE.pdf'),
+    path.resolve(__dirname, '../../../../dist/desktop/ProdWeld-User-Guide.pdf'),
+    path.resolve(process.cwd(), 'dist/USER_GUIDE.pdf'),
+    path.resolve(process.cwd(), 'dist/desktop/ProdWeld-User-Guide.pdf')
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function sendJson(
+  res: http.ServerResponse,
+  statusCode: number,
+  payload: unknown,
+  extraHeaders?: Record<string, string>
+): void {
+  const body = JSON.stringify(payload);
+  res.writeHead(
+    statusCode,
+    buildSecurityHeaders({
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': String(Buffer.byteLength(body, 'utf8')),
+      ...(extraHeaders ?? {})
+    })
+  );
+  res.end(body);
+}
+
+function sendError(res: http.ServerResponse, err: unknown): void {
+  if (err instanceof DashboardHttpError) {
+    const extra: Record<string, string> = {};
+    if (err.retryAfterSec !== undefined) {
+      extra['Retry-After'] = String(err.retryAfterSec);
+    }
+    sendJson(res, err.statusCode, { error: err.message }, extra);
+    return;
+  }
+  const message = err instanceof Error ? err.message : 'Internal server error.';
+  sendJson(res, 500, { error: message });
+}
+
+function computeBadgePayload(report: AuditReport): BadgeEligibilityResult & { bundle?: VerifiedBadgeBundle } {
+  const eligibility = checkBadgeEligibility(report);
+  if (!eligibility.eligible) {
+    return eligibility;
+  }
+  const bundle = renderVerifiedBadge(report, {
+    label: report.target.label
+  });
+  return { ...eligibility, bundle };
+}
+
+function collectRedactPaths(report: AuditReport): string[] {
+  return [
+    ...(report.target.repoPath ? [report.target.repoPath] : []),
+    ...(report.target.staticDir ? [report.target.staticDir] : [])
+  ];
+}
+
+function toPublicReport(report: AuditReport): AuditReport {
+  return toWeldShieldPublicJsonReport(
+    applyWeldShieldPublicTransform(report, { redactPaths: collectRedactPaths(report) })
+  );
+}
+
+function sanitizeBrandName(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return fallback;
+  return cleaned.slice(0, 60);
+}
+
+function validateBadgeUrl(rawUrl: string): string {
+  const candidate = rawUrl.trim();
+  if (!candidate) return candidate;
+  if (/[\u0000-\u001f\u007f\s]/.test(candidate)) {
+    throw new DashboardHttpError(
+      400,
+      'Invalid badgeUrl: whitespace and control characters are not allowed.'
+    );
+  }
+  if (candidate.startsWith('//')) {
+    throw new DashboardHttpError(
+      400,
+      'Invalid badgeUrl: protocol-relative URLs are not allowed.'
+    );
+  }
+  const allowedPrefix =
+    candidate.startsWith('https://') ||
+    candidate.startsWith('http://') ||
+    candidate.startsWith('/') ||
+    candidate.startsWith('./') ||
+    candidate.startsWith('#');
+  if (!allowedPrefix) {
+    throw new DashboardHttpError(
+      400,
+      'Invalid badgeUrl: only https://, http://, /, ./, or # URLs are permitted.'
+    );
+  }
+  if (candidate.startsWith('https://') || candidate.startsWith('http://')) {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        throw new Error('bad protocol');
+      }
+      if (!parsed.hostname) {
+        throw new Error('missing host');
+      }
+    } catch {
+      throw new DashboardHttpError(400, 'Invalid badgeUrl: malformed http/https URL.');
+    }
+  }
+  return candidate;
+}
+
+function safeDecodeSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    throw new DashboardHttpError(400, 'Malformed URL path segment.');
+  }
+}
+
+function parseTier(raw: unknown): AuditTier {
+  if (typeof raw !== 'string' || !VALID_TIERS.has(raw as AuditTier)) {
+    throw new DashboardHttpError(400, 'Invalid tier. Expected fast, push, or release.');
+  }
+  return raw as AuditTier;
+}
+
+function parseStringArray(raw: unknown): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new DashboardHttpError(400, 'Expected an array of strings.');
+  }
+  const cleaned = raw
+    .map((item) => (typeof item === 'string' ? item.trim() : ''))
+    .filter(Boolean);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+export async function startDashboardServer(
+  options: DashboardServerOptions = {}
+): Promise<StartedDashboardServer> {
+  const host = '127.0.0.1' as const;
+  const hasExplicitPort = options.port !== undefined;
+  const requestedPort = hasExplicitPort ? options.port! : (options.preferPort ?? 4310);
+  const allowEphemeralFallback = !hasExplicitPort && options.preferPort !== undefined;
+  const companionOrigin = options.companionOrigin
+    ? validateCompanionOrigin(options.companionOrigin)
+    : undefined;
+  const launchToken = options.launchToken ?? generateLaunchToken();
+  const blockPrivateTargets = Boolean(options.blockPrivateTargets);
+  const workspaceRoot = options.workspaceRoot ? path.resolve(options.workspaceRoot) : undefined;
+  const brand = options.brand ?? 'ProdWeld';
+  const store = new HistoryStore({ dataDir: options.dataDir });
+  const exchangeDir = resolveDashboardExchangeDir({
+    ...(options.exchangeDir ? { exchangeDir: options.exchangeDir } : {}),
+    ...(workspaceRoot ? { workspaceRoot } : {}),
+    dataDir: store.getDataDir()
+  });
+  const scanManager = new ScanManager(store);
+  const approvalsService = new ApprovalsService({
+    ...(options.approvalsConfigPath ? { configPath: options.approvalsConfigPath } : {}),
+    ...(options.approvalsHistoryPath ? { historyPath: options.approvalsHistoryPath } : {}),
+    ...(options.approvalsCommandRunner ? { commandRunner: options.approvalsCommandRunner } : {}),
+    ...(workspaceRoot ? { workspaceRoot } : {}),
+    exchangeDir
+  });
+  const sessions = new SessionStore(8);
+  const pairingStore = new CompanionPairingStore();
+  const unlockLimiter = new SlidingWindowRateLimiter(5, 60_000);
+  const launchTokenLimiter = new SlidingWindowRateLimiter(5, 60_000);
+  const pairLimiter = new SlidingWindowRateLimiter(5, 60_000);
+  const mutateLimiter = new SlidingWindowRateLimiter(60, 60_000);
+  const uiDir = resolveUiDir(options.uiDir);
+
+  let boundPort = requestedPort;
+  const discoveredAuditors = await discoverAuditors();
+  const auditorCount = discoveredAuditors.length;
+  const bugClassCount = discoveredAuditors.reduce((sum, a) => sum + a.bugClasses.length, 0);
+  const auditorCatalog: AuditorCatalogEntry[] = discoveredAuditors.map((a) => {
+    const meta = getAuditorProprietaryMeta(a.id);
+    return {
+      id: a.id,
+      proprietaryName: meta?.name ?? mapAuditorIdToProprietaryName(a.id),
+      code: meta?.code ?? `PW-${a.id.toUpperCase()}`,
+      scope: a.scope,
+      tier: a.tier,
+      displayName: a.displayName,
+      bugClasses: a.bugClasses,
+      ...(meta?.rationale ? { rationale: meta.rationale } : {})
+    };
+  });
+
+  const requireAuthenticatedSession = (
+    req: http.IncomingMessage,
+    requireCsrf: boolean
+  ): DashboardSession => {
+    const session = sessions.getFromRequest(req);
+    if (!session) {
+      throw new DashboardHttpError(401, 'Authentication required. Open the launch URL with ?token=.');
+    }
+    if (requireCsrf) {
+      sessions.assertCsrf(req, session);
+      rateLimit(mutateLimiter, session.sessionId);
+    }
+    return session;
+  };
+
+  const requireOperatorSession = (
+    req: http.IncomingMessage,
+    requireCsrf = true
+  ): DashboardSession => {
+    const session = requireAuthenticatedSession(req, requireCsrf);
+    assertOperatorScope(session);
+    return session;
+  };
+
+  const findLatestCompletedReport = (): AuditReport | undefined => {
+    const runs = store.listRuns();
+    for (const run of runs) {
+      if (run.status !== 'COMPLETED') continue;
+      const report = store.loadRunReport(run.runId);
+      if (report) return report;
+    }
+    return undefined;
+  };
+
+  const buildLoopSummary = (): AutonomousLoopsResponse => {
+    const latestReport = findLatestCompletedReport();
+    return buildAutonomousLoopSummary({
+      repoRoot: workspaceRoot ?? process.cwd(),
+      exchangeDir,
+      ...(latestReport ? { latestReport } : {})
+    });
+  };
+
+  const serveArtifact = async (
+    res: http.ServerResponse,
+    subDir: 'runs' | 'packs',
+    safeId: string,
+    rawFileName: string,
+    parsedUrl: URL
+  ): Promise<void> => {
+    const baseName = path.basename(rawFileName);
+    if (!baseName || baseName !== rawFileName || !ALLOWED_ARTIFACT_FILES.has(baseName)) {
+      throw new DashboardHttpError(400, 'Requested artifact file is not permitted.');
+    }
+
+    const wantDownload = parsedUrl.searchParams.get('download') === '1';
+    const wantPreview = parsedUrl.searchParams.get('preview') === '1';
+    const wantPublic = parsedUrl.searchParams.get('publicMode') === '1';
+    const ext = path.extname(baseName).toLowerCase();
+
+    const artifactPath = validateContainedArtifactPath(store.getDataDir(), subDir, safeId, baseName);
+    let dataBuffer: Buffer;
+
+    if (subDir === 'runs' && wantPublic) {
+      const rawReport = store.loadRunReport(safeId);
+      const redactPaths = rawReport ? collectRedactPaths(rawReport) : [];
+
+      if (baseName === 'scorecard.json') {
+        if (rawReport) {
+          dataBuffer = Buffer.from(JSON.stringify(toPublicReport(rawReport), null, 2), 'utf8');
+        } else {
+          dataBuffer = Buffer.from(
+            sanitizeTextForWeldShield(fs.readFileSync(artifactPath, 'utf8'), { redactPaths }),
+            'utf8'
+          );
+        }
+      } else if (baseName === 'scorecard.html') {
+        if (rawReport) {
+          const publicReport = toPublicReport(rawReport);
+          dataBuffer = Buffer.from(renderScorecardHtml(publicReport, { publicMode: true }), 'utf8');
+        } else {
+          dataBuffer = Buffer.from(
+            sanitizeTextForWeldShield(fs.readFileSync(artifactPath, 'utf8'), { redactPaths }),
+            'utf8'
+          );
+        }
+      } else if (baseName === 'scorecard.sarif') {
+        if (rawReport) {
+          dataBuffer = Buffer.from(renderSarif(toPublicReport(rawReport)), 'utf8');
+        } else {
+          dataBuffer = Buffer.from(
+            sanitizeTextForWeldShield(fs.readFileSync(artifactPath, 'utf8'), { redactPaths }),
+            'utf8'
+          );
+        }
+      } else if (baseName === 'CURSOR_CLAUDE_FIX_PLAN.md') {
+        if (rawReport) {
+          const publicReport = toPublicReport(rawReport);
+          dataBuffer = Buffer.from(
+            sanitizeTextForWeldShield(renderCursorClaudeFixPlan(publicReport), { redactPaths }),
+            'utf8'
+          );
+        } else {
+          dataBuffer = Buffer.from(
+            sanitizeTextForWeldShield(fs.readFileSync(artifactPath, 'utf8'), { redactPaths }),
+            'utf8'
+          );
+        }
+      } else if (baseName === 'RED_TEAM_HUNT.md') {
+        if (rawReport) {
+          const publicReport = toPublicReport(rawReport);
+          dataBuffer = Buffer.from(
+            sanitizeTextForWeldShield(renderRedTeamHuntPrompt(publicReport), { redactPaths }),
+            'utf8'
+          );
+        } else {
+          dataBuffer = Buffer.from(
+            sanitizeTextForWeldShield(fs.readFileSync(artifactPath, 'utf8'), { redactPaths }),
+            'utf8'
+          );
+        }
+      } else if (baseName === 'welded-shut-proof.html') {
+        if (rawReport) {
+          const proofModel = buildWeldedShutProofModel({
+            mode: 'single-audit',
+            report: toPublicReport(rawReport),
+            redactPaths
+          });
+          dataBuffer = Buffer.from(renderWeldedShutProofHtml(proofModel), 'utf8');
+        } else {
+          dataBuffer = Buffer.from(
+            sanitizeTextForWeldShield(fs.readFileSync(artifactPath, 'utf8'), { redactPaths }),
+            'utf8'
+          );
+        }
+      } else if (baseName === 'welded-shut-proof.md') {
+        if (rawReport) {
+          const proofModel = buildWeldedShutProofModel({
+            mode: 'single-audit',
+            report: toPublicReport(rawReport),
+            redactPaths
+          });
+          dataBuffer = Buffer.from(renderWeldedShutMarkdown(proofModel), 'utf8');
+        } else {
+          dataBuffer = Buffer.from(
+            sanitizeTextForWeldShield(fs.readFileSync(artifactPath, 'utf8'), { redactPaths }),
+            'utf8'
+          );
+        }
+      } else if (baseName === 'sbom.cdx.json') {
+        dataBuffer = Buffer.from(
+          sanitizeTextForWeldShield(fs.readFileSync(artifactPath, 'utf8'), { redactPaths }),
+          'utf8'
+        );
+      } else if (baseName === 'scorecard.pdf') {
+        if (!rawReport) {
+          throw new DashboardHttpError(
+            409,
+            'Cannot serve WeldShield-sanitized PDF without a saved source report.'
+          );
+        }
+        const publicReport = toPublicReport(rawReport);
+        const sanitizedHtml = renderScorecardHtml(publicReport, { publicMode: true });
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pw-pub-pdf-'));
+        const tmpPdfPath = path.join(tmpDir, 'scorecard.pdf');
+        try {
+          await renderHtmlToPdf(sanitizedHtml, tmpPdfPath);
+          dataBuffer = fs.readFileSync(tmpPdfPath);
+        } finally {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+      } else {
+        dataBuffer = fs.readFileSync(artifactPath);
+      }
+    } else if (subDir === 'runs' && !wantPublic && baseName === 'scorecard.html') {
+      const rawReport = store.loadRunReport(safeId);
+      if (rawReport) {
+        dataBuffer = Buffer.from(renderScorecardHtml(rawReport), 'utf8');
+      } else {
+        dataBuffer = fs.readFileSync(artifactPath);
+      }
+    } else {
+      dataBuffer = fs.readFileSync(artifactPath);
+    }
+
+    if (wantPreview) {
+      if (!PREVIEWABLE_EXTENSIONS.has(ext)) {
+        throw new DashboardHttpError(400, 'Preview is only supported for text, JSON, SARIF, Markdown, SVG, and HTML artifacts.');
+      }
+      const previewPayload: ArtifactPreviewResponse = {
+        fileName: baseName,
+        content: dataBuffer.toString('utf8')
+      };
+      sendJson(res, 200, previewPayload);
+      return;
+    }
+
+    const contentType = MIME_TYPES[ext] ?? 'application/octet-stream';
+    const headers: Record<string, string> = {
+      'Content-Type': contentType,
+      'Content-Length': String(dataBuffer.byteLength)
+    };
+    if (wantDownload) {
+      headers['Content-Disposition'] = `attachment; filename="${baseName}"`;
+    }
+    res.writeHead(200, buildSecurityHeaders(headers));
+    res.end(dataBuffer);
+  };
+
+  const serveStaticAsset = (res: http.ServerResponse, pathname: string): void => {
+    if (!fs.existsSync(uiDir)) {
+      sendJson(res, 503, { error: 'Dashboard UI assets are not built yet.' });
+      return;
+    }
+    const resolvedUiRoot = fs.realpathSync(uiDir);
+    const relativePath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+    const candidate = path.resolve(resolvedUiRoot, relativePath);
+
+    const hasExtension = path.extname(relativePath) !== '';
+    let targetFile = candidate;
+
+    if (!fs.existsSync(targetFile) || !fs.statSync(targetFile).isFile()) {
+      if (hasExtension) {
+        sendJson(res, 404, { error: 'Static asset not found.' });
+        return;
+      }
+      targetFile = path.resolve(resolvedUiRoot, 'index.html');
+      if (!fs.existsSync(targetFile)) {
+        sendJson(res, 404, { error: 'Dashboard index.html not found.' });
+        return;
+      }
+    }
+
+    const realTarget = fs.realpathSync(targetFile);
+    if (!realTarget.startsWith(resolvedUiRoot + path.sep)) {
+      throw new DashboardHttpError(403, 'Static asset path traversal blocked.');
+    }
+
+    const ext = path.extname(realTarget).toLowerCase();
+    const contentType = MIME_TYPES[ext] ?? 'application/octet-stream';
+    const content = fs.readFileSync(realTarget);
+    res.writeHead(
+      200,
+      buildSecurityHeaders({
+        'Content-Type': contentType,
+        'Content-Length': String(content.byteLength)
+      })
+    );
+    res.end(content);
+  };
+
+  const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
+    const method = (req.method ?? 'GET').toUpperCase();
+    assertLocalHostHeader(req, boundPort, companionOrigin);
+
+    const parsedUrl = new URL(req.url ?? '/', `http://${host}:${boundPort}`);
+    const pathname = parsedUrl.pathname;
+    const isApiRoute = pathname.startsWith('/api/');
+    const isMutating = method === 'POST' || method === 'DELETE' || method === 'PUT' || method === 'PATCH';
+    const isLaunchTokenExchange = method === 'GET' && pathname === '/' && parsedUrl.searchParams.has('token');
+
+    assertOriginAndFetchMetadata(
+      req,
+      boundPort,
+      isMutating,
+      isApiRoute,
+      companionOrigin,
+      isLaunchTokenExchange
+    );
+
+    // 1. Launch-token exchange on GET /?token=<tok> -> 303 See Other Location: '/'
+    if (method === 'GET' && pathname === '/' && parsedUrl.searchParams.has('token')) {
+      const clientKey = req.socket.remoteAddress ?? 'local';
+      rateLimit(launchTokenLimiter, clientKey);
+      const providedToken = parsedUrl.searchParams.get('token') ?? '';
+      if (!constantTimeTokenMatch(providedToken, launchToken)) {
+        throw new DashboardHttpError(403, 'Invalid launch token.');
+      }
+      launchTokenLimiter.reset(clientKey);
+      const session = sessions.create({ scope: 'operator', label: 'Desktop Operator' });
+      res.writeHead(
+        303,
+        buildSecurityHeaders({
+          Location: '/',
+          'Set-Cookie': formatHttpOnlySessionCookie(
+            session.sessionId,
+            isForwardedHttpsFromLoopback(req)
+          )
+        })
+      );
+      res.end();
+      return;
+    }
+
+    // 1b. Companion single-use pairing exchange on GET /?pair=<tok> -> 303 See Other Location: '/'
+    if (method === 'GET' && pathname === '/' && parsedUrl.searchParams.has('pair')) {
+      const clientKey = req.socket.remoteAddress ?? 'local';
+      rateLimit(pairLimiter, clientKey);
+      const providedPair = parsedUrl.searchParams.get('pair') ?? '';
+      const redeemed = pairingStore.redeem(providedPair);
+      if (!redeemed) {
+        throw new DashboardHttpError(401, 'Invalid, expired, or already-used pairing token.');
+      }
+      pairLimiter.reset(clientKey);
+      const session = sessions.create({ scope: redeemed.scope, label: 'Paired Phone' });
+      res.writeHead(
+        303,
+        buildSecurityHeaders({
+          Location: '/',
+          'Set-Cookie': formatHttpOnlySessionCookie(
+            session.sessionId,
+            isForwardedHttpsFromLoopback(req)
+          )
+        })
+      );
+      res.end();
+      return;
+    }
+
+    // 2. Public auth endpoints
+    if (method === 'GET' && pathname === '/api/session') {
+      const session = sessions.getFromRequest(req);
+      const payload: SessionResponse = {
+        authenticated: Boolean(session),
+        ...(session
+          ? {
+              csrfToken: session.csrfToken,
+              scope: session.scope,
+              publicId: session.publicId,
+              ...(session.scope === 'operator'
+                ? {
+                    ...(workspaceRoot ? { workspaceRoot } : {}),
+                    exchangeDir
+                  }
+                : {})
+            }
+          : {}),
+        auditorCount,
+        bugClassCount,
+        ...(companionOrigin ? { companionOrigin } : {}),
+        activeSessionCount: sessions.size(),
+        blockPrivateTargets
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/unlock') {
+      const clientKey = req.socket.remoteAddress ?? 'local';
+      rateLimit(unlockLimiter, clientKey);
+      const body = await readJsonBodyWithinLimit<{ token?: unknown }>(req);
+      const providedToken = typeof body.token === 'string' ? body.token.trim() : '';
+      if (!constantTimeTokenMatch(providedToken, launchToken)) {
+        throw new DashboardHttpError(403, 'Invalid launch token.');
+      }
+      unlockLimiter.reset(clientKey);
+      const session = sessions.create({ scope: 'operator', label: 'Desktop Operator' });
+      sendJson(
+        res,
+        200,
+        {
+          authenticated: true,
+          csrfToken: session.csrfToken,
+          scope: session.scope,
+          publicId: session.publicId
+        },
+        {
+          'Set-Cookie': formatHttpOnlySessionCookie(
+            session.sessionId,
+            isForwardedHttpsFromLoopback(req)
+          )
+        }
+      );
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/logout') {
+      const session = requireAuthenticatedSession(req, true);
+      sessions.delete(session.sessionId);
+      sendJson(
+        res,
+        200,
+        { authenticated: false },
+        { 'Set-Cookie': formatClearSessionCookie() }
+      );
+      return;
+    }
+
+    // 3. Static UI assets (non-/api/ GET)
+    if (!isApiRoute) {
+      if (method !== 'GET' && method !== 'HEAD') {
+        throw new DashboardHttpError(405, 'Method not allowed.');
+      }
+      serveStaticAsset(res, pathname);
+      return;
+    }
+
+    // 4. Authenticated API routes
+    if (method === 'GET' && pathname === '/api/auditors') {
+      const session = requireAuthenticatedSession(req, false);
+      void session;
+      const lifetimeMap = store.getAuditorLifetimeStats();
+      const auditors: AuditorCatalogEntry[] = auditorCatalog.map((a) => ({
+        ...a,
+        lifetimeStats: lifetimeMap[a.id] ?? {
+          scansRun: 0,
+          findingsCaught: 0,
+          p0Caught: 0,
+          p1Caught: 0,
+          p2Caught: 0,
+          lastRunAt: null
+        }
+      }));
+      const payload: AuditorsResponse = { auditors };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/guide') {
+      const session = requireAuthenticatedSession(req, false);
+      void session;
+      const mdPath = resolveUserGuideMarkdownPath();
+      if (!mdPath) {
+        throw new DashboardHttpError(404, 'User Guide markdown file is not available.');
+      }
+      const payload: UserGuideResponse = {
+        markdown: fs.readFileSync(mdPath, 'utf8'),
+        pdfAvailable: resolveUserGuidePdfPath() !== null
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/guide/pdf') {
+      const session = requireAuthenticatedSession(req, false);
+      void session;
+      const pdfPath = resolveUserGuidePdfPath();
+      if (!pdfPath) {
+        throw new DashboardHttpError(404, 'User Guide PDF has not been built yet. Run npm.cmd run build:guide.');
+      }
+      const pdfBytes = fs.readFileSync(pdfPath);
+      res.writeHead(
+        200,
+        buildSecurityHeaders({
+          'Content-Type': 'application/pdf',
+          'Content-Length': String(pdfBytes.byteLength),
+          'Content-Disposition': 'attachment; filename="ProdWeld-User-Guide.pdf"'
+        })
+      );
+      res.end(pdfBytes);
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/runs') {
+      const session = requireAuthenticatedSession(req, false);
+      void session;
+      const payload: RunsListResponse = {
+        activeRunId: scanManager.getActiveRunId(),
+        runs: store.listRuns()
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/runs') {
+      const session = requireOperatorSession(req);
+      void session;
+      const body = await readJsonBodyWithinLimit<Partial<StartRunRequest>>(req);
+      const tier = parseTier(body.tier);
+      const repoPath =
+        typeof body.repoPath === 'string' && body.repoPath.trim()
+          ? validateOperatorPath(body.repoPath, 'dir', workspaceRoot)
+          : undefined;
+      const staticDir =
+        typeof body.staticDir === 'string' && body.staticDir.trim()
+          ? validateOperatorPath(body.staticDir, 'dir', workspaceRoot)
+          : undefined;
+      const storageStatePath =
+        typeof body.storageStatePath === 'string' && body.storageStatePath.trim()
+          ? validateOperatorPath(body.storageStatePath, 'json-file', workspaceRoot)
+          : undefined;
+      const url =
+        typeof body.url === 'string' && body.url.trim()
+          ? await validateTargetUrl(body.url, boundPort, blockPrivateTargets)
+          : undefined;
+
+      if (!repoPath && !url && !staticDir) {
+        throw new DashboardHttpError(400, 'Provide at least one target: repoPath, url, or staticDir.');
+      }
+
+      const fuzzEnabled = body.fuzz === true && tier === 'release';
+      const rawFuzzSeed = fuzzEnabled && typeof body.fuzzSeed === 'string' ? body.fuzzSeed : '';
+      const sanitizedFuzzSeed = rawFuzzSeed.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 128);
+      const rawBaseRef = typeof body.baseRef === 'string' ? body.baseRef.replace(/[\u0000-\u001f\u007f\s]/g, '').trim().slice(0, 128) : '';
+      const rawTenantAToken = typeof body.tenantAToken === 'string' ? body.tenantAToken.replace(/[\r\n\u0000-\u001f\u007f]/g, '').trim().slice(0, 2048) : '';
+      const rawTenantBToken = typeof body.tenantBToken === 'string' ? body.tenantBToken.replace(/[\r\n\u0000-\u001f\u007f]/g, '').trim().slice(0, 2048) : '';
+      const gitHistoryLimit =
+        typeof body.gitHistoryLimit === 'number' && Number.isFinite(body.gitHistoryLimit) && body.gitHistoryLimit > 0
+          ? Math.min(500, Math.max(1, Math.floor(body.gitHistoryLimit)))
+          : undefined;
+
+      const startReq: StartRunRequest = {
+        tier,
+        ...(typeof body.label === 'string' && body.label.trim() ? { label: body.label.trim() } : {}),
+        ...(repoPath ? { repoPath } : {}),
+        ...(url ? { url } : {}),
+        ...(staticDir ? { staticDir } : {}),
+        ...(parseStringArray(body.routes) ? { routes: parseStringArray(body.routes) } : {}),
+        ...(body.crawl !== undefined ? { crawl: Boolean(body.crawl) } : {}),
+        ...(typeof body.maxPages === 'number' && Number.isFinite(body.maxPages) ? { maxPages: body.maxPages } : {}),
+        ...(body.online !== undefined ? { online: Boolean(body.online) } : {}),
+        ...(body.semgrep !== undefined ? { semgrep: Boolean(body.semgrep) } : {}),
+        ...(body.publicMode !== undefined ? { publicMode: Boolean(body.publicMode) } : {}),
+        ...(body.renderPdf !== undefined ? { renderPdf: Boolean(body.renderPdf) } : {}),
+        ...(storageStatePath ? { storageStatePath } : {}),
+        ...(fuzzEnabled ? { fuzz: true } : {}),
+        ...(fuzzEnabled && sanitizedFuzzSeed ? { fuzzSeed: sanitizedFuzzSeed } : {}),
+        ...(rawBaseRef ? { baseRef: rawBaseRef } : {}),
+        ...(rawTenantAToken ? { tenantAToken: rawTenantAToken } : {}),
+        ...(rawTenantBToken ? { tenantBToken: rawTenantBToken } : {}),
+        ...(body.generateSbom === true ? { generateSbom: true } : {}),
+        ...(body.verifySecrets === true ? { verifySecrets: true } : {}),
+        ...(gitHistoryLimit !== undefined ? { gitHistoryLimit } : {})
+      };
+
+      const started = scanManager.startRun(startReq, { brand });
+      sendJson(res, 202, started);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/autofix/preview') {
+      const session = requireOperatorSession(req);
+      void session;
+      const body = await readJsonBodyWithinLimit<Partial<AutofixPreviewRequest>>(req);
+      const repoPath =
+        typeof body.repoPath === 'string' && body.repoPath.trim()
+          ? validateOperatorPath(body.repoPath, 'dir', workspaceRoot)
+          : workspaceRoot;
+      if (!repoPath) {
+        throw new DashboardHttpError(400, 'Provide a valid local repoPath for WeldPatch preview.');
+      }
+      const validCodemodIds = new Set<string>(DETERMINISTIC_CODEMOD_CATALOG.map((c) => c.id));
+      const requestedCodemodId =
+        typeof body.codemodId === 'string' && body.codemodId.trim() ? body.codemodId.trim() : undefined;
+      if (requestedCodemodId && !validCodemodIds.has(requestedCodemodId)) {
+        throw new DashboardHttpError(400, `Unknown WeldPatch codemodId "${requestedCodemodId}".`);
+      }
+      const cfg = await loadProdWeldConfig(repoPath);
+      const ignoreDirs = cfg.ignoreDirs ?? DEFAULT_IGNORE_DIRS;
+      const ignoreFiles = cfg.ignoreFiles ?? [];
+      const report = await runAudit({ tier: 'fast', repoPath, ignoreDirs, ignoreFiles });
+      const files = collectRepoFiles(repoPath, ignoreDirs, ignoreFiles);
+      let planned = planDeterministicCodemods({ repoRoot: repoPath, files, findings: report.findings });
+      if (requestedCodemodId) {
+        planned = planned.filter((p) => p.codemodId === requestedCodemodId);
+      }
+      if (typeof body.bugClass === 'string' && body.bugClass.trim()) {
+        planned = planned.filter((p) => p.bugClass === body.bugClass!.trim());
+      }
+      const buildFocusedDiff = (beforeText: string, afterText: string) => {
+        const beforeLines = beforeText.split(/\r?\n/);
+        const afterLines = afterText.split(/\r?\n/);
+        let firstDiff = 0;
+        const minLen = Math.min(beforeLines.length, afterLines.length);
+        while (firstDiff < minLen && beforeLines[firstDiff] === afterLines[firstDiff]) {
+          firstDiff += 1;
+        }
+        let bEnd = beforeLines.length - 1;
+        let aEnd = afterLines.length - 1;
+        while (bEnd >= firstDiff && aEnd >= firstDiff && beforeLines[bEnd] === afterLines[aEnd]) {
+          bEnd -= 1;
+          aEnd -= 1;
+        }
+        const ctxStart = Math.max(0, firstDiff - 2);
+        const bSliceEnd = Math.min(beforeLines.length, bEnd + 3);
+        const aSliceEnd = Math.min(afterLines.length, aEnd + 3);
+        const hunkLines: string[] = [`@@ line ${firstDiff + 1} @@`];
+        for (let i = ctxStart; i < firstDiff; i += 1) {
+          hunkLines.push(`  ${beforeLines[i] ?? ''}`);
+        }
+        for (let i = firstDiff; i <= bEnd && i < beforeLines.length; i += 1) {
+          hunkLines.push(`- ${beforeLines[i] ?? ''}`);
+        }
+        for (let i = firstDiff; i <= aEnd && i < afterLines.length; i += 1) {
+          hunkLines.push(`+ ${afterLines[i] ?? ''}`);
+        }
+        for (let i = aEnd + 1; i < aSliceEnd; i += 1) {
+          hunkLines.push(`  ${afterLines[i] ?? ''}`);
+        }
+        return {
+          beforeSnippet: beforeLines.slice(ctxStart, bSliceEnd).join('\n').slice(0, 1200),
+          afterSnippet: afterLines.slice(ctxStart, aSliceEnd).join('\n').slice(0, 1200),
+          diffSnippet: hunkLines.join('\n').slice(0, 1400)
+        };
+      };
+      const payload: AutofixPreviewResponse = {
+        proposals: planned.slice(0, 12).map((p) => {
+          const focused = buildFocusedDiff(p.beforeContent, p.afterContent);
+          return {
+            codemodId: p.codemodId,
+            filePath: p.filePath,
+            bugClass: p.bugClass,
+            description: p.description,
+            beforeSnippet: focused.beforeSnippet,
+            afterSnippet: focused.afterSnippet,
+            diffSnippet: focused.diffSnippet
+          };
+        })
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/autofix/apply') {
+      const session = requireOperatorSession(req);
+      void session;
+      const body = await readJsonBodyWithinLimit<Partial<AutofixApplyRequest>>(req);
+      const repoPath =
+        typeof body.repoPath === 'string' && body.repoPath.trim()
+          ? validateOperatorPath(body.repoPath, 'dir', workspaceRoot)
+          : workspaceRoot;
+      if (!repoPath) {
+        throw new DashboardHttpError(400, 'Provide a valid local repoPath for WeldPatch apply.');
+      }
+      const validCodemodIds = new Set<string>(DETERMINISTIC_CODEMOD_CATALOG.map((c) => c.id));
+      let codemodIds: DeterministicCodemodId[] | undefined;
+      if (typeof body.codemodId === 'string' && body.codemodId.trim()) {
+        const trimmedId = body.codemodId.trim();
+        if (!validCodemodIds.has(trimmedId)) {
+          throw new DashboardHttpError(400, `Unknown WeldPatch codemodId "${trimmedId}".`);
+        }
+        codemodIds = [trimmedId as DeterministicCodemodId];
+      } else if (typeof body.bugClass === 'string' && body.bugClass.trim()) {
+        const requestedBugClass = body.bugClass.trim();
+        const matching = DETERMINISTIC_CODEMOD_CATALOG.filter((c) =>
+          c.bugClasses.includes(requestedBugClass)
+        ).map((c) => c.id);
+        if (matching.length === 0) {
+          throw new DashboardHttpError(
+            400,
+            `No deterministic WeldPatch codemod registered for bugClass "${requestedBugClass}".`
+          );
+        }
+        codemodIds = matching;
+      }
+      const cfg = await loadProdWeldConfig(repoPath);
+      const resFix = await runVerifiedAutoFixWithChainZeroGate({
+        repoPath,
+        apply: true,
+        ...(codemodIds ? { codemodIds } : {}),
+        ...(cfg.ignoreDirs ? { ignoreDirs: cfg.ignoreDirs } : {}),
+        ...(cfg.ignoreFiles ? { ignoreFiles: cfg.ignoreFiles } : {})
+      });
+      const payload: AutofixApplyResponse = {
+        accepted: resFix.accepted,
+        appliedToTarget: resFix.appliedToTarget,
+        rolledBack: resFix.rolledBack,
+        reason: resFix.reason,
+        scoreBefore: resFix.scoreBefore,
+        scoreAfter: resFix.scoreAfter,
+        chainsBefore: resFix.chainsBefore,
+        chainsAfter: resFix.chainsAfter,
+        chainZeroProven: resFix.chainZeroProven,
+        resolvedFindingsCount: resFix.resolvedFindingsCount,
+        newRegressionsCount: resFix.newRegressionsCount
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    // /api/runs/:runId/events (SSE)
+    const runEventsMatch = pathname.match(/^\/api\/runs\/([^/]+)\/events$/);
+    if (method === 'GET' && runEventsMatch?.[1]) {
+      const session = requireAuthenticatedSession(req, false);
+      void session;
+      const runId = safeDecodeSegment(runEventsMatch[1]);
+      if (!RUN_ID_RE.test(runId)) {
+        throw new DashboardHttpError(400, 'Invalid runId format.');
+      }
+      const meta = store.getRunMeta(runId);
+      if (!meta) {
+        throw new DashboardHttpError(404, 'Run not found.');
+      }
+
+      const headerLastId = req.headers['last-event-id'];
+      const queryLastId = parsedUrl.searchParams.get('lastEventId');
+      const rawLastId = (typeof headerLastId === 'string' ? headerLastId : queryLastId ?? '0').trim();
+      const lastEventId = /^\d+$/.test(rawLastId) ? Number.parseInt(rawLastId, 10) : 0;
+
+      res.writeHead(
+        200,
+        buildSecurityHeaders({
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no'
+        })
+      );
+      res.flushHeaders();
+
+      const writeEvent = (eventId: number, data: unknown): void => {
+        if (res.writableEnded) return;
+        res.write(`id: ${eventId}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+
+      const missed = scanManager.getEventsSince(runId, lastEventId);
+      for (const entry of missed) {
+        writeEvent(entry.id, entry.event);
+      }
+
+      if (!scanManager.isRunActive(runId)) {
+        const latestMeta = store.getRunMeta(runId);
+        if (!res.writableEnded) {
+          res.write(`event: done\ndata: ${JSON.stringify({ runId, status: latestMeta?.status ?? meta.status })}\n\n`);
+          res.end();
+        }
+        return;
+      }
+
+      const heartbeat = setInterval(() => {
+        if (!res.writableEnded) {
+          res.write(': heartbeat\n\n');
+        }
+      }, SSE_HEARTBEAT_MS);
+
+      let cleanedUp = false;
+      let unsubscribe = (): void => {};
+      const cleanup = (): void => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        clearInterval(heartbeat);
+        unsubscribe();
+      };
+
+      unsubscribe = scanManager.subscribe(
+        runId,
+        (entry) => {
+          writeEvent(entry.id, entry.event);
+        },
+        () => {
+          const latestMeta = store.getRunMeta(runId);
+          if (!res.writableEnded) {
+            res.write(`event: done\ndata: ${JSON.stringify({ runId, status: latestMeta?.status ?? 'COMPLETED' })}\n\n`);
+            res.end();
+          }
+          cleanup();
+        }
+      );
+
+      req.on('close', cleanup);
+      return;
+    }
+
+    // /api/runs/:runId/cancel
+    const runCancelMatch = pathname.match(/^\/api\/runs\/([^/]+)\/cancel$/);
+    if (method === 'POST' && runCancelMatch?.[1]) {
+      const session = requireOperatorSession(req);
+      void session;
+      const runId = safeDecodeSegment(runCancelMatch[1]);
+      if (!RUN_ID_RE.test(runId)) {
+        throw new DashboardHttpError(400, 'Invalid runId format.');
+      }
+      const cancelled = scanManager.cancelRun(runId);
+      sendJson(res, 200, cancelled);
+      return;
+    }
+
+    // /api/runs/:runId/exchange-export
+    const runExchangeExportMatch = pathname.match(/^\/api\/runs\/([^/]+)\/exchange-export$/);
+    if (method === 'GET' && runExchangeExportMatch?.[1]) {
+      const session = requireAuthenticatedSession(req, false);
+      void session;
+      const runId = safeDecodeSegment(runExchangeExportMatch[1]);
+      if (!RUN_ID_RE.test(runId)) {
+        throw new DashboardHttpError(400, 'Invalid runId format.');
+      }
+      const meta = store.getRunMeta(runId);
+      if (!meta) {
+        throw new DashboardHttpError(404, 'Run not found.');
+      }
+      const rawReport = store.loadRunReport(runId);
+      if (!rawReport) {
+        throw new DashboardHttpError(409, 'Report is not yet available for this run.');
+      }
+      const publicMode = parsedUrl.searchParams.get('publicMode') === '1';
+      const report = publicMode ? toPublicReport(rawReport) : rawReport;
+      const ruleCatalog = await buildRuleCatalog({ exchangeDir });
+      const exchangeReport = assertValidExchangeReport(
+        mapAuditReportToExchangeReport(report, { ruleCatalog })
+      );
+      const buf = Buffer.from(`${JSON.stringify(exchangeReport, null, 2)}\n`, 'utf8');
+      res.writeHead(
+        200,
+        buildSecurityHeaders({
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': String(buf.byteLength),
+          'Content-Disposition': `attachment; filename="audit-exchange-${runId}.json"`
+        })
+      );
+      res.end(buf);
+      return;
+    }
+
+    // /api/runs/:runId/demo-snapshot
+    const runDemoSnapshotMatch = pathname.match(/^\/api\/runs\/([^/]+)\/demo-snapshot$/);
+    if (method === 'GET' && runDemoSnapshotMatch?.[1]) {
+      const session = requireAuthenticatedSession(req, false);
+      void session;
+      const runId = safeDecodeSegment(runDemoSnapshotMatch[1]);
+      if (!RUN_ID_RE.test(runId)) {
+        throw new DashboardHttpError(400, 'Invalid runId format.');
+      }
+      const meta = store.getRunMeta(runId);
+      if (!meta) {
+        throw new DashboardHttpError(404, 'Run not found.');
+      }
+      const rawReport = store.loadRunReport(runId);
+      if (!rawReport) {
+        throw new DashboardHttpError(409, 'Report is not yet available for this run.');
+      }
+      const publicReport = toPublicReport(rawReport);
+      const snapshotHtml = renderScorecardHtml(publicReport, { publicMode: true });
+      const buf = Buffer.from(snapshotHtml, 'utf8');
+      res.writeHead(
+        200,
+        buildSecurityHeaders({
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': String(buf.byteLength),
+          'Content-Disposition': 'attachment; filename="prodweld-demo-snapshot.html"'
+        })
+      );
+      res.end(buf);
+      return;
+    }
+
+    // /api/runs/:runId/artifacts/:fileName
+    const runArtifactMatch = pathname.match(/^\/api\/runs\/([^/]+)\/artifacts\/([^/]+)$/);
+    if (method === 'GET' && runArtifactMatch?.[1] && runArtifactMatch[2]) {
+      const session = requireAuthenticatedSession(req, false);
+      void session;
+      const runId = safeDecodeSegment(runArtifactMatch[1]);
+      const fileName = safeDecodeSegment(runArtifactMatch[2]);
+      await serveArtifact(res, 'runs', runId, fileName, parsedUrl);
+      return;
+    }
+
+    // /api/runs/:runId (GET / DELETE)
+    const runDetailMatch = pathname.match(/^\/api\/runs\/([^/]+)$/);
+    if (runDetailMatch?.[1]) {
+      const runId = safeDecodeSegment(runDetailMatch[1]);
+      if (!RUN_ID_RE.test(runId)) {
+        throw new DashboardHttpError(400, 'Invalid runId format.');
+      }
+
+      if (method === 'GET') {
+        const session = requireAuthenticatedSession(req, false);
+        void session;
+        const meta = store.getRunMeta(runId);
+        if (!meta) {
+          throw new DashboardHttpError(404, 'Run not found.');
+        }
+        const rawReport = store.loadRunReport(runId);
+        if (!rawReport) {
+          throw new DashboardHttpError(409, 'Report is not yet available for this run.');
+        }
+        const publicMode = parsedUrl.searchParams.get('publicMode') === '1';
+        const report = publicMode ? toPublicReport(rawReport) : rawReport;
+        const compliance = summarizeCompliance(report);
+        const badge = computeBadgePayload(report);
+        const artifacts = store.listRunArtifacts(runId);
+        const payload: RunDetailResponse = {
+          meta,
+          report,
+          compliance,
+          badge,
+          artifacts,
+          publicMode
+        };
+        sendJson(res, 200, payload);
+        return;
+      }
+
+      if (method === 'DELETE') {
+        const session = requireOperatorSession(req);
+        void session;
+        if (scanManager.isRunActive(runId)) {
+          throw new DashboardHttpError(409, 'Cannot delete a run while it is actively executing.');
+        }
+        const deleted = store.deleteRun(runId);
+        if (!deleted) {
+          throw new DashboardHttpError(404, 'Run not found.');
+        }
+        sendJson(res, 200, { deleted: true });
+        return;
+      }
+    }
+
+    // /api/diff/export (GET HTML or PDF)
+    if (method === 'GET' && pathname === '/api/diff/export') {
+      const session = requireAuthenticatedSession(req, false);
+      void session;
+      const beforeRunId = (parsedUrl.searchParams.get('beforeRunId') ?? '').trim();
+      const afterRunId = (parsedUrl.searchParams.get('afterRunId') ?? '').trim();
+      const format = (parsedUrl.searchParams.get('format') ?? 'html').trim().toLowerCase();
+      const publicMode = parsedUrl.searchParams.get('publicMode') === '1';
+
+      if (!RUN_ID_RE.test(beforeRunId) || !RUN_ID_RE.test(afterRunId)) {
+        throw new DashboardHttpError(400, 'Both beforeRunId and afterRunId must be valid run IDs.');
+      }
+      if (format !== 'html' && format !== 'pdf') {
+        throw new DashboardHttpError(400, 'Invalid format. Expected html or pdf.');
+      }
+
+      const beforeRaw = store.loadRunReport(beforeRunId);
+      const afterRaw = store.loadRunReport(afterRunId);
+      if (!beforeRaw || !afterRaw) {
+        throw new DashboardHttpError(404, 'One or both selected runs do not have a saved scorecard.');
+      }
+
+      const before = publicMode ? toPublicReport(beforeRaw) : beforeRaw;
+      const after = publicMode ? toPublicReport(afterRaw) : afterRaw;
+      const diff = diffReports(before, after);
+      const diffHtml = renderDiffHtml(diff);
+
+      if (format === 'html') {
+        const htmlBuf = Buffer.from(diffHtml, 'utf8');
+        res.writeHead(
+          200,
+          buildSecurityHeaders({
+            'Content-Type': 'text/html; charset=utf-8',
+            'Content-Length': String(htmlBuf.byteLength),
+            'Content-Disposition': 'attachment; filename="diff-report.html"'
+          })
+        );
+        res.end(htmlBuf);
+        return;
+      }
+
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pw-diff-pdf-'));
+      const tmpPdfPath = path.join(tmpDir, 'diff-report.pdf');
+      try {
+        await renderHtmlToPdf(diffHtml, tmpPdfPath);
+        const pdfBuf = fs.readFileSync(tmpPdfPath);
+        res.writeHead(
+          200,
+          buildSecurityHeaders({
+            'Content-Type': 'application/pdf',
+            'Content-Length': String(pdfBuf.byteLength),
+            'Content-Disposition': 'attachment; filename="diff-report.pdf"'
+          })
+        );
+        res.end(pdfBuf);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+      return;
+    }
+
+    // /api/diff
+    if (method === 'POST' && pathname === '/api/diff') {
+      const session = requireOperatorSession(req);
+      void session;
+      const body = await readJsonBodyWithinLimit<Partial<DiffRequest>>(req);
+      const beforeRunId = typeof body.beforeRunId === 'string' ? body.beforeRunId.trim() : '';
+      const afterRunId = typeof body.afterRunId === 'string' ? body.afterRunId.trim() : '';
+      if (!RUN_ID_RE.test(beforeRunId) || !RUN_ID_RE.test(afterRunId)) {
+        throw new DashboardHttpError(400, 'Both beforeRunId and afterRunId must be valid run IDs.');
+      }
+      const beforeRaw = store.loadRunReport(beforeRunId);
+      const afterRaw = store.loadRunReport(afterRunId);
+      if (!beforeRaw || !afterRaw) {
+        throw new DashboardHttpError(404, 'One or both selected runs do not have a saved scorecard.');
+      }
+      const publicMode = Boolean(body.publicMode);
+      const before = publicMode ? toPublicReport(beforeRaw) : beforeRaw;
+      const after = publicMode ? toPublicReport(afterRaw) : afterRaw;
+      const diff = diffReports(before, after);
+      const payload: DiffResponse = {
+        diff,
+        afterBadge: computeBadgePayload(after),
+        afterRunId
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    // /api/packs (GET / POST)
+    if (method === 'GET' && pathname === '/api/packs') {
+      const session = requireAuthenticatedSession(req, false);
+      void session;
+      const payload: PacksListResponse = {
+        packs: store.listPacks()
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/packs') {
+      const session = requireOperatorSession(req);
+      void session;
+      const body = await readJsonBodyWithinLimit<Partial<CreatePackRequest>>(req);
+      const clientName = typeof body.clientName === 'string' ? body.clientName.trim() : '';
+      if (!clientName) {
+        throw new DashboardHttpError(400, 'clientName is required.');
+      }
+
+      const sourceRunId =
+        typeof body.sourceRunId === 'string' && body.sourceRunId.trim()
+          ? body.sourceRunId.trim()
+          : undefined;
+      const beforeRunId =
+        typeof body.beforeRunId === 'string' && body.beforeRunId.trim()
+          ? body.beforeRunId.trim()
+          : undefined;
+
+      let precomputedReport: AuditReport | undefined;
+      let beforeReport: AuditReport | undefined;
+      let repoPath: string | undefined;
+      let staticDir: string | undefined;
+      let url: string | undefined;
+      let stateFilePath: string | undefined;
+
+      if (sourceRunId) {
+        if (!RUN_ID_RE.test(sourceRunId)) {
+          throw new DashboardHttpError(400, 'Invalid sourceRunId format.');
+        }
+        precomputedReport = store.loadRunReport(sourceRunId);
+        if (!precomputedReport) {
+          throw new DashboardHttpError(404, 'Source run scorecard not found.');
+        }
+      } else {
+        repoPath =
+          typeof body.repoPath === 'string' && body.repoPath.trim()
+            ? validateOperatorPath(body.repoPath, 'dir', workspaceRoot)
+            : undefined;
+        staticDir =
+          typeof body.staticDir === 'string' && body.staticDir.trim()
+            ? validateOperatorPath(body.staticDir, 'dir', workspaceRoot)
+            : undefined;
+        stateFilePath =
+          typeof body.storageStatePath === 'string' && body.storageStatePath.trim()
+            ? validateOperatorPath(body.storageStatePath, 'json-file', workspaceRoot)
+            : undefined;
+        url =
+          typeof body.url === 'string' && body.url.trim()
+            ? await validateTargetUrl(body.url, boundPort, blockPrivateTargets)
+            : undefined;
+        if (!repoPath && !url && !staticDir) {
+          throw new DashboardHttpError(400, 'Provide sourceRunId or at least one target (repoPath, url, staticDir).');
+        }
+      }
+
+      if (beforeRunId) {
+        if (!RUN_ID_RE.test(beforeRunId)) {
+          throw new DashboardHttpError(400, 'Invalid beforeRunId format.');
+        }
+        beforeReport = store.loadRunReport(beforeRunId);
+        if (!beforeReport) {
+          throw new DashboardHttpError(404, 'Before run scorecard not found.');
+        }
+      }
+
+      const rawBadgeUrl =
+        typeof body.badgeUrl === 'string' && body.badgeUrl.trim()
+          ? body.badgeUrl.trim()
+          : undefined;
+      const badgeUrl = rawBadgeUrl !== undefined ? validateBadgeUrl(rawBadgeUrl) : undefined;
+
+      const cfg = repoPath ? await loadProdWeldConfig(repoPath) : {};
+      const effectiveBrand = sanitizeBrandName(body.brand, sanitizeBrandName(cfg.brand, brand));
+
+      const packId = store.generatePackId();
+      const packDir = store.ensurePackDir(packId);
+
+      const result = await runClientPack({
+        clientName,
+        packageName: typeof body.packageName === 'string' ? body.packageName : undefined,
+        badgeUrl,
+        brand: effectiveBrand,
+        outDir: packDir,
+        renderPdf: Boolean(body.renderPdf),
+        precomputedReport,
+        beforeReport,
+        repoPath,
+        url,
+        staticDir,
+        routes: parseStringArray(body.routes),
+        crawl: body.crawl !== undefined ? Boolean(body.crawl) : cfg.crawl,
+        maxPages: typeof body.maxPages === 'number' && Number.isFinite(body.maxPages) ? body.maxPages : cfg.maxPages,
+        online: body.online !== undefined ? Boolean(body.online) : cfg.online,
+        semgrep: body.semgrep !== undefined ? Boolean(body.semgrep) : cfg.semgrep,
+        storageStatePath: stateFilePath ?? cfg.storageStatePath,
+        ...(cfg.ignoreDirs ? { ignoreDirs: cfg.ignoreDirs } : {}),
+        ...(cfg.ignoreFiles ? { ignoreFiles: cfg.ignoreFiles } : {}),
+        ...(cfg.smokeFlows ? { smokeFlows: cfg.smokeFlows } : {})
+      });
+
+      const fileNames = result.files.map((f) => f.fileName);
+      verifyPackWeldShield(packDir, fileNames);
+
+      const packEntry: PackIndexEntry = {
+        packId,
+        createdAt: new Date().toISOString(),
+        clientName: result.clientName,
+        clientSlug: result.clientSlug,
+        packageName: result.packageName,
+        ...(sourceRunId ? { sourceRunId } : {}),
+        ...(beforeRunId ? { beforeRunId } : {}),
+        outDir: packDir,
+        score: result.score,
+        grade: result.grade,
+        status: result.status,
+        p0Count: result.p0Count,
+        p1Count: result.p1Count,
+        p2Count: result.p2Count,
+        badgeIncluded: result.badgeIncluded,
+        ...(result.badgeReason ? { badgeReason: result.badgeReason } : {}),
+        weldShieldVerified: result.weldShieldVerified,
+        files: result.files.map((f) => ({ fileName: f.fileName, bytes: f.bytes }))
+      };
+
+      store.upsertPack(packEntry);
+      const payload: CreatePackResponse = { packId, pack: packEntry };
+      sendJson(res, 201, payload);
+      return;
+    }
+
+    // /api/packs/:packId/artifacts/:fileName
+    const packArtifactMatch = pathname.match(/^\/api\/packs\/([^/]+)\/artifacts\/([^/]+)$/);
+    if (method === 'GET' && packArtifactMatch?.[1] && packArtifactMatch[2]) {
+      const session = requireAuthenticatedSession(req, false);
+      void session;
+      const packId = safeDecodeSegment(packArtifactMatch[1]);
+      const fileName = safeDecodeSegment(packArtifactMatch[2]);
+      await serveArtifact(res, 'packs', packId, fileName, parsedUrl);
+      return;
+    }
+
+    // /api/packs/:packId (DELETE)
+    const packDeleteMatch = pathname.match(/^\/api\/packs\/([^/]+)$/);
+    if (method === 'DELETE' && packDeleteMatch?.[1]) {
+      const session = requireOperatorSession(req);
+      void session;
+      const packId = safeDecodeSegment(packDeleteMatch[1]);
+      if (!PACK_ID_RE.test(packId)) {
+        throw new DashboardHttpError(400, 'Invalid packId format.');
+      }
+      const deleted = store.deletePack(packId);
+      if (!deleted) {
+        throw new DashboardHttpError(404, 'Client pack not found.');
+      }
+      sendJson(res, 200, { deleted: true });
+      return;
+    }
+
+    // /api/packs/:packId/download.zip
+    const packZipMatch = pathname.match(/^\/api\/packs\/([^/]+)\/download\.zip$/);
+    if (method === 'GET' && packZipMatch?.[1]) {
+      const session = requireAuthenticatedSession(req, false);
+      void session;
+      const packId = safeDecodeSegment(packZipMatch[1]);
+      if (!PACK_ID_RE.test(packId)) {
+        throw new DashboardHttpError(400, 'Invalid packId format.');
+      }
+      const pack = store.getPack(packId);
+      if (!pack) {
+        throw new DashboardHttpError(404, 'Client pack not found.');
+      }
+
+      const fileNames = pack.files.map((f) => f.fileName);
+      const entries = fileNames.map((fileName) => {
+        const containedPath = validateContainedArtifactPath(store.getDataDir(), 'packs', packId, fileName);
+        return {
+          fileName: path.basename(containedPath),
+          data: fs.readFileSync(containedPath)
+        };
+      });
+
+      const packDir = store.getPackDir(packId);
+      verifyPackWeldShield(packDir, entries.map((e) => e.fileName));
+
+      const zipBuf = buildZipBuffer(entries);
+      const safeSlug = slugifyClientName(pack.clientSlug || pack.clientName);
+      res.writeHead(
+        200,
+        buildSecurityHeaders({
+          'Content-Type': 'application/zip',
+          'Content-Length': String(zipBuf.byteLength),
+          'Content-Disposition': `attachment; filename="${safeSlug}-prodweld-pack.zip"`
+        })
+      );
+      res.end(zipBuf);
+      return;
+    }
+
+    // /api/exchange/overview
+    if (method === 'GET' && pathname === '/api/exchange/overview') {
+      const session = requireAuthenticatedSession(req, false);
+      const catalog = await buildRuleCatalog({ exchangeDir });
+      const inbox = loadGapInbox(exchangeDir);
+      const gaps = sortGapsForQueue(inbox?.gaps ?? []);
+      const aliasesLedger = loadRuleAliases(exchangeDir);
+      const fpInbox = loadFalsePositiveInbox(exchangeDir);
+      const openFalsePositivesCount = (fpInbox?.fps ?? []).filter(
+        (fp) => fp.status === 'open'
+      ).length;
+      const backlogPath = path.join(exchangeDir, 'GAP_BACKLOG.md');
+      const backlogMarkdown = fs.existsSync(backlogPath)
+        ? fs.readFileSync(backlogPath, 'utf8')
+        : '';
+      const loops = buildLoopSummary();
+      const radar = runStackRadar({
+        repoRoot: workspaceRoot ?? process.cwd(),
+        auditorIds: discoveredAuditors.map((a) => a.id)
+      });
+      const coverageGaps = radar.gaps.filter((g) => g.status !== 'covered');
+      const openGaps = gaps.filter((g) => g.status === 'proposed' || g.status === 'accepted').length;
+      const promotedGaps = gaps.filter((g) => g.status === 'implemented').length;
+      const payload: ExchangeOverviewResponse = {
+        ...(session.scope === 'operator' ? { exchangeDir } : {}),
+        counts: {
+          auditors: auditorCount,
+          rules: catalog.length,
+          learnedAliases: aliasesLedger.mappings.length,
+          openGaps,
+          promotedGaps,
+          openFalsePositivesCount,
+          weldLabCatchRate: loops.weldLab.recallCatchRate ?? null,
+          osvKevStatus: formatOsvKevStatus(loops),
+          virtualPatchCount: loops.patches.virtualPatchCount
+        },
+        catalog,
+        gaps,
+        aliases: aliasesLedger.mappings,
+        backlogMarkdown,
+        loops,
+        coverageGaps
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    // /api/exchange/taxonomy (GET: operator + readonly)
+    if (method === 'GET' && pathname === '/api/exchange/taxonomy') {
+      const session = requireAuthenticatedSession(req, false);
+      void session;
+      const bugClasses = discoveredAuditors.flatMap((a) => a.bugClasses);
+      const auditorIds = discoveredAuditors.map((a) => a.id);
+      const taxonomy = evaluateTaxonomyCoverage({ bugClasses, auditorIds });
+      const radar = runStackRadar({
+        repoRoot: workspaceRoot ?? process.cwd(),
+        auditorIds
+      });
+      const payload: TaxonomyCoverageResponse = {
+        taxonomy,
+        radar
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    // /api/exchange/summary
+    if (method === 'GET' && pathname === '/api/exchange/summary') {
+      const session = requireAuthenticatedSession(req, false);
+      const catalog = await buildRuleCatalog({ exchangeDir });
+      const inbox = loadGapInbox(exchangeDir);
+      const gaps = inbox?.gaps ?? [];
+      const aliasesLedger = loadRuleAliases(exchangeDir);
+      const fpInbox = loadFalsePositiveInbox(exchangeDir);
+      const openGaps = gaps.filter((g) => g.status === 'proposed' || g.status === 'accepted').length;
+      const promotedGaps = gaps.filter((g) => g.status === 'implemented').length;
+      const openFalsePositivesCount = (fpInbox?.fps ?? []).filter(
+        (fp) => fp.status === 'open'
+      ).length;
+      const payload: ExchangeSummaryResponse = {
+        ...(session.scope === 'operator' ? { exchangeDir } : {}),
+        auditors: auditorCount,
+        rules: catalog.length,
+        learnedAliases: aliasesLedger.mappings.length,
+        openGaps,
+        promotedGaps,
+        openFalsePositivesCount
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    // /api/exchange/false-positives (GET: operator + readonly)
+    if (method === 'GET' && pathname === '/api/exchange/false-positives') {
+      const session = requireAuthenticatedSession(req, false);
+      const fpInbox = loadFalsePositiveInbox(exchangeDir);
+      const falsePositives = sortFpsForQueue(fpInbox?.fps ?? []);
+      const openCount = falsePositives.filter((fp) => fp.status === 'open').length;
+      const effectiveLedger = fpInbox ?? {
+        schemaVersion: AUDIT_EXCHANGE_SCHEMA_VERSION,
+        updatedAt: new Date().toISOString(),
+        fps: falsePositives
+      };
+      const payload: FalsePositivesListResponse = {
+        ...(session.scope === 'operator' ? { exchangeDir } : {}),
+        falsePositives,
+        backlogMarkdown: renderFpBacklogMarkdown(effectiveLedger),
+        openCount
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    // /api/exchange/false-positives (POST: operator-only, default 32_768 byte cap)
+    if (method === 'POST' && pathname === '/api/exchange/false-positives') {
+      const session = requireOperatorSession(req);
+      void session;
+      const body = await readJsonBodyWithinLimit<Partial<ReportFalsePositiveRequest>>(req);
+      const auditorId = readRequiredString(body.auditorId, 'auditorId');
+      if (!/^[a-z0-9][a-z0-9-]{0,63}$/i.test(auditorId)) {
+        throw new DashboardHttpError(400, 'Invalid auditorId format.');
+      }
+      const ruleId = readRequiredString(body.ruleId, 'ruleId');
+      if (!/^[a-z0-9][a-z0-9._:-]{0,95}$/i.test(ruleId)) {
+        throw new DashboardHttpError(400, 'Invalid ruleId format.');
+      }
+      const reason = readRequiredString(body.reason, 'reason');
+      const sanitizedSnippet = readRequiredString(body.sanitizedSnippet, 'sanitizedSnippet');
+      const severity = typeof body.severity === 'string' ? body.severity.trim() : '';
+      if (!VALID_FP_SEVERITIES.has(severity as 'P0' | 'P1' | 'P2')) {
+        throw new DashboardHttpError(400, 'Invalid severity. Expected P0, P1, or P2.');
+      }
+      const redactList = [workspaceRoot, exchangeDir].filter((p): p is string => Boolean(p));
+      const redactPaths = redactList.length > 0 ? redactList : undefined;
+      const ruleFamily =
+        typeof body.ruleFamily === 'string' && body.ruleFamily.trim().length > 0
+          ? body.ruleFamily.trim()
+          : resolveRuleFamily(ruleId);
+      const sourceTool =
+        typeof body.sourceTool === 'string' && body.sourceTool.trim().length > 0
+          ? body.sourceTool.trim()
+          : 'prodweld-dashboard';
+      const target =
+        typeof body.target === 'string' && body.target.trim().length > 0
+          ? body.target.trim()
+          : undefined;
+
+      const scrubbedReason = sanitizeTextForWeldShield(reason, { redactPaths });
+      const scrubbedSnippet = sanitizeTextForWeldShield(sanitizedSnippet, { redactPaths });
+      const fpId = buildDeterministicFpId({
+        auditorId,
+        ruleId,
+        reason: scrubbedReason,
+        sanitizedSnippet: scrubbedSnippet
+      });
+
+      const proposal: FalsePositiveProposal = {
+        schemaVersion: AUDIT_EXCHANGE_SCHEMA_VERSION,
+        fpId,
+        sourceTool,
+        reportedAt: new Date().toISOString(),
+        auditorId,
+        ruleId,
+        ruleFamily,
+        severity: severity as 'P0' | 'P1' | 'P2',
+        reason: scrubbedReason,
+        sanitizedSnippet: scrubbedSnippet,
+        ...(target !== undefined ? { target } : {}),
+        status: 'open',
+        seenCount: 1
+      };
+
+      const result: IngestFpResult = ingestFalsePositives({
+        proposals: [proposal],
+        exchangeDir,
+        redactPaths
+      });
+      sendJson(res, 201, result);
+      return;
+    }
+
+    // /api/exchange/false-positives/:fpId/status (POST: operator-only)
+    const fpStatusMatch = pathname.match(/^\/api\/exchange\/false-positives\/([^/]+)\/status$/);
+    if (method === 'POST' && fpStatusMatch?.[1]) {
+      const session = requireOperatorSession(req);
+      void session;
+      const fpId = validateSafeFpId(safeDecodeSegment(fpStatusMatch[1]));
+      const body = await readJsonBodyWithinLimit<Partial<UpdateFalsePositiveStatusRequest>>(req);
+      const status = typeof body.status === 'string' ? (body.status.trim() as ExchangeFpStatus) : undefined;
+      if (!status || !VALID_FP_STATUSES.has(status)) {
+        throw new DashboardHttpError(
+          400,
+          'Invalid status. Expected open, confirmed-fix, wont-fix, or resolved.'
+        );
+      }
+      let updated: UpdateFpStatusResult;
+      try {
+        updated = updateFalsePositiveStatus({ fpId, status, exchangeDir });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/not found/i.test(msg)) {
+          throw new DashboardHttpError(404, msg);
+        }
+        throw err;
+      }
+      sendJson(res, 200, updated);
+      return;
+    }
+
+    // /api/exchange/gaps/ingest (operator-only, 512 KB cap, max 200 proposals)
+    if (method === 'POST' && pathname === '/api/exchange/gaps/ingest') {
+      const session = requireOperatorSession(req);
+      void session;
+      const body = await readJsonBodyWithinLimit<IngestGapsApiRequest>(req, MAX_INGEST_JSON_BYTES);
+      let proposals: unknown[];
+      if (Array.isArray(body.proposals)) {
+        proposals = body.proposals;
+      } else if (typeof body.rawJson === 'string') {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(body.rawJson);
+        } catch {
+          throw new DashboardHttpError(400, 'rawJson must be valid JSON.');
+        }
+        if (Array.isArray(parsed)) {
+          proposals = parsed;
+        } else if (
+          parsed !== null &&
+          typeof parsed === 'object' &&
+          Array.isArray((parsed as Record<string, unknown>).proposals)
+        ) {
+          proposals = (parsed as { proposals: unknown[] }).proposals;
+        } else {
+          throw new DashboardHttpError(
+            400,
+            'rawJson must be a JSON array or an object containing a "proposals" array.'
+          );
+        }
+      } else {
+        throw new DashboardHttpError(
+          400,
+          'Provide either a "proposals" array or a "rawJson" string.'
+        );
+      }
+      if (proposals.length > MAX_INGEST_PROPOSALS) {
+        throw new DashboardHttpError(
+          400,
+          `Too many gap proposals in one request (received ${proposals.length}, max ${MAX_INGEST_PROPOSALS}).`
+        );
+      }
+      const result: IngestGapsApiResponse = await ingestGapProposals({
+        proposals,
+        exchangeDir
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    // /api/exchange/discovery (GET: operator + readonly)
+    if (method === 'GET' && pathname === '/api/exchange/discovery') {
+      const session = requireAuthenticatedSession(req, false);
+      void session;
+      const catalog = await buildRuleCatalog({ exchangeDir });
+      const inbox = loadGapInbox(exchangeDir);
+      const fpInbox = loadFalsePositiveInbox(exchangeDir);
+      const existingFeed = loadDiscoveryFeed(exchangeDir);
+      const feed =
+        existingFeed ??
+        (await buildAndWriteDiscoveryFeed({ exchangeDir })).feed;
+      const fusionProposals = loadFusionProposals(exchangeDir);
+      const openGaps = (inbox?.gaps ?? []).filter(
+        (g) => g.status === 'proposed' || g.status === 'accepted'
+      ).length;
+      const openFpCount = (fpInbox?.fps ?? []).filter((f) => f.status === 'open').length;
+
+      let confirmed = 0;
+      let overturned = 0;
+      let lastHarvestAt: string | null = existingFeed?.generatedAt ?? null;
+      const corpusBenchPath = path.join(workspaceRoot ?? process.cwd(), 'calibration', 'corpusBenchmark.json');
+      if (fs.existsSync(corpusBenchPath)) {
+        try {
+          const bench = JSON.parse(fs.readFileSync(corpusBenchPath, 'utf8')) as {
+            generatedAt?: string;
+            findingsConfirmed?: number;
+            findingsOverturnedByArbiter?: number;
+          };
+          confirmed = Number.isFinite(bench.findingsConfirmed) ? Number(bench.findingsConfirmed) : 0;
+          overturned = Number.isFinite(bench.findingsOverturnedByArbiter)
+            ? Number(bench.findingsOverturnedByArbiter)
+            : 0;
+          if (!lastHarvestAt && typeof bench.generatedAt === 'string') {
+            lastHarvestAt = bench.generatedAt;
+          }
+        } catch {
+          // keep defaults
+        }
+      }
+
+      const totalAdj = confirmed + overturned;
+      const precisionPct = totalAdj > 0 ? Math.round((confirmed / totalAdj) * 100) : null;
+
+      // Compute next Mon/Thu 14:00 UTC deterministically
+      const now = new Date();
+      let nextRun = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 14, 0, 0, 0));
+      for (let i = 0; i < 8; i++) {
+        const dow = nextRun.getUTCDay();
+        if ((dow === 1 || dow === 4) && nextRun.getTime() > now.getTime()) break;
+        nextRun = new Date(nextRun.getTime() + 86_400_000);
+      }
+
+      const forgeCatalog: ForgeCatalogEntry[] = Object.entries(FORGE_MEGA_AUDITOR_MAP).map(
+        ([chainType, meta]) => ({
+          chainType,
+          megaAuditorName: meta.megaAuditorName,
+          megaAuditorCode: meta.megaAuditorCode,
+          title: FORGE_MEGA_AUDITOR_DESCRIPTIONS[chainType]?.title ?? chainType,
+          description:
+            FORGE_MEGA_AUDITOR_DESCRIPTIONS[chainType]?.description ??
+            'Multi-auditor compound exploit fusion rule.',
+          ruleKind: 'bespoke' as const
+        })
+      );
+      forgeCatalog.push({
+        chainType: 'hotspot-convergence-fusion',
+        megaAuditorName: 'ForgeNexus (Rule 10 Dynamic)',
+        megaAuditorCode: 'PW-FORGE-*',
+        title: 'Dynamic Hotspot Convergence Synthesis',
+        description: 'Automatically synthesizes a deterministic Forge<RootA><RootB> Mega-Auditor for any unseen co-occurring auditor pair.',
+        ruleKind: 'dynamic-rule-10'
+      });
+
+      const payload: DiscoveryFeedResponse = {
+        ...(session.scope === 'operator' ? { exchangeDir } : {}),
+        mode: 'local',
+        feed,
+        fusionProposals,
+        sentinel: {
+          cadenceLabel: 'Mon & Thu 14:00 UTC',
+          cron: '0 14 * * 1,4',
+          nextRunUtc: nextRun.toISOString(),
+          lastHarvestAt,
+          workflowFile: '.github/workflows/prodweld-autonomous-evolution.yml'
+        },
+        arbiterPrecision: {
+          confirmed,
+          overturned,
+          precisionPct,
+          openFpCount
+        },
+        counts: {
+          auditors: discoveredAuditors.length,
+          bugClasses: catalog.length,
+          forgeChains: Object.keys(FORGE_MEGA_AUDITOR_MAP).length,
+          openGaps,
+          fusionProposals: fusionProposals.length
+        },
+        forgeCatalog
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    // /api/exchange/fusions (GET: operator + readonly)
+    if (method === 'GET' && pathname === '/api/exchange/fusions') {
+      const session = requireAuthenticatedSession(req, false);
+      void session;
+      const proposals = loadFusionProposals(exchangeDir);
+      const payload: FusionProposalsResponse = {
+        ...(session.scope === 'operator' ? { exchangeDir } : {}),
+        proposals,
+        backlogMarkdown: renderFusionBacklogMarkdown(proposals)
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    // /api/exchange/fusions/mine (POST: operator-only)
+    if (method === 'POST' && pathname === '/api/exchange/fusions/mine') {
+      const session = requireOperatorSession(req);
+      void session;
+      const rootDir = workspaceRoot ?? process.cwd();
+      const minedA = mineFusionProposalsFromDir(path.join(rootDir, 'out'), { minCoOccurrences: 1 });
+      const minedB = mineFusionProposalsFromDir(path.join(store.getDataDir(), 'runs'), { minCoOccurrences: 1 });
+      const combined = [...minedA.proposals, ...minedB.proposals];
+      const ingestRes = ingestFusionProposals(exchangeDir, combined);
+      const proposals = loadFusionProposals(exchangeDir);
+      sendJson(res, 200, {
+        reportsScanned: minedA.reportsScanned + minedB.reportsScanned,
+        added: ingestRes.added,
+        updated: ingestRes.updated,
+        total: ingestRes.total,
+        proposals
+      });
+      return;
+    }
+
+    // /api/exchange/fusions/:proposalId (PATCH: operator-only)
+    const fusionPatchMatch = pathname.match(/^\/api\/exchange\/fusions\/([^/]+)$/);
+    if (method === 'PATCH' && fusionPatchMatch?.[1]) {
+      const session = requireOperatorSession(req);
+      void session;
+      const proposalId = safeDecodeSegment(fusionPatchMatch[1]);
+      if (!/^[a-z0-9][a-z0-9._-]{0,120}$/i.test(proposalId)) {
+        throw new DashboardHttpError(400, 'Invalid fusion proposalId format.');
+      }
+      const body = await readJsonBodyWithinLimit<{ status?: string }>(req);
+      const status = typeof body.status === 'string' ? (body.status.trim() as FusionProposalStatus) : undefined;
+      if (!status || !new Set(['proposed', 'accepted', 'implemented', 'wont-fix']).has(status)) {
+        throw new DashboardHttpError(
+          400,
+          'Invalid status. Expected proposed, accepted, implemented, or wont-fix.'
+        );
+      }
+      const updated = updateFusionProposalStatus(exchangeDir, proposalId, status);
+      if (!updated) {
+        throw new DashboardHttpError(404, `Fusion proposal "${proposalId}" not found.`);
+      }
+      sendJson(res, 200, {
+        proposal: updated.proposal,
+        proposals: updated.proposals
+      });
+      return;
+    }
+
+    // /api/exchange/discovery/run & /api/exchange/run (POST: operator-only bounded local harvest runner)
+    if (
+      method === 'POST' &&
+      (pathname === '/api/exchange/discovery/run' || pathname === '/api/exchange/run')
+    ) {
+      const session = requireOperatorSession(req);
+      void session;
+      const body = await readJsonBodyWithinLimit<{ mode?: string }>(req);
+      const modeRaw = typeof body.mode === 'string' ? body.mode.trim().toLowerCase() : 'full';
+      const validModes = new Set<DiscoveryRunnerMode>(['full', 'quarry', 'corpus', 'radar']);
+      if (!validModes.has(modeRaw as DiscoveryRunnerMode)) {
+        throw new DashboardHttpError(400, 'Invalid discovery runner mode. Expected full, quarry, corpus, or radar.');
+      }
+      const mode = modeRaw as DiscoveryRunnerMode;
+      const rootDir = workspaceRoot ?? process.cwd();
+      const outputLines: string[] = [];
+      let ossClusters: Awaited<ReturnType<typeof mineOssBugPatterns>>['clusters'] | undefined;
+
+      if (mode === 'radar' || mode === 'full') {
+        const radar = runStackRadar({
+          repoRoot: rootDir,
+          auditorIds: discoveredAuditors.map((a) => a.id)
+        });
+        const uncovered = radar.gaps.filter((g) => g.status === 'uncovered').length;
+        outputLines.push(
+          `ArcRadar: ${radar.detectedStacks.length} stack(s) detected, ${radar.partialCount} partial, ${uncovered} uncovered.`
+        );
+      }
+
+      if (mode === 'quarry' || mode === 'full') {
+        const quarry = await mineOssBugPatterns({ online: false });
+        ossClusters = quarry.clusters;
+        outputLines.push(
+          `WeldQuarry (${quarry.mode}): ${quarry.reposScanned} repos, ${quarry.clusters.length} cluster(s), ${quarry.proposals.length} proposal(s).`
+        );
+      }
+
+      if (mode === 'corpus' || mode === 'full') {
+        const corpusOut = path.join(store.getDataDir(), 'discovery-corpus');
+        const corpus = await runCorpusHarvest({
+          online: false,
+          ingest: true,
+          exchangeDir,
+          outDir: corpusOut
+        });
+        outputLines.push(
+          `WeldCorpus (offline-safe): ${corpus.archetypesConfigured} archetypes configured, ${corpus.ghsaAdvisoriesAnalyzed} GHSA analyzed, ${corpus.stackGapsDetected.length} stack gap(s).`
+        );
+      }
+
+      if (mode === 'full') {
+        const minedA = mineFusionProposalsFromDir(path.join(rootDir, 'out'), { minCoOccurrences: 1 });
+        const minedB = mineFusionProposalsFromDir(path.join(store.getDataDir(), 'runs'), { minCoOccurrences: 1 });
+        const merged = [...minedA.proposals, ...minedB.proposals];
+        if (merged.length > 0) {
+          ingestFusionProposals(exchangeDir, merged);
+        }
+        outputLines.push(
+          `WeldChain Fusion Miner: scanned ${minedA.reportsScanned + minedB.reportsScanned} report(s), ${merged.length} proposal(s).`
+        );
+      }
+
+      const classified = await buildAndWriteDiscoveryFeed({
+        exchangeDir,
+        ...(ossClusters ? { ossClusters } : {})
+      });
+      outputLines.push(
+        `Signal Classifier: ${classified.feed.summary.total} item(s) — ${classified.feed.summary.newAuditorCandidates} new, ${classified.feed.summary.existingAuditorUpgrades} upgrade, ${classified.feed.summary.alreadyCoveredAliases} covered, ${classified.feed.summary.outOfScopeNoise} noise.`
+      );
+
+      const payload: DiscoveryRunResponse = {
+        ok: true,
+        mode,
+        status: 'COMPLETED',
+        ranAt: new Date().toISOString(),
+        outputLines,
+        feed: classified.feed,
+        fusionProposals: loadFusionProposals(exchangeDir)
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    // /api/exchange/gaps/:gapId/scaffold-preview (POST: operator-only dry-run, zero disk writes)
+    const gapPreviewMatch = pathname.match(/^\/api\/exchange\/gaps\/([^/]+)\/scaffold-preview$/);
+    if (method === 'POST' && gapPreviewMatch?.[1]) {
+      const session = requireOperatorSession(req);
+      void session;
+      const gapId = validateSafeGapId(safeDecodeSegment(gapPreviewMatch[1]));
+      const inbox = loadGapInbox(exchangeDir);
+      const feed = loadDiscoveryFeed(exchangeDir);
+      const gap = inbox?.gaps.find((g) => g.gapId === gapId);
+      const discItem = feed?.items.find((i) => i.id === gapId || i.sourceId === gapId);
+      if (!gap && !discItem) {
+        throw new DashboardHttpError(404, `Gap or discovery candidate "${gapId}" not found.`);
+      }
+
+      const rawId = gap
+        ? gap.suggestedRuleId || gap.gapId
+        : discItem?.suggestedAuditorId || discItem?.targetAuditorId || discItem?.ruleFamily || gapId;
+      const bugClass = gap
+        ? gap.suggestedRuleId || gap.ruleFamily
+        : discItem?.suggestedBugClasses?.[0] || discItem?.ruleFamily || gapId;
+      const scope = discItem?.suggestedScope ?? 'repo';
+      const tier = discItem?.suggestedTier ?? (gap?.severity === 'P0' ? 'fast' : 'push');
+      const title = gap?.title ?? discItem?.title ?? gapId;
+
+      const preview = previewBlindSpotScaffold({
+        rootDir: workspaceRoot ?? process.cwd(),
+        id: rawId,
+        scope,
+        tier,
+        bugClass,
+        title,
+        proprietaryName: discItem?.suggestedProprietaryName
+      });
+      sendJson(res, 200, preview);
+      return;
+    }
+
+    // /api/exchange/gaps/batch-plan (POST: authenticated read-only plan generation, zero disk writes)
+    if (method === 'POST' && pathname === '/api/exchange/gaps/batch-plan') {
+      const session = requireAuthenticatedSession(req, true);
+      void session;
+      let includeInLane = true;
+      try {
+        const body = await readJsonBodyWithinLimit<Partial<BuildGapBatchPlanApiRequest>>(req);
+        if (typeof body.includeInLane === 'boolean') {
+          includeInLane = body.includeInLane;
+        }
+      } catch (err) {
+        if (err instanceof DashboardHttpError && err.statusCode === 413) {
+          throw err;
+        }
+      }
+      const plan = await buildGapPromotionBatchPlan({
+        exchangeDir,
+        rootDir: workspaceRoot ?? process.cwd(),
+        includeInLane,
+        writeFiles: false
+      });
+      sendJson(res, 200, plan);
+      return;
+    }
+
+    // /api/exchange/gaps/verify-close (POST: operator-only catalog-verified closure)
+    if (method === 'POST' && pathname === '/api/exchange/gaps/verify-close') {
+      const session = requireOperatorSession(req);
+      void session;
+      let gapIds: string[] | undefined;
+      try {
+        const body = await readJsonBodyWithinLimit<Partial<VerifyCloseGapsApiRequest>>(req);
+        if (Array.isArray(body.gapIds)) {
+          gapIds = body.gapIds
+            .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+            .map((v) => validateSafeGapId(v.trim()));
+        }
+      } catch (err) {
+        if (err instanceof DashboardHttpError) {
+          throw err;
+        }
+      }
+      let result;
+      try {
+        result = await verifyAndCloseImplementedGaps({
+          exchangeDir,
+          ...(gapIds && gapIds.length > 0 ? { gapIds } : {})
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/not found/i.test(msg)) {
+          throw new DashboardHttpError(404, msg);
+        }
+        throw err;
+      }
+      sendJson(res, 200, result);
+      return;
+    }
+
+    // /api/exchange/gaps/:gapId/promote (operator-only, catalog-verified)
+    const gapPromoteMatch = pathname.match(/^\/api\/exchange\/gaps\/([^/]+)\/promote$/);
+    if (method === 'POST' && gapPromoteMatch?.[1]) {
+      const session = requireOperatorSession(req);
+      void session;
+      const gapId = validateSafeGapId(safeDecodeSegment(gapPromoteMatch[1]));
+      let implementedBugClass: string | undefined;
+      let implementedByAuditorId: string | undefined;
+      try {
+        const body = await readJsonBodyWithinLimit<Partial<PromoteGapApiRequest>>(req);
+        if (typeof body.implementedBugClass === 'string' && body.implementedBugClass.trim()) {
+          implementedBugClass = body.implementedBugClass.trim().slice(0, 120);
+        }
+        if (typeof body.implementedByAuditorId === 'string' && body.implementedByAuditorId.trim()) {
+          implementedByAuditorId = body.implementedByAuditorId.trim().slice(0, 120);
+        }
+      } catch (err) {
+        if (err instanceof DashboardHttpError && err.statusCode === 413) {
+          throw err;
+        }
+      }
+      let promoted;
+      try {
+        promoted = await promoteGap({
+          gapId,
+          exchangeDir,
+          ...(implementedBugClass ? { implementedBugClass } : {}),
+          ...(implementedByAuditorId ? { implementedByAuditorId } : {})
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/not found/i.test(msg)) {
+          throw new DashboardHttpError(404, msg);
+        }
+        if (/no live ArcCore rule catalog entry matches/i.test(msg)) {
+          throw new DashboardHttpError(409, msg);
+        }
+        throw err;
+      }
+      const safeId = sanitizeScaffoldCommandArg(promoted.gap.suggestedRuleId) || sanitizeScaffoldCommandArg(promoted.gap.gapId);
+      const safeTitle = sanitizeScaffoldCommandArg(promoted.gap.title);
+      const scaffoldCommand = `npm.cmd run blindspot:add -- --id ${safeId} --scope repo --tier push --bug-class ${safeId} --title "${safeTitle}"`;
+      const payload: PromoteGapApiResponse = {
+        ...promoted,
+        scaffoldCommand
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    // /api/exchange/gaps/:gapId/status (operator-only)
+    const gapStatusMatch = pathname.match(/^\/api\/exchange\/gaps\/([^/]+)\/status$/);
+    if (method === 'PATCH' && gapStatusMatch?.[1]) {
+      const session = requireOperatorSession(req);
+      void session;
+      const gapId = validateSafeGapId(safeDecodeSegment(gapStatusMatch[1]));
+      const body = await readJsonBodyWithinLimit<Partial<UpdateGapStatusApiRequest>>(req);
+      const status = typeof body.status === 'string' ? (body.status.trim() as ExchangeGapStatus) : undefined;
+      if (!status || !VALID_GAP_STATUSES.has(status)) {
+        throw new DashboardHttpError(
+          400,
+          'Invalid status. Expected proposed, accepted, implemented, or wont-fix.'
+        );
+      }
+      const triageRationale =
+        typeof body.triageRationale === 'string'
+          ? body.triageRationale.trim().slice(0, 500)
+          : undefined;
+      let updated;
+      try {
+        updated = await updateGapStatus({
+          gapId,
+          status,
+          ...(triageRationale !== undefined ? { triageRationale } : {}),
+          exchangeDir
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/not found/i.test(msg)) {
+          throw new DashboardHttpError(404, msg);
+        }
+        if (/no live ArcCore rule catalog entry matches/i.test(msg)) {
+          throw new DashboardHttpError(409, msg);
+        }
+        throw err;
+      }
+      const payload: UpdateGapStatusApiResponse = {
+        gap: updated.gap,
+        backlogPath: updated.backlogPath
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    // /api/loops/summary
+    if (method === 'GET' && pathname === '/api/loops/summary') {
+      const session = requireAuthenticatedSession(req, false);
+      void session;
+      sendJson(res, 200, buildLoopSummary());
+      return;
+    }
+
+    // /api/approvals/queue
+    if (method === 'GET' && pathname === '/api/approvals/queue') {
+      const session = requireAuthenticatedSession(req, false);
+      const queue = await approvalsService.getQueue();
+      if (session.scope !== 'operator') {
+        sendJson(res, 200, {
+          ...queue,
+          items: queue.items.map((item) => ({ ...item, activeEditWarning: undefined }))
+        });
+        return;
+      }
+      sendJson(res, 200, queue);
+      return;
+    }
+
+    // /api/approvals/repos
+    if (pathname === '/api/approvals/repos') {
+      if (method === 'GET') {
+        const session = requireAuthenticatedSession(req, false);
+        const repos = approvalsService.listMonitoredRepos();
+        sendJson(res, 200, {
+          repos: session.scope === 'operator'
+            ? repos
+            : repos.map((r) => ({ id: r.id, name: r.name, defaultBranch: r.defaultBranch, deployScript: r.deployScript, verifyScript: r.verifyScript, liveUrl: r.liveUrl, githubRepo: r.githubRepo }))
+        });
+        return;
+      }
+      if (method === 'POST') {
+        requireOperatorSession(req);
+        const body = await readJsonBodyWithinLimit<Partial<MonitoredRepoConfig>>(req);
+        const saved = await approvalsService.upsertMonitoredRepo(body);
+        sendJson(res, 200, { repo: saved });
+        return;
+      }
+    }
+
+    const approvalsRepoDeleteMatch = pathname.match(/^\/api\/approvals\/repos\/([^/]+)$/);
+    if (method === 'DELETE' && approvalsRepoDeleteMatch?.[1]) {
+      requireOperatorSession(req);
+      const repoId = safeDecodeSegment(approvalsRepoDeleteMatch[1]);
+      const deleted = approvalsService.deleteMonitoredRepo(repoId);
+      if (!deleted) {
+        throw new DashboardHttpError(404, `Monitored repo "${repoId}" not found.`);
+      }
+      sendJson(res, 200, { deleted: true, id: repoId });
+      return;
+    }
+
+    // /api/approvals/preview (operator-only)
+    if (method === 'POST' && pathname === '/api/approvals/preview') {
+      requireOperatorSession(req);
+      const body = await readJsonBodyWithinLimit<{
+        itemId?: string;
+        actionKind?: ApprovalActionKind;
+        commitMessage?: string;
+      }>(req);
+      const itemId = readRequiredString(body.itemId, 'itemId');
+      const actionKind = readRequiredString(body.actionKind, 'actionKind') as ApprovalActionKind;
+      const plan = await approvalsService.previewAction({
+        itemId,
+        actionKind,
+        commitMessage: typeof body.commitMessage === 'string' ? body.commitMessage : undefined
+      });
+      sendJson(res, 200, { plan });
+      return;
+    }
+
+    // /api/approvals/execute (operator-only)
+    if (method === 'POST' && pathname === '/api/approvals/execute') {
+      requireOperatorSession(req);
+      const body = await readJsonBodyWithinLimit<{
+        itemId?: string;
+        actionKind?: ApprovalActionKind;
+        expectedHeadSha?: string;
+        planDigest?: string;
+        commitMessage?: string;
+      }>(req);
+      const itemId = readRequiredString(body.itemId, 'itemId');
+      const actionKind = readRequiredString(body.actionKind, 'actionKind') as ApprovalActionKind;
+      const expectedHeadSha = readRequiredString(body.expectedHeadSha, 'expectedHeadSha');
+      const planDigest = readRequiredString(body.planDigest, 'planDigest');
+      const result = await approvalsService.executeAction({
+        itemId,
+        actionKind,
+        expectedHeadSha,
+        planDigest,
+        commitMessage: typeof body.commitMessage === 'string' ? body.commitMessage : undefined
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    // /api/companion/sessions (operator-only GET / DELETE revoke all others)
+    if (pathname === '/api/companion/sessions') {
+      if (method === 'GET') {
+        const session = requireOperatorSession(req, false);
+        const payload: CompanionSessionsResponse = {
+          ...(companionOrigin ? { companionOrigin } : {}),
+          sessions: sessions.list(session.sessionId)
+        };
+        sendJson(res, 200, payload);
+        return;
+      }
+      if (method === 'DELETE') {
+        const session = requireOperatorSession(req);
+        const revokedCount = sessions.revokeAll(session.sessionId);
+        sendJson(res, 200, { revokedCount, activeSessionCount: sessions.size() });
+        return;
+      }
+    }
+
+    // /api/companion/pair (operator-only)
+    if (method === 'POST' && pathname === '/api/companion/pair') {
+      const session = requireOperatorSession(req);
+      void session;
+      const body = await readJsonBodyWithinLimit<Partial<CreatePairingRequest>>(req);
+      let scope: SessionScope = 'readonly';
+      if (body.scope !== undefined) {
+        if (body.scope !== 'readonly' && body.scope !== 'operator') {
+          throw new DashboardHttpError(400, 'Invalid scope. Expected readonly or operator.');
+        }
+        scope = body.scope;
+      }
+      const created = pairingStore.create(scope);
+      const serverOrigin = `http://${host}:${boundPort}`;
+      const pairUrl = `${companionOrigin ?? serverOrigin}/?pair=${created.pairToken}`;
+      const qrModules = encodeQrMatrix(pairUrl);
+      const payload: CreatePairingResponse = {
+        pairToken: created.pairToken,
+        pairUrl,
+        expiresAt: created.expiresAt,
+        ttlSeconds: created.ttlSeconds,
+        scope: created.scope,
+        qrModules
+      };
+      sendJson(res, 201, payload);
+      return;
+    }
+
+    // /api/companion/sessions/:publicId (operator-only DELETE)
+    const companionSessionDeleteMatch = pathname.match(/^\/api\/companion\/sessions\/([^/]+)$/);
+    if (method === 'DELETE' && companionSessionDeleteMatch?.[1]) {
+      const session = requireOperatorSession(req);
+      void session;
+      const targetPublicId = safeDecodeSegment(companionSessionDeleteMatch[1]);
+      const deleted = sessions.revokeByPublicId(targetPublicId);
+      if (!deleted) {
+        throw new DashboardHttpError(404, 'Session not found.');
+      }
+      sendJson(res, 200, { deleted: true, publicId: targetPublicId });
+      return;
+    }
+
+    throw new DashboardHttpError(404, `API route not found: ${method} ${pathname}`);
+  };
+
+  const server = http.createServer((req, res) => {
+    void handleRequest(req, res).catch((err) => {
+      if (!res.headersSent) {
+        sendError(res, err);
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    });
+  });
+
+  const listenOnPort = (targetPort: number): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(targetPort, host, () => {
+        server.removeListener('error', reject);
+        const addr = server.address();
+        if (addr && typeof addr === 'object') {
+          boundPort = addr.port;
+        }
+        resolve();
+      });
+    });
+
+  try {
+    await listenOnPort(requestedPort);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (allowEphemeralFallback && requestedPort !== 0 && code === 'EADDRINUSE') {
+      await listenOnPort(0);
+    } else {
+      throw err;
+    }
+  }
+
+  const origin = `http://${host}:${boundPort}`;
+  const launchUrl = `${origin}/?token=${encodeURIComponent(launchToken)}`;
+
+  const close = async (): Promise<void> => {
+    await new Promise<void>((resolve, reject) => {
+      server.close((err) => {
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+  };
+
+  return {
+    host,
+    port: boundPort,
+    origin,
+    launchToken,
+    launchUrl,
+    dataDir: store.getDataDir(),
+    uiDir,
+    close
+  };
+}

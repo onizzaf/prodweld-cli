@@ -1,0 +1,50 @@
+name: Request a Free Wave J.0 Founder Audit
+description: Request a free static read-only security & production-readiness audit on your public web app repo
+title: "[Founder Audit] "
+labels: ["founder-audit", "wave-j0"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping battle-test the MIT-licensed **ProdWeld CLI** (`npx prodweld`)!
+        Every Wave J.0 founder audit runs **static read-only analysis + optional passive HTTPS checks only** (zero `npm install`, zero script execution, zero production write probes). You'll receive a `WeldShield`-scrubbed scorecard and top 3 highest-leverage fixes.
+  - type: input
+    id: app_name
+    attributes:
+      label: App Name
+      placeholder: e.g., Acme SaaS
+    validations:
+      required: true
+  - type: input
+    id: repo_url
+    attributes:
+      label: Public GitHub Repository URL
+      description: Must be a public `https://github.com/<owner>/<repo>` URL (no private tokens).
+      placeholder: https://github.com/your-org/your-app
+    validations:
+      required: true
+  - type: input
+    id: preview_url
+    attributes:
+      label: Optional Live or Preview HTTPS URL
+      description: Leave blank for repo-only static analysis. Must be an `https://` public URL you own or operate.
+      placeholder: https://your-app-staging.vercel.app
+    validations:
+      required: false
+  - type: textarea
+    id: stack_notes
+    attributes:
+      label: Stack & Focus Notes (Optional)
+      description: e.g., Next.js, Supabase, Stripe, Hono, FastAPI — or anything specific you're worried about before launch.
+      placeholder: Next.js App Router + Supabase Auth + Stripe subscriptions
+    validations:
+      required: false
+  - type: checkboxes
+    id: consent
+    attributes:
+      label: Consent & Read-Only Scope Confirmation
+      options:
+        - label: I own or am authorized to request a read-only audit of this public repository (and optional preview URL).
+          required: true
+        - label: I understand this free audit runs static read-only checks + optional passive HTTPS inspection only, with zero production writes or code execution.
+          required: true

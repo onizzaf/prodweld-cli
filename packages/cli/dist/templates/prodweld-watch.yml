@@ -1,0 +1,56 @@
+name: ProdWeld Watch (Weekly Drift Monitor)
+
+on:
+  schedule:
+    - cron: '0 13 * * 1' # Mondays 8:00 AM ET
+  workflow_dispatch:
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Restore previous watch-state.json baseline
+        uses: actions/cache@v4
+        with:
+          path: .prodweld/
+          key: prodweld-watch-${{ github.ref }}-${{ github.run_id }}
+          restore-keys: |
+            prodweld-watch-${{ github.ref }}-
+      - name: Run ProdWeld Drift Watch (optional Slack/Discord webhook via secret)
+        env:
+          PRODWELD_WEBHOOK: ${{ secrets.PRODWELD_WEBHOOK }}
+          PROD_URL: ${{ vars.PROD_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PROD_URL:-}" ]; then
+            echo "::error::PROD_URL repository variable is unset. Set Settings -> Secrets and variables -> Actions -> Variables -> PROD_URL before running ProdWeld Watch." >&2
+            exit 1
+          fi
+
+          WATCH_ARGS=(watch --url "$PROD_URL" --state .prodweld/watch-state.json --out out/watch)
+          if [ -n "${PRODWELD_WEBHOOK:-}" ]; then
+            WATCH_ARGS+=(--webhook "$PRODWELD_WEBHOOK")
+          fi
+
+          if [ -f ".prodweld/prodweld.mjs" ]; then
+            node .prodweld/prodweld.mjs "${WATCH_ARGS[@]}"
+          elif [ -f "dist/prodweld.mjs" ]; then
+            node dist/prodweld.mjs "${WATCH_ARGS[@]}"
+          elif node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts.prodweld ? 0 : 1)"; then
+            npm run prodweld -- "${WATCH_ARGS[@]}"
+          else
+            echo "::error::ProdWeld CLI not found. Vendor .prodweld/prodweld.mjs (or dist/prodweld.mjs) or configure package.json scripts.prodweld." >&2
+            exit 1
+          fi
+      - name: Upload Drift Alert Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: prodweld-drift-report
+          path: out/watch/

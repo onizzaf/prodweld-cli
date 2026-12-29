@@ -1,0 +1,57 @@
+name: ProdWeld Pre-Deploy Audit Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: prodweld-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Run optional typecheck, tests, and build when scripts exist
+        run: |
+          npm run typecheck --if-present
+          npm test --if-present
+          npm run build --if-present
+      - name: Run ProdWeld release gate (set DIST_DIR variable if not "dist")
+        # Uses vendored .prodweld/prodweld.mjs or dist/prodweld.mjs, falling back to npm run prodweld.
+        env:
+          DIST_DIR: ${{ vars.DIST_DIR || 'dist' }}
+        run: |
+          set -euo pipefail
+          EXTRA_DIR_ARGS=()
+          if [ -d "$DIST_DIR" ]; then
+            EXTRA_DIR_ARGS=(--dir "$DIST_DIR")
+          else
+            echo "::notice::Directory '$DIST_DIR' not found; running repository checks without --dir."
+          fi
+
+          if [ -f ".prodweld/prodweld.mjs" ]; then
+            node .prodweld/prodweld.mjs check:release --repo . "${EXTRA_DIR_ARGS[@]}" --out out/prodweld --sarif --pr-comment
+          elif [ -f "dist/prodweld.mjs" ]; then
+            node dist/prodweld.mjs check:release --repo . "${EXTRA_DIR_ARGS[@]}" --out out/prodweld --sarif --pr-comment
+          elif node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts.prodweld ? 0 : 1)"; then
+            npm run prodweld -- check:release --repo . "${EXTRA_DIR_ARGS[@]}" --out out/prodweld --sarif --pr-comment
+          else
+            echo "::error::ProdWeld CLI not found. Vendor .prodweld/prodweld.mjs (or dist/prodweld.mjs) or use the composite action.yml." >&2
+            exit 1
+          fi
+      - name: Upload ProdWeld Scorecard & SARIF Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: prodweld-scorecard
+          path: out/prodweld/

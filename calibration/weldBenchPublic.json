@@ -1,0 +1,746 @@
+{
+  "schemaVersion": "weldbench-public/v1",
+  "generatedAt": "2026-12-28T21:05:25.655Z",
+  "manifestVersion": "weldbench-external-v2",
+  "corpusManifestVersion": "weldbench-corpus/v2",
+  "manifestSha256": "b3663c46b97286f7225c5d24a72e45a3d1127a3abf4674ab5015e132ae059b5e",
+  "externalBenchSha256": "b362585001d5e2dc8ef72ddd22f442b9da43878c60f9663debd402910fa37402",
+  "skippedRepos": 0,
+  "allowlistedSpdx": [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "MIT"
+  ],
+  "headline": {
+    "auditorCount": 53,
+    "repoAuditorCount": 40,
+    "urlAuditorCount": 13,
+    "bugClassCount": 268,
+    "codemodCount": 34,
+    "mcpToolCount": 17,
+    "totalPairs": 100,
+    "devTunePairs": 70,
+    "heldOutBlindPairs": 30,
+    "corpusV2Total": 120,
+    "corpusV2DevTune": 80,
+    "corpusV2BlindHoldout": 40
+  },
+  "overall": {
+    "tp": 100,
+    "fn": 0,
+    "fp": 0,
+    "tn": 100,
+    "tpr": 1,
+    "fpr": 0,
+    "precision": 1,
+    "f1": 1,
+    "mcc": 1,
+    "youdenJ": 1,
+    "tprCi95": {
+      "point": 1,
+      "low": 0.963007,
+      "high": 1,
+      "successes": 100,
+      "trials": 100
+    },
+    "fprCi95": {
+      "point": 0,
+      "low": 0,
+      "high": 0.036993,
+      "successes": 0,
+      "trials": 100
+    },
+    "precisionCi95": {
+      "point": 1,
+      "low": 0.963007,
+      "high": 1,
+      "successes": 100,
+      "trials": 100
+    },
+    "latencyP95Ms": 25
+  },
+  "splits": {
+    "devTune": {
+      "tp": 70,
+      "fn": 0,
+      "fp": 0,
+      "tn": 70,
+      "totalPositive": 70,
+      "totalNegative": 70,
+      "tpr": 1,
+      "fpr": 0,
+      "precision": 1,
+      "f1": 1,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.947977,
+        "high": 1,
+        "successes": 70,
+        "trials": 70
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.052023,
+        "successes": 0,
+        "trials": 70
+      },
+      "precisionCi95": {
+        "point": 1,
+        "low": 0.947977,
+        "high": 1,
+        "successes": 70,
+        "trials": 70
+      }
+    },
+    "heldOutBlind": {
+      "tp": 30,
+      "fn": 0,
+      "fp": 0,
+      "tn": 30,
+      "totalPositive": 30,
+      "totalNegative": 30,
+      "tpr": 1,
+      "fpr": 0,
+      "precision": 1,
+      "f1": 1,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.886487,
+        "high": 1,
+        "successes": 30,
+        "trials": 30
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.113513,
+        "successes": 0,
+        "trials": 30
+      },
+      "precisionCi95": {
+        "point": 1,
+        "low": 0.886487,
+        "high": 1,
+        "successes": 30,
+        "trials": 30
+      }
+    }
+  },
+  "perAuditor": [
+    {
+      "auditorClass": "api-abuse-and-cors",
+      "tp": 2,
+      "fn": 0,
+      "fp": 0,
+      "tn": 2,
+      "totalPositive": 2,
+      "totalNegative": 2,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.34238,
+        "high": 1,
+        "successes": 2,
+        "trials": 2
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.65762,
+        "successes": 0,
+        "trials": 2
+      }
+    },
+    {
+      "auditorClass": "api-framework-security",
+      "tp": 12,
+      "fn": 0,
+      "fp": 0,
+      "tn": 12,
+      "totalPositive": 12,
+      "totalNegative": 12,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.757506,
+        "high": 1,
+        "successes": 12,
+        "trials": 12
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.242494,
+        "successes": 0,
+        "trials": 12
+      }
+    },
+    {
+      "auditorClass": "auth-crypto",
+      "tp": 7,
+      "fn": 0,
+      "fp": 0,
+      "tn": 7,
+      "totalPositive": 7,
+      "totalNegative": 7,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.64567,
+        "high": 1,
+        "successes": 7,
+        "trials": 7
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.35433,
+        "successes": 0,
+        "trials": 7
+      }
+    },
+    {
+      "auditorClass": "db-migration-safety",
+      "tp": 1,
+      "fn": 0,
+      "fp": 0,
+      "tn": 1,
+      "totalPositive": 1,
+      "totalNegative": 1,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.206549,
+        "high": 1,
+        "successes": 1,
+        "trials": 1
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.793451,
+        "successes": 0,
+        "trials": 1
+      }
+    },
+    {
+      "auditorClass": "edge-cache-and-resilience",
+      "tp": 7,
+      "fn": 0,
+      "fp": 0,
+      "tn": 7,
+      "totalPositive": 7,
+      "totalNegative": 7,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.64567,
+        "high": 1,
+        "successes": 7,
+        "trials": 7
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.35433,
+        "successes": 0,
+        "trials": 7
+      }
+    },
+    {
+      "auditorClass": "false-green",
+      "tp": 4,
+      "fn": 0,
+      "fp": 0,
+      "tn": 4,
+      "totalPositive": 4,
+      "totalNegative": 4,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.510109,
+        "high": 1,
+        "successes": 4,
+        "trials": 4
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.489891,
+        "successes": 0,
+        "trials": 4
+      }
+    },
+    {
+      "auditorClass": "file-parsing-prototype",
+      "tp": 3,
+      "fn": 0,
+      "fp": 0,
+      "tn": 3,
+      "totalPositive": 3,
+      "totalNegative": 3,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.438503,
+        "high": 1,
+        "successes": 3,
+        "trials": 3
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.561497,
+        "successes": 0,
+        "trials": 3
+      }
+    },
+    {
+      "auditorClass": "github-actions-security",
+      "tp": 4,
+      "fn": 0,
+      "fp": 0,
+      "tn": 4,
+      "totalPositive": 4,
+      "totalNegative": 4,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.510109,
+        "high": 1,
+        "successes": 4,
+        "trials": 4
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.489891,
+        "successes": 0,
+        "trials": 4
+      }
+    },
+    {
+      "auditorClass": "graphql-trpc-security",
+      "tp": 4,
+      "fn": 0,
+      "fp": 0,
+      "tn": 4,
+      "totalPositive": 4,
+      "totalNegative": 4,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.510109,
+        "high": 1,
+        "successes": 4,
+        "trials": 4
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.489891,
+        "successes": 0,
+        "trials": 4
+      }
+    },
+    {
+      "auditorClass": "hygiene",
+      "tp": 1,
+      "fn": 0,
+      "fp": 0,
+      "tn": 1,
+      "totalPositive": 1,
+      "totalNegative": 1,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.206549,
+        "high": 1,
+        "successes": 1,
+        "trials": 1
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.793451,
+        "successes": 0,
+        "trials": 1
+      }
+    },
+    {
+      "auditorClass": "infra-config",
+      "tp": 4,
+      "fn": 0,
+      "fp": 0,
+      "tn": 4,
+      "totalPositive": 4,
+      "totalNegative": 4,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.510109,
+        "high": 1,
+        "successes": 4,
+        "trials": 4
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.489891,
+        "successes": 0,
+        "trials": 4
+      }
+    },
+    {
+      "auditorClass": "injection-and-upload",
+      "tp": 10,
+      "fn": 0,
+      "fp": 0,
+      "tn": 10,
+      "totalPositive": 10,
+      "totalNegative": 10,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.722467,
+        "high": 1,
+        "successes": 10,
+        "trials": 10
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.277533,
+        "successes": 0,
+        "trials": 10
+      }
+    },
+    {
+      "auditorClass": "llm-agent-security",
+      "tp": 4,
+      "fn": 0,
+      "fp": 0,
+      "tn": 4,
+      "totalPositive": 4,
+      "totalNegative": 4,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.510109,
+        "high": 1,
+        "successes": 4,
+        "trials": 4
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.489891,
+        "successes": 0,
+        "trials": 4
+      }
+    },
+    {
+      "auditorClass": "oauth-session-security",
+      "tp": 4,
+      "fn": 0,
+      "fp": 0,
+      "tn": 4,
+      "totalPositive": 4,
+      "totalNegative": 4,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.510109,
+        "high": 1,
+        "successes": 4,
+        "trials": 4
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.489891,
+        "successes": 0,
+        "trials": 4
+      }
+    },
+    {
+      "auditorClass": "postmessage-origin",
+      "tp": 1,
+      "fn": 0,
+      "fp": 0,
+      "tn": 1,
+      "totalPositive": 1,
+      "totalNegative": 1,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.206549,
+        "high": 1,
+        "successes": 1,
+        "trials": 1
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.793451,
+        "successes": 0,
+        "trials": 1
+      }
+    },
+    {
+      "auditorClass": "python-backend",
+      "tp": 2,
+      "fn": 0,
+      "fp": 0,
+      "tn": 2,
+      "totalPositive": 2,
+      "totalNegative": 2,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.34238,
+        "high": 1,
+        "successes": 2,
+        "trials": 2
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.65762,
+        "successes": 0,
+        "trials": 2
+      }
+    },
+    {
+      "auditorClass": "secrets",
+      "tp": 6,
+      "fn": 0,
+      "fp": 0,
+      "tn": 6,
+      "totalPositive": 6,
+      "totalNegative": 6,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.609666,
+        "high": 1,
+        "successes": 6,
+        "trials": 6
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.390334,
+        "successes": 0,
+        "trials": 6
+      }
+    },
+    {
+      "auditorClass": "stripe-auth",
+      "tp": 5,
+      "fn": 0,
+      "fp": 0,
+      "tn": 5,
+      "totalPositive": 5,
+      "totalNegative": 5,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.565518,
+        "high": 1,
+        "successes": 5,
+        "trials": 5
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.434482,
+        "successes": 0,
+        "trials": 5
+      }
+    },
+    {
+      "auditorClass": "supabase-firebase-rules",
+      "tp": 3,
+      "fn": 0,
+      "fp": 0,
+      "tn": 3,
+      "totalPositive": 3,
+      "totalNegative": 3,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.438503,
+        "high": 1,
+        "successes": 3,
+        "trials": 3
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.561497,
+        "successes": 0,
+        "trials": 3
+      }
+    },
+    {
+      "auditorClass": "vibe-code-structural",
+      "tp": 14,
+      "fn": 0,
+      "fp": 0,
+      "tn": 14,
+      "totalPositive": 14,
+      "totalNegative": 14,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.784689,
+        "high": 1,
+        "successes": 14,
+        "trials": 14
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.215311,
+        "successes": 0,
+        "trials": 14
+      }
+    },
+    {
+      "auditorClass": "websocket-security",
+      "tp": 2,
+      "fn": 0,
+      "fp": 0,
+      "tn": 2,
+      "totalPositive": 2,
+      "totalNegative": 2,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.34238,
+        "high": 1,
+        "successes": 2,
+        "trials": 2
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.65762,
+        "successes": 0,
+        "trials": 2
+      }
+    }
+  ],
+  "methodology": {
+    "wilsonZ95": 1.959963984540054,
+    "blindHoldoutDecoupled": true,
+    "spdxStrictAllowlist": true,
+    "minSampleGate": 5,
+    "formulas": [
+      {
+        "id": "wilson-95",
+        "label": "95% Wilson Score CI",
+        "formula": "(p + z²/2n ± z·√(p(1-p)/n + z²/4n²)) / (1 + z²/n)",
+        "note": "Two-sided z = 1.959964; accurate even at 0% or 100% observed rates."
+      },
+      {
+        "id": "tpr-fpr",
+        "label": "TPR & FPR",
+        "formula": "TPR = TP / (TP + FN), FPR = FP / (FP + TN)",
+        "note": "Vulnerable cases and clean controls are evaluated strictly separately."
+      },
+      {
+        "id": "youden-j",
+        "label": "Youden J",
+        "formula": "J = TPR - FPR",
+        "note": "Ranges from -1 to +1; prevents gaming by over-flagging clean code."
+      },
+      {
+        "id": "mcc",
+        "label": "Matthews Correlation (MCC)",
+        "formula": "(TP·TN - FP·FN) / √((TP+FP)(TP+FN)(TN+FP)(TN+FN))",
+        "note": "Returns N/A when either class has fewer than 5 samples."
+      }
+    ]
+  },
+  "reproduceLocally": {
+    "cliCommand": "npx prodweld bench:verify",
+    "secondaryCommand": "npm run bench:external",
+    "artifacts": [
+      "calibration/externalBenchmark.json",
+      "calibration/manifests/weldbench-v2-manifest.json",
+      "apps/web/src/data/weldBenchPublic.json"
+    ]
+  }
+}

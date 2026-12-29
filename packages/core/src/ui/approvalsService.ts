@@ -1,0 +1,760 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  computeRepoAvailableActions,
+  DEPLOY_ACTION_KINDS,
+  describeApprovalPlan,
+  type ApprovalActionKind,
+  type ApprovalPlan,
+  type ApprovalQueueItem
+} from './approvalsActions.js';
+import { loadFalsePositiveInbox, updateFalsePositiveStatus } from '../exchange/fpQueue.js';
+import { loadGapInbox, promoteGap } from '../exchange/gapQueue.js';
+import { DashboardHttpError } from './contract.js';
+import { validateOperatorPath, validateTargetUrl, type DnsLookupFn } from './validation.js';
+
+export interface MonitoredRepoConfig {
+  id: string;
+  name: string;
+  path: string;
+  defaultBranch: string;
+  deployScript?: string;
+  verifyScript?: string;
+  liveUrl?: string;
+  githubRepo?: string;
+}
+
+export interface ApprovalHistoryRecord {
+  timestamp: string;
+  itemId: string;
+  itemKind: ApprovalQueueItem['itemKind'];
+  repoName: string;
+  actionKind: ApprovalActionKind;
+  displayLabel: string;
+  riskTier: ApprovalPlan['riskTier'];
+  expectedHeadSha: string;
+  planDigest: string;
+  status: 'SUCCESS' | 'FAILED';
+  steps: Array<{ step: string; status: 'ok' | 'failed'; output?: string }>;
+  error?: string;
+}
+
+export interface CommandRunResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+export type ApprovalCommandRunner = (
+  cmd: string,
+  args: readonly string[],
+  opts: { cwd: string; timeoutMs: number }
+) => Promise<CommandRunResult>;
+
+export interface ApprovalsServiceOptions {
+  configPath?: string;
+  historyPath?: string;
+  exchangeDir?: string;
+  workspaceRoot?: string;
+  commandRunner?: ApprovalCommandRunner;
+  dnsLookup?: DnsLookupFn;
+}
+
+export interface ApprovalsQueueResponse {
+  items: ApprovalQueueItem[];
+  pendingCount: number;
+  warnings: string[];
+  history: ApprovalHistoryRecord[];
+}
+
+export interface ApprovalExecuteRequest {
+  itemId: string;
+  actionKind: ApprovalActionKind;
+  expectedHeadSha: string;
+  planDigest: string;
+  commitMessage?: string;
+}
+
+export interface ApprovalExecuteResponse {
+  ok: boolean;
+  plan: ApprovalPlan;
+  steps: Array<{ step: string; status: 'ok' | 'failed'; output?: string }>;
+  historyEntry: ApprovalHistoryRecord;
+}
+
+const SCRIPT_NAME_RE = /^[a-zA-Z0-9:_][a-zA-Z0-9:_-]{0,79}$/;
+const REPO_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const BRANCH_NAME_RE = /^[a-zA-Z0-9_][a-zA-Z0-9._/-]{0,119}$/;
+const GITHUB_REPO_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
+
+export function defaultApprovalsConfigPath(): string {
+  return path.join(os.homedir(), '.prodweld', 'approvals-repos.json');
+}
+
+export function defaultApprovalsHistoryPath(): string {
+  return path.join(os.homedir(), '.prodweld', 'approvals-history.jsonl');
+}
+
+function npmExecutable(): string {
+  return process.platform === 'win32' ? 'npm.cmd' : 'npm';
+}
+
+export const defaultCommandRunner: ApprovalCommandRunner = (cmd, args, opts) => {
+  return new Promise((resolve) => {
+    execFile(
+      cmd,
+      [...args],
+      {
+        cwd: opts.cwd,
+        shell: false,
+        timeout: opts.timeoutMs,
+        maxBuffer: 2 * 1024 * 1024,
+        windowsHide: true
+      },
+      (error, stdout, stderr) => {
+        const code =
+          error && typeof (error as NodeJS.ErrnoException & { code?: number | string }).code === 'number'
+            ? ((error as { code: number }).code)
+            : error
+              ? 1
+              : 0;
+        resolve({
+          code,
+          stdout: String(stdout ?? ''),
+          stderr: String(stderr ?? (error ? error.message : ''))
+        });
+      }
+    );
+  });
+};
+
+function writeFileAtomic(filePath: string, contents: string): void {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, contents, 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+export function validateScriptName(name: string, label: string): string {
+  const trimmed = name.trim();
+  if (!SCRIPT_NAME_RE.test(trimmed)) {
+    throw new DashboardHttpError(
+      400,
+      `Invalid ${label} "${trimmed}". Only alphanumeric characters, ":", "_", and "-" are allowed.`
+    );
+  }
+  return trimmed;
+}
+
+function readPackageScripts(repoPath: string): Record<string, string> {
+  const pkgPath = path.join(repoPath, 'package.json');
+  if (!fs.existsSync(pkgPath)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { scripts?: Record<string, unknown> };
+    const out: Record<string, string> = {};
+    if (parsed.scripts && typeof parsed.scripts === 'object') {
+      for (const [k, v] of Object.entries(parsed.scripts)) {
+        if (typeof v === 'string') out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function assertAllowlistedPackageScript(
+  repo: MonitoredRepoConfig,
+  scriptName: string,
+  kind: 'deployScript' | 'verifyScript'
+): string {
+  const safeName = validateScriptName(scriptName, kind);
+  const configured = kind === 'deployScript' ? repo.deployScript : repo.verifyScript;
+  if (!configured || configured !== safeName) {
+    throw new DashboardHttpError(
+      403,
+      `Script "${safeName}" is not allowlisted as ${kind} for repo "${repo.name}".`
+    );
+  }
+  const scripts = readPackageScripts(repo.path);
+  if (!(safeName in scripts)) {
+    throw new DashboardHttpError(
+      400,
+      `Allowlisted ${kind} "${safeName}" was not found in ${repo.name}/package.json scripts.`
+    );
+  }
+  return safeName;
+}
+
+function parseRepoStatusOutput(stdout: string): {
+  branch: string;
+  aheadCount: number;
+  behindCount: number;
+  uncommittedCount: number;
+} {
+  const lines = stdout.split(/\r?\n/).filter((l) => l.length > 0);
+  let branch = 'HEAD';
+  let aheadCount = 0;
+  let behindCount = 0;
+  let uncommittedCount = 0;
+
+  for (const line of lines) {
+    if (line.startsWith('## ')) {
+      const header = line.slice(3);
+      const branchPart = header.split('...')[0]?.split(' ')[0]?.trim();
+      if (branchPart) branch = branchPart;
+      const aheadMatch = /ahead (\d+)/.exec(header);
+      const behindMatch = /behind (\d+)/.exec(header);
+      if (aheadMatch?.[1]) aheadCount = Number.parseInt(aheadMatch[1], 10);
+      if (behindMatch?.[1]) behindCount = Number.parseInt(behindMatch[1], 10);
+    } else {
+      uncommittedCount += 1;
+    }
+  }
+  return { branch, aheadCount, behindCount, uncommittedCount };
+}
+
+interface GhPrRaw {
+  number?: number;
+  title?: string;
+  headRefName?: string;
+  baseRefName?: string;
+  headRefOid?: string;
+  isDraft?: boolean;
+  url?: string;
+  files?: Array<{ path?: string }>;
+}
+
+export class ApprovalsService {
+  readonly configPath: string;
+  readonly historyPath: string;
+  readonly exchangeDir?: string;
+  readonly workspaceRoot?: string;
+  private readonly runner: ApprovalCommandRunner;
+  private readonly dnsLookup?: DnsLookupFn;
+
+  constructor(options: ApprovalsServiceOptions = {}) {
+    this.configPath = options.configPath ?? defaultApprovalsConfigPath();
+    this.historyPath = options.historyPath ?? defaultApprovalsHistoryPath();
+    this.exchangeDir = options.exchangeDir;
+    this.workspaceRoot = options.workspaceRoot;
+    this.runner = options.commandRunner ?? defaultCommandRunner;
+    this.dnsLookup = options.dnsLookup;
+  }
+
+  listMonitoredRepos(): MonitoredRepoConfig[] {
+    if (!fs.existsSync(this.configPath)) return [];
+    const raw = fs.readFileSync(this.configPath, 'utf8').trim();
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    const list = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { repos?: unknown[] }).repos)
+        ? (parsed as { repos: unknown[] }).repos
+        : [];
+    return list.filter((entry): entry is MonitoredRepoConfig => {
+      if (!entry || typeof entry !== 'object') return false;
+      const r = entry as Partial<MonitoredRepoConfig>;
+      return typeof r.id === 'string' && typeof r.name === 'string' && typeof r.path === 'string';
+    });
+  }
+
+  saveMonitoredRepos(repos: MonitoredRepoConfig[]): void {
+    writeFileAtomic(this.configPath, `${JSON.stringify({ repos }, null, 2)}\n`);
+  }
+
+  async upsertMonitoredRepo(raw: Partial<MonitoredRepoConfig>): Promise<MonitoredRepoConfig> {
+    const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+    const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+    const repoPathRaw = typeof raw.path === 'string' ? raw.path.trim() : '';
+    const defaultBranch = typeof raw.defaultBranch === 'string' && raw.defaultBranch.trim()
+      ? raw.defaultBranch.trim()
+      : 'main';
+
+    if (!REPO_ID_RE.test(id)) {
+      throw new DashboardHttpError(400, 'Repo id must match /^[a-zA-Z0-9_-]{1,64}$/.');
+    }
+    if (!name || name.length > 80) {
+      throw new DashboardHttpError(400, 'Repo name must be 1-80 characters.');
+    }
+    if (!BRANCH_NAME_RE.test(defaultBranch) || defaultBranch.includes('..')) {
+      throw new DashboardHttpError(400, 'Invalid defaultBranch name.');
+    }
+    const validatedPath = validateOperatorPath(repoPathRaw, 'dir', this.workspaceRoot);
+
+    const deployScript = raw.deployScript?.trim()
+      ? validateScriptName(raw.deployScript, 'deployScript')
+      : undefined;
+    const verifyScript = raw.verifyScript?.trim()
+      ? validateScriptName(raw.verifyScript, 'verifyScript')
+      : undefined;
+
+    if (deployScript) {
+      const scripts = readPackageScripts(validatedPath);
+      if (!(deployScript in scripts)) {
+        throw new DashboardHttpError(
+          400,
+          `deployScript "${deployScript}" does not exist in package.json scripts of "${name}".`
+        );
+      }
+    }
+    if (verifyScript) {
+      const scripts = readPackageScripts(validatedPath);
+      if (!(verifyScript in scripts)) {
+        throw new DashboardHttpError(
+          400,
+          `verifyScript "${verifyScript}" does not exist in package.json scripts of "${name}".`
+        );
+      }
+    }
+
+    let liveUrl: string | undefined;
+    if (raw.liveUrl?.trim()) {
+      liveUrl = await validateTargetUrl(raw.liveUrl.trim(), 0, true, this.dnsLookup);
+    }
+
+    const githubRepo = raw.githubRepo?.trim() || undefined;
+    if (githubRepo && (!GITHUB_REPO_RE.test(githubRepo) || githubRepo.includes('..'))) {
+      throw new DashboardHttpError(400, 'githubRepo must be in owner/repo format.');
+    }
+
+    const next: MonitoredRepoConfig = {
+      id,
+      name,
+      path: validatedPath,
+      defaultBranch,
+      ...(deployScript ? { deployScript } : {}),
+      ...(verifyScript ? { verifyScript } : {}),
+      ...(liveUrl ? { liveUrl } : {}),
+      ...(githubRepo ? { githubRepo } : {})
+    };
+
+    const existing = this.listMonitoredRepos();
+    const idx = existing.findIndex((r) => r.id === id);
+    if (idx >= 0) {
+      existing[idx] = next;
+    } else {
+      existing.push(next);
+    }
+    this.saveMonitoredRepos(existing);
+    return next;
+  }
+
+  deleteMonitoredRepo(id: string): boolean {
+    if (!REPO_ID_RE.test(id)) {
+      throw new DashboardHttpError(400, 'Invalid repo id.');
+    }
+    const existing = this.listMonitoredRepos();
+    const next = existing.filter((r) => r.id !== id);
+    if (next.length === existing.length) return false;
+    this.saveMonitoredRepos(next);
+    return true;
+  }
+
+  readHistory(limit = 30): ApprovalHistoryRecord[] {
+    if (!fs.existsSync(this.historyPath)) return [];
+    const lines = fs
+      .readFileSync(this.historyPath, 'utf8')
+      .split(/\r?\n/)
+      .filter((l) => l.trim().length > 0);
+    const records: ApprovalHistoryRecord[] = [];
+    for (let i = lines.length - 1; i >= 0 && records.length < limit; i--) {
+      try {
+        const parsed = JSON.parse(lines[i]!) as ApprovalHistoryRecord;
+        if (parsed && typeof parsed.actionKind === 'string') {
+          records.push(parsed);
+        }
+      } catch {
+        // Ignore corrupted trailing line
+      }
+    }
+    return records;
+  }
+
+  appendHistory(record: ApprovalHistoryRecord): void {
+    fs.mkdirSync(path.dirname(this.historyPath), { recursive: true });
+    fs.appendFileSync(this.historyPath, `${JSON.stringify(record)}\n`, 'utf8');
+  }
+
+  private async inspectRepo(repo: MonitoredRepoConfig, warnings: string[]): Promise<{
+    items: ApprovalQueueItem[];
+  }> {
+    const items: ApprovalQueueItem[] = [];
+    if (!fs.existsSync(repo.path)) {
+      warnings.push(`Repo "${repo.name}" path not found on disk.`);
+      return { items };
+    }
+
+    const indexLockPath = path.join(repo.path, '.git', 'index.lock');
+    const activeEditWarning = fs.existsSync(indexLockPath)
+      ? 'Active .git/index.lock detected — another tool or session may currently be editing this repo.'
+      : undefined;
+
+    const statusRes = await this.runner('git', ['status', '--porcelain=v1', '--branch'], {
+      cwd: repo.path,
+      timeoutMs: 10_000
+    });
+    if (statusRes.code !== 0) {
+      warnings.push(`Could not read git status for "${repo.name}".`);
+      return { items };
+    }
+
+    const headRes = await this.runner('git', ['rev-parse', 'HEAD'], {
+      cwd: repo.path,
+      timeoutMs: 10_000
+    });
+    const headSha = headRes.code === 0 ? headRes.stdout.trim() : 'unborn';
+    const parsed = parseRepoStatusOutput(statusRes.stdout);
+
+    const hasDeployScript = Boolean(repo.deployScript && repo.deployScript in readPackageScripts(repo.path));
+    const repoActions = computeRepoAvailableActions({
+      uncommittedCount: parsed.uncommittedCount,
+      aheadCount: parsed.aheadCount,
+      hasDeployScript
+    });
+
+    if (parsed.uncommittedCount > 0 || parsed.aheadCount > 0 || hasDeployScript) {
+      const parts: string[] = [];
+      if (parsed.uncommittedCount > 0) {
+        parts.push(`${parsed.uncommittedCount} uncommitted file${parsed.uncommittedCount === 1 ? '' : 's'}`);
+      }
+      if (parsed.aheadCount > 0) {
+        parts.push(`${parsed.aheadCount} commit${parsed.aheadCount === 1 ? '' : 's'} ahead of origin`);
+      }
+      if (parts.length === 0) {
+        parts.push('Clean working tree (ready for deploy check)');
+      }
+
+      items.push({
+        itemId: `repo:${repo.id}`,
+        itemKind: 'repo',
+        repoId: repo.id,
+        repoName: repo.name,
+        branch: parsed.branch,
+        defaultBranch: repo.defaultBranch,
+        expectedHeadSha: headSha,
+        summary: parts.join(' · '),
+        detail: parsed.behindCount > 0 ? `${parsed.behindCount} commit(s) behind origin` : undefined,
+        uncommittedCount: parsed.uncommittedCount,
+        aheadCount: parsed.aheadCount,
+        behindCount: parsed.behindCount,
+        ...(hasDeployScript && repo.deployScript ? { deployScript: repo.deployScript } : {}),
+        ...(repo.verifyScript ? { verifyScript: repo.verifyScript } : {}),
+        ...(repo.liveUrl ? { liveUrl: repo.liveUrl } : {}),
+        ...(activeEditWarning ? { activeEditWarning } : {}),
+        availableActions: repoActions
+      });
+    }
+
+    // Open PRs via gh CLI (non-fatal if offline or unauthenticated)
+    const prArgs = [
+      'pr',
+      'list',
+      '--state',
+      'open',
+      '--json',
+      'number,title,headRefName,baseRefName,headRefOid,isDraft,url,files'
+    ];
+    if (repo.githubRepo) {
+      prArgs.push('--repo', repo.githubRepo);
+    }
+    try {
+      const prRes = await this.runner('gh', prArgs, { cwd: repo.path, timeoutMs: 12_000 });
+      if (prRes.code === 0 && prRes.stdout.trim().startsWith('[')) {
+        const prs = JSON.parse(prRes.stdout) as GhPrRaw[];
+        for (const pr of prs) {
+          if (typeof pr.number !== 'number' || !pr.headRefOid) continue;
+          const touchesWorkflows = Array.isArray(pr.files)
+            ? pr.files.some((f) => typeof f.path === 'string' && f.path.startsWith('.github/workflows/'))
+            : false;
+          const prActions: ApprovalActionKind[] = ['merge-pr'];
+          if (hasDeployScript) prActions.push('merge-pr-and-deploy');
+          prActions.push('close-pr');
+          items.push({
+            itemId: `pr:${repo.id}#${pr.number}`,
+            itemKind: 'pr',
+            repoId: repo.id,
+            repoName: repo.name,
+            branch: pr.headRefName ?? '',
+            defaultBranch: pr.baseRefName ?? repo.defaultBranch,
+            expectedHeadSha: pr.headRefOid,
+            prNumber: pr.number,
+            prTitle: pr.title ?? `PR #${pr.number}`,
+            prUrl: pr.url,
+            isDraft: Boolean(pr.isDraft),
+            touchesWorkflows,
+            summary: `${pr.isDraft ? '[DRAFT] ' : ''}PR #${pr.number}: ${pr.title ?? ''}`.trim(),
+            detail: touchesWorkflows ? 'Modifies .github/workflows/ CI/CD definitions' : undefined,
+            ...(hasDeployScript && repo.deployScript ? { deployScript: repo.deployScript } : {}),
+            ...(repo.verifyScript ? { verifyScript: repo.verifyScript } : {}),
+            ...(repo.liveUrl ? { liveUrl: repo.liveUrl } : {}),
+            availableActions: prActions
+          });
+        }
+      }
+    } catch {
+      warnings.push(`gh CLI unavailable for PR check on "${repo.name}".`);
+    }
+
+    return { items };
+  }
+
+  private collectExchangeItems(): ApprovalQueueItem[] {
+    if (!this.exchangeDir) return [];
+    const items: ApprovalQueueItem[] = [];
+    try {
+      const gapLedger = loadGapInbox(this.exchangeDir);
+      if (gapLedger) {
+        for (const gap of gapLedger.gaps) {
+          if (gap.status === 'proposed') {
+            items.push({
+              itemId: `gap:${gap.gapId}`,
+              itemKind: 'gap',
+              repoName: 'ProdWeld Exchange',
+              expectedHeadSha: `gap-${gap.gapId}-${gapLedger.updatedAt}`,
+              gapId: gap.gapId,
+              summary: `Gap Proposal: ${gap.title}`,
+              detail: `${gap.severity} · ${gap.ruleFamily}`,
+              availableActions: ['promote-gap']
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore missing/unreadable exchange dir in approvals queue
+    }
+
+    try {
+      const fpLedger = loadFalsePositiveInbox(this.exchangeDir);
+      if (fpLedger) {
+        for (const fp of fpLedger.fps) {
+          if (fp.status === 'open') {
+            items.push({
+              itemId: `fp:${fp.fpId}`,
+              itemKind: 'fp',
+              repoName: 'ProdWeld Exchange',
+              expectedHeadSha: `fp-${fp.fpId}-${fpLedger.updatedAt}`,
+              fpId: fp.fpId,
+              summary: `False Positive: ${fp.auditorId} / ${fp.ruleId}`,
+              detail: `${fp.severity} · ${fp.reason}`,
+              availableActions: ['resolve-fp']
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore missing/unreadable exchange dir
+    }
+
+    return items;
+  }
+
+  async getQueue(): Promise<ApprovalsQueueResponse> {
+    const warnings: string[] = [];
+    const items: ApprovalQueueItem[] = [];
+    const repos = this.listMonitoredRepos();
+
+    for (const repo of repos) {
+      const res = await this.inspectRepo(repo, warnings);
+      items.push(...res.items);
+    }
+
+    items.push(...this.collectExchangeItems());
+
+    const pendingCount = items.filter((item) => {
+      if (item.itemKind === 'repo') {
+        return (item.uncommittedCount ?? 0) > 0 || (item.aheadCount ?? 0) > 0;
+      }
+      return true;
+    }).length;
+
+    return {
+      items,
+      pendingCount,
+      warnings,
+      history: this.readHistory(30)
+    };
+  }
+
+  async previewAction(input: {
+    itemId: string;
+    actionKind: ApprovalActionKind;
+    commitMessage?: string;
+  }): Promise<ApprovalPlan> {
+    const queue = await this.getQueue();
+    const item = queue.items.find((i) => i.itemId === input.itemId);
+    if (!item) {
+      throw new DashboardHttpError(404, `Approval item "${input.itemId}" not found.`);
+    }
+    return describeApprovalPlan(item, input.actionKind, {
+      commitMessage: input.commitMessage
+    });
+  }
+
+  async executeAction(req: ApprovalExecuteRequest): Promise<ApprovalExecuteResponse> {
+    const queue = await this.getQueue();
+    const item = queue.items.find((i) => i.itemId === req.itemId);
+    if (!item) {
+      throw new DashboardHttpError(404, `Approval item "${req.itemId}" not found.`);
+    }
+
+    if (item.expectedHeadSha !== req.expectedHeadSha) {
+      throw new DashboardHttpError(
+        409,
+        `HEAD drifted since preview (expected ${req.expectedHeadSha.slice(0, 12)}, current ${item.expectedHeadSha.slice(0, 12)}). Re-open confirmation to review updated plan.`
+      );
+    }
+
+    const plan = describeApprovalPlan(item, req.actionKind, {
+      commitMessage: req.commitMessage
+    });
+
+    if (plan.planDigest !== req.planDigest) {
+      throw new DashboardHttpError(
+        409,
+        'Approval plan digest mismatch. Re-preview the action before executing.'
+      );
+    }
+
+    const steps: ApprovalHistoryRecord['steps'] = [];
+    const runStep = async (label: string, cmd: string, args: readonly string[], cwd: string, timeoutMs = 60_000): Promise<void> => {
+      const res = await this.runner(cmd, args, { cwd, timeoutMs });
+      if (res.code !== 0) {
+        const msg = (res.stderr || res.stdout || `exit code ${res.code}`).trim().slice(0, 500);
+        steps.push({ step: label, status: 'failed', output: msg });
+        throw new Error(`Step failed (${label}): ${msg}`);
+      }
+      steps.push({ step: label, status: 'ok', output: res.stdout.trim().slice(0, 500) || undefined });
+    };
+
+    let repo: MonitoredRepoConfig | undefined;
+    if (item.itemKind === 'repo' || item.itemKind === 'pr') {
+      repo = this.listMonitoredRepos().find((r) => r.id === item.repoId);
+      if (!repo) {
+        throw new DashboardHttpError(404, `Monitored repo "${item.repoId ?? ''}" not found.`);
+      }
+      if (DEPLOY_ACTION_KINDS.has(req.actionKind)) {
+        assertAllowlistedPackageScript(repo, item.deployScript ?? '', 'deployScript');
+      }
+    }
+
+    let ok = true;
+    let errorMsg: string | undefined;
+
+    try {
+      switch (req.actionKind) {
+        case 'commit-only':
+          await runStep('Stage changes', 'git', ['add', '-A'], repo!.path);
+          await runStep('Create commit', 'git', ['commit', '-m', plan.commitMessage ?? 'chore: update'], repo!.path);
+          break;
+        case 'push-only':
+          await runStep('Push existing commits', 'git', ['push', 'origin', 'HEAD'], repo!.path);
+          break;
+        case 'commit-and-push':
+          await runStep('Stage changes', 'git', ['add', '-A'], repo!.path);
+          await runStep('Create commit', 'git', ['commit', '-m', plan.commitMessage ?? 'chore: update'], repo!.path);
+          await runStep('Push to origin', 'git', ['push', 'origin', 'HEAD'], repo!.path);
+          break;
+        case 'deploy-only': {
+          const d = assertAllowlistedPackageScript(repo!, repo!.deployScript ?? '', 'deployScript');
+          await runStep(`Deploy (${d})`, npmExecutable(), ['run', d], repo!.path, 180_000);
+          if (repo!.verifyScript) {
+            const v = assertAllowlistedPackageScript(repo!, repo!.verifyScript, 'verifyScript');
+            await runStep(`Verify (${v})`, npmExecutable(), ['run', v], repo!.path, 120_000);
+          }
+          break;
+        }
+        case 'push-and-deploy': {
+          await runStep('Push existing commits', 'git', ['push', 'origin', 'HEAD'], repo!.path);
+          const d = assertAllowlistedPackageScript(repo!, repo!.deployScript ?? '', 'deployScript');
+          await runStep(`Deploy (${d})`, npmExecutable(), ['run', d], repo!.path, 180_000);
+          if (repo!.verifyScript) {
+            const v = assertAllowlistedPackageScript(repo!, repo!.verifyScript, 'verifyScript');
+            await runStep(`Verify (${v})`, npmExecutable(), ['run', v], repo!.path, 120_000);
+          }
+          break;
+        }
+        case 'commit-push-and-deploy': {
+          await runStep('Stage changes', 'git', ['add', '-A'], repo!.path);
+          await runStep('Create commit', 'git', ['commit', '-m', plan.commitMessage ?? 'chore: update'], repo!.path);
+          await runStep('Push to origin', 'git', ['push', 'origin', 'HEAD'], repo!.path);
+          const d = assertAllowlistedPackageScript(repo!, repo!.deployScript ?? '', 'deployScript');
+          await runStep(`Deploy (${d})`, npmExecutable(), ['run', d], repo!.path, 180_000);
+          if (repo!.verifyScript) {
+            const v = assertAllowlistedPackageScript(repo!, repo!.verifyScript, 'verifyScript');
+            await runStep(`Verify (${v})`, npmExecutable(), ['run', v], repo!.path, 120_000);
+          }
+          break;
+        }
+        case 'merge-pr': {
+          const num = String(item.prNumber);
+          if (item.isDraft) {
+            await runStep(`Mark PR #${num} ready`, 'gh', ['pr', 'ready', num], repo!.path);
+          }
+          await runStep(`Merge PR #${num}`, 'gh', ['pr', 'merge', num, '--squash'], repo!.path);
+          break;
+        }
+        case 'merge-pr-and-deploy': {
+          const num = String(item.prNumber);
+          if (item.isDraft) {
+            await runStep(`Mark PR #${num} ready`, 'gh', ['pr', 'ready', num], repo!.path);
+          }
+          await runStep(`Merge PR #${num}`, 'gh', ['pr', 'merge', num, '--squash'], repo!.path);
+          await runStep(`Fast-forward ${repo!.defaultBranch}`, 'git', ['pull', '--ff-only', 'origin', '--', repo!.defaultBranch], repo!.path);
+          const d = assertAllowlistedPackageScript(repo!, repo!.deployScript ?? '', 'deployScript');
+          await runStep(`Deploy (${d})`, npmExecutable(), ['run', d], repo!.path, 180_000);
+          if (repo!.verifyScript) {
+            const v = assertAllowlistedPackageScript(repo!, repo!.verifyScript, 'verifyScript');
+            await runStep(`Verify (${v})`, npmExecutable(), ['run', v], repo!.path, 120_000);
+          }
+          break;
+        }
+        case 'close-pr': {
+          const num = String(item.prNumber);
+          await runStep(`Close PR #${num}`, 'gh', ['pr', 'close', num], repo!.path);
+          break;
+        }
+        case 'promote-gap': {
+          if (!this.exchangeDir) throw new Error('No audit-exchange directory configured.');
+          await promoteGap({ gapId: item.gapId!, exchangeDir: this.exchangeDir });
+          steps.push({ step: `Promote gap ${item.gapId}`, status: 'ok' });
+          break;
+        }
+        case 'resolve-fp': {
+          if (!this.exchangeDir) throw new Error('No audit-exchange directory configured.');
+          updateFalsePositiveStatus({ fpId: item.fpId!, status: 'resolved', exchangeDir: this.exchangeDir });
+          steps.push({ step: `Resolve false positive ${item.fpId}`, status: 'ok' });
+          break;
+        }
+      }
+    } catch (err) {
+      ok = false;
+      errorMsg = err instanceof Error ? err.message : String(err);
+    }
+
+    const historyEntry: ApprovalHistoryRecord = {
+      timestamp: new Date().toISOString(),
+      itemId: plan.itemId,
+      itemKind: plan.itemKind,
+      repoName: plan.repoName,
+      actionKind: plan.actionKind,
+      displayLabel: plan.displayLabel,
+      riskTier: plan.riskTier,
+      expectedHeadSha: plan.expectedHeadSha,
+      planDigest: plan.planDigest,
+      status: ok ? 'SUCCESS' : 'FAILED',
+      steps,
+      ...(errorMsg ? { error: errorMsg } : {})
+    };
+    this.appendHistory(historyEntry);
+
+    if (!ok) {
+      throw new DashboardHttpError(500, errorMsg ?? 'Approval action failed.');
+    }
+
+    return { ok, plan, steps, historyEntry };
+  }
+}

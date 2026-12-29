@@ -1,0 +1,190 @@
+/**
+ * Shared, strictly zero-node:* 4-Tier Product Scope Coverage classifier.
+ * Safe for Node CLI, browser bundles, and Cloudflare Workers (explicit P7 allowlist).
+ *
+ * Enforces ProdWeld's Product Scope Charter honestly:
+ * - Zero numeric score penalty for out-of-lane stacks.
+ * - Never awards an unqualified full-stack Verified Clean badge on predominantly out-of-lane repos.
+ * - Computed strictly on full unfiltered repository files[] (never --base-ref PR slices).
+ */
+
+export type ScopeCoverageTier =
+  | 'FULL_IN_LANE'
+  | 'HYBRID_IN_LANE_WITH_NOTE'
+  | 'EDGE_URL_ONLY'
+  | 'PARTIAL_STACK_OUT_OF_LANE';
+
+export interface ScopeLanguageBreakdown {
+  language: string;
+  fileCount: number;
+}
+
+export interface ScopeCoverageReport {
+  tier: ScopeCoverageTier;
+  badgeScopeLabel:
+    | 'Full-Stack Verified'
+    | 'Full-Stack Verified (In-Lane)'
+    | 'Edge Verified'
+    | 'Partial Stack · Universal Only';
+  badgeEligibleByScope: boolean;
+  inLaneAppFileCount: number;
+  universalSchemaIacFileCount: number;
+  outOfLaneAppFileCount: number;
+  outOfLaneRatio: number;
+  outOfLaneLanguages: ScopeLanguageBreakdown[];
+  bannerTitle?: string;
+  disclosureNote: string;
+}
+
+export interface ClassifyScopeCoverageInput {
+  hasRepoPath: boolean;
+  hasUrl?: boolean;
+  hasStaticDir?: boolean;
+  isCloudEdge?: boolean;
+  /** Full unfiltered repo file relative paths (never --base-ref PR slices). */
+  repoFilePaths?: readonly string[];
+}
+
+const IGNORED_PATH_RE =
+  /(?:^|\/)(?:node_modules|\.git|dist|out|build|coverage|\.next|\.svelte-kit|\.astro|\.nuxt|\.output|\.vercel|\.wrangler|\.turbo|\.cache|fixtures?|__tests__|__mocks__|tests?|e2e|stories|\.storybook|vendor|third_party|__generated__)\/|\.(?:test|spec|stor(?:y|ies)|generated|min|bundle)\.[a-z0-9]+$|\.d\.ts$/i;
+
+const IN_LANE_APP_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|py|svelte|astro|vue|html?)$/i;
+const UNIVERSAL_SCHEMA_IAC_EXT_RE = /\.(?:sql|tf|tfvars|graphql|gql|prisma)$/i;
+
+const OUT_OF_LANE_EXT_MAP: Readonly<Record<string, string>> = {
+  '.go': 'Go',
+  '.rs': 'Rust',
+  '.java': 'Java',
+  '.kt': 'Kotlin',
+  '.kts': 'Kotlin',
+  '.cs': 'C# / .NET',
+  '.fs': 'F# / .NET',
+  '.rb': 'Ruby',
+  '.php': 'PHP',
+  '.c': 'C / C++',
+  '.cc': 'C / C++',
+  '.cpp': 'C / C++',
+  '.cxx': 'C / C++',
+  '.h': 'C / C++',
+  '.hpp': 'C / C++',
+  '.swift': 'Swift',
+  '.m': 'Objective-C',
+  '.mm': 'Objective-C',
+  '.scala': 'Scala',
+  '.ex': 'Elixir',
+  '.exs': 'Elixir',
+  '.erl': 'Erlang',
+  '.dart': 'Dart',
+  '.zig': 'Zig'
+};
+
+function getLowerExtension(relPath: string): string {
+  const base = relPath.split('/').pop() ?? relPath;
+  const dotIdx = base.lastIndexOf('.');
+  if (dotIdx <= 0) return '';
+  return base.slice(dotIdx).toLowerCase();
+}
+
+export function classifyScopeCoverage(input: ClassifyScopeCoverageInput): ScopeCoverageReport {
+  if (!input.hasRepoPath && (input.hasUrl || input.hasStaticDir || input.isCloudEdge)) {
+    return {
+      tier: 'EDGE_URL_ONLY',
+      badgeScopeLabel: 'Edge Verified',
+      badgeEligibleByScope: true,
+      inLaneAppFileCount: 0,
+      universalSchemaIacFileCount: 0,
+      outOfLaneAppFileCount: 0,
+      outOfLaneRatio: 0,
+      outOfLaneLanguages: [],
+      disclosureNote:
+        'Live Edge / URL surface verified passively or via browser checks; repository source code was not included in this run.'
+    };
+  }
+
+  let inLaneAppCount = 0;
+  let universalSchemaIacCount = 0;
+  let outOfLaneCount = 0;
+  const langCounts = new Map<string, number>();
+
+  for (const rawPath of input.repoFilePaths ?? []) {
+    const norm = rawPath.replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!norm || IGNORED_PATH_RE.test(norm)) continue;
+
+    if (IN_LANE_APP_EXT_RE.test(norm)) {
+      inLaneAppCount += 1;
+      continue;
+    }
+    if (UNIVERSAL_SCHEMA_IAC_EXT_RE.test(norm)) {
+      // Excluded from In-Lane denominator so a single schema.sql / main.tf cannot mask a Go/Rust repo
+      universalSchemaIacCount += 1;
+      continue;
+    }
+    const ext = getLowerExtension(norm);
+    const outLang = OUT_OF_LANE_EXT_MAP[ext];
+    if (outLang) {
+      outOfLaneCount += 1;
+      langCounts.set(outLang, (langCounts.get(outLang) ?? 0) + 1);
+    }
+  }
+
+  const totalAppFiles = inLaneAppCount + outOfLaneCount;
+  const outOfLaneRatio = totalAppFiles > 0 ? Math.round((outOfLaneCount / totalAppFiles) * 1000) / 1000 : 0;
+  const outOfLaneLanguages: ScopeLanguageBreakdown[] = [...langCounts.entries()]
+    .map(([language, fileCount]) => ({ language, fileCount }))
+    .sort((a, b) => b.fileCount - a.fileCount || a.language.localeCompare(b.language));
+
+  const langSummary = outOfLaneLanguages
+    .slice(0, 3)
+    .map((l) => `${l.language} (${l.fileCount})`)
+    .join(', ');
+
+  if (
+    input.hasRepoPath &&
+    ((outOfLaneCount >= 3 && outOfLaneRatio > 0.6) || (inLaneAppCount === 0 && outOfLaneCount >= 1))
+  ) {
+    return {
+      tier: 'PARTIAL_STACK_OUT_OF_LANE',
+      badgeScopeLabel: 'Partial Stack · Universal Only',
+      badgeEligibleByScope: false,
+      inLaneAppFileCount: inLaneAppCount,
+      universalSchemaIacFileCount: universalSchemaIacCount,
+      outOfLaneAppFileCount: outOfLaneCount,
+      outOfLaneRatio,
+      outOfLaneLanguages,
+      bannerTitle: 'PARTIAL STACK COVERAGE (Universal Checks Only: Secrets, Supply Chain, IaC, CI, Live URL)',
+      disclosureNote: `Primary application source is outside ProdWeld's owned web/AI lane (${langSummary || `${outOfLaneCount} out-of-lane files`}). Universal checks ran with zero score penalty, but an unqualified full-stack Verified Clean badge is withheld.`
+    };
+  }
+
+  if (
+    input.hasRepoPath &&
+    outOfLaneCount >= 5 &&
+    outOfLaneRatio >= 0.2 &&
+    outOfLaneRatio <= 0.6
+  ) {
+    return {
+      tier: 'HYBRID_IN_LANE_WITH_NOTE',
+      badgeScopeLabel: 'Full-Stack Verified (In-Lane)',
+      badgeEligibleByScope: true,
+      inLaneAppFileCount: inLaneAppCount,
+      universalSchemaIacFileCount: universalSchemaIacCount,
+      outOfLaneAppFileCount: outOfLaneCount,
+      outOfLaneRatio,
+      outOfLaneLanguages,
+      bannerTitle: 'HYBRID STACK COVERAGE (In-Lane Web/AI Audited in Full + Universal Checks on Companion Code)',
+      disclosureNote: `In-lane web/AI stack audited in full (${inLaneAppCount} source files); ${outOfLaneCount} out-of-lane ${langSummary} files covered by Universal Checks only (Secrets, Supply Chain, IaC, CI).`
+    };
+  }
+
+  return {
+    tier: 'FULL_IN_LANE',
+    badgeScopeLabel: 'Full-Stack Verified',
+    badgeEligibleByScope: true,
+    inLaneAppFileCount: inLaneAppCount,
+    universalSchemaIacFileCount: universalSchemaIacCount,
+    outOfLaneAppFileCount: outOfLaneCount,
+    outOfLaneRatio,
+    outOfLaneLanguages,
+    disclosureNote: 'Repository falls within ProdWeld’s owned modern web, edge, and AI application lane.'
+  };
+}

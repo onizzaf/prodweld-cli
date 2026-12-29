@@ -1,0 +1,2453 @@
+{
+  "schemaVersion": "2.0.0",
+  "engine": "WeldBench External",
+  "mode": "offline-replay",
+  "manifestVersion": "weldbench-external-v2",
+  "generatedAt": "2026-12-28T21:05:25.655Z",
+  "metrics": {
+    "totalCases": 100,
+    "tp": 100,
+    "fn": 0,
+    "fp": 0,
+    "tn": 100,
+    "tpr": 1,
+    "fpr": 0,
+    "precision": 1,
+    "f1": 1,
+    "mcc": 1,
+    "youdenJ": 1,
+    "tprCi95": {
+      "point": 1,
+      "low": 0.963007,
+      "high": 1,
+      "successes": 100,
+      "trials": 100
+    },
+    "fprCi95": {
+      "point": 0,
+      "low": 0,
+      "high": 0.036993,
+      "successes": 0,
+      "trials": 100
+    },
+    "precisionCi95": {
+      "point": 1,
+      "low": 0.963007,
+      "high": 1,
+      "successes": 100,
+      "trials": 100
+    },
+    "latencyP95Ms": 25,
+    "splitMetrics": {
+      "devTune": {
+        "tp": 70,
+        "fn": 0,
+        "fp": 0,
+        "tn": 70,
+        "totalPositive": 70,
+        "totalNegative": 70,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.947977,
+          "high": 1,
+          "successes": 70,
+          "trials": 70
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.052023,
+          "successes": 0,
+          "trials": 70
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.947977,
+          "high": 1,
+          "successes": 70,
+          "trials": 70
+        }
+      },
+      "heldOutBlind": {
+        "tp": 30,
+        "fn": 0,
+        "fp": 0,
+        "tn": 30,
+        "totalPositive": 30,
+        "totalNegative": 30,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.886487,
+          "high": 1,
+          "successes": 30,
+          "trials": 30
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.113513,
+          "successes": 0,
+          "trials": 30
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.886487,
+          "high": 1,
+          "successes": 30,
+          "trials": 30
+        }
+      }
+    },
+    "perAuditorMetrics": {
+      "api-abuse-and-cors": {
+        "tp": 2,
+        "fn": 0,
+        "fp": 0,
+        "tn": 2,
+        "totalPositive": 2,
+        "totalNegative": 2,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.34238,
+          "high": 1,
+          "successes": 2,
+          "trials": 2
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.65762,
+          "successes": 0,
+          "trials": 2
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.34238,
+          "high": 1,
+          "successes": 2,
+          "trials": 2
+        }
+      },
+      "api-framework-security": {
+        "tp": 12,
+        "fn": 0,
+        "fp": 0,
+        "tn": 12,
+        "totalPositive": 12,
+        "totalNegative": 12,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.757506,
+          "high": 1,
+          "successes": 12,
+          "trials": 12
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.242494,
+          "successes": 0,
+          "trials": 12
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.757506,
+          "high": 1,
+          "successes": 12,
+          "trials": 12
+        }
+      },
+      "auth-crypto": {
+        "tp": 7,
+        "fn": 0,
+        "fp": 0,
+        "tn": 7,
+        "totalPositive": 7,
+        "totalNegative": 7,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.64567,
+          "high": 1,
+          "successes": 7,
+          "trials": 7
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.35433,
+          "successes": 0,
+          "trials": 7
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.64567,
+          "high": 1,
+          "successes": 7,
+          "trials": 7
+        }
+      },
+      "db-migration-safety": {
+        "tp": 1,
+        "fn": 0,
+        "fp": 0,
+        "tn": 1,
+        "totalPositive": 1,
+        "totalNegative": 1,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.793451,
+          "successes": 0,
+          "trials": 1
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        }
+      },
+      "edge-cache-and-resilience": {
+        "tp": 7,
+        "fn": 0,
+        "fp": 0,
+        "tn": 7,
+        "totalPositive": 7,
+        "totalNegative": 7,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.64567,
+          "high": 1,
+          "successes": 7,
+          "trials": 7
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.35433,
+          "successes": 0,
+          "trials": 7
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.64567,
+          "high": 1,
+          "successes": 7,
+          "trials": 7
+        }
+      },
+      "false-green": {
+        "tp": 4,
+        "fn": 0,
+        "fp": 0,
+        "tn": 4,
+        "totalPositive": 4,
+        "totalNegative": 4,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.510109,
+          "high": 1,
+          "successes": 4,
+          "trials": 4
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.489891,
+          "successes": 0,
+          "trials": 4
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.510109,
+          "high": 1,
+          "successes": 4,
+          "trials": 4
+        }
+      },
+      "file-parsing-prototype": {
+        "tp": 3,
+        "fn": 0,
+        "fp": 0,
+        "tn": 3,
+        "totalPositive": 3,
+        "totalNegative": 3,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.438503,
+          "high": 1,
+          "successes": 3,
+          "trials": 3
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.561497,
+          "successes": 0,
+          "trials": 3
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.438503,
+          "high": 1,
+          "successes": 3,
+          "trials": 3
+        }
+      },
+      "github-actions-security": {
+        "tp": 4,
+        "fn": 0,
+        "fp": 0,
+        "tn": 4,
+        "totalPositive": 4,
+        "totalNegative": 4,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.510109,
+          "high": 1,
+          "successes": 4,
+          "trials": 4
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.489891,
+          "successes": 0,
+          "trials": 4
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.510109,
+          "high": 1,
+          "successes": 4,
+          "trials": 4
+        }
+      },
+      "graphql-trpc-security": {
+        "tp": 4,
+        "fn": 0,
+        "fp": 0,
+        "tn": 4,
+        "totalPositive": 4,
+        "totalNegative": 4,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.510109,
+          "high": 1,
+          "successes": 4,
+          "trials": 4
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.489891,
+          "successes": 0,
+          "trials": 4
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.510109,
+          "high": 1,
+          "successes": 4,
+          "trials": 4
+        }
+      },
+      "hygiene": {
+        "tp": 1,
+        "fn": 0,
+        "fp": 0,
+        "tn": 1,
+        "totalPositive": 1,
+        "totalNegative": 1,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.793451,
+          "successes": 0,
+          "trials": 1
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        }
+      },
+      "infra-config": {
+        "tp": 4,
+        "fn": 0,
+        "fp": 0,
+        "tn": 4,
+        "totalPositive": 4,
+        "totalNegative": 4,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.510109,
+          "high": 1,
+          "successes": 4,
+          "trials": 4
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.489891,
+          "successes": 0,
+          "trials": 4
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.510109,
+          "high": 1,
+          "successes": 4,
+          "trials": 4
+        }
+      },
+      "injection-and-upload": {
+        "tp": 10,
+        "fn": 0,
+        "fp": 0,
+        "tn": 10,
+        "totalPositive": 10,
+        "totalNegative": 10,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.722467,
+          "high": 1,
+          "successes": 10,
+          "trials": 10
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.277533,
+          "successes": 0,
+          "trials": 10
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.722467,
+          "high": 1,
+          "successes": 10,
+          "trials": 10
+        }
+      },
+      "llm-agent-security": {
+        "tp": 4,
+        "fn": 0,
+        "fp": 0,
+        "tn": 4,
+        "totalPositive": 4,
+        "totalNegative": 4,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.510109,
+          "high": 1,
+          "successes": 4,
+          "trials": 4
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.489891,
+          "successes": 0,
+          "trials": 4
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.510109,
+          "high": 1,
+          "successes": 4,
+          "trials": 4
+        }
+      },
+      "oauth-session-security": {
+        "tp": 4,
+        "fn": 0,
+        "fp": 0,
+        "tn": 4,
+        "totalPositive": 4,
+        "totalNegative": 4,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.510109,
+          "high": 1,
+          "successes": 4,
+          "trials": 4
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.489891,
+          "successes": 0,
+          "trials": 4
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.510109,
+          "high": 1,
+          "successes": 4,
+          "trials": 4
+        }
+      },
+      "postmessage-origin": {
+        "tp": 1,
+        "fn": 0,
+        "fp": 0,
+        "tn": 1,
+        "totalPositive": 1,
+        "totalNegative": 1,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.793451,
+          "successes": 0,
+          "trials": 1
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        }
+      },
+      "python-backend": {
+        "tp": 2,
+        "fn": 0,
+        "fp": 0,
+        "tn": 2,
+        "totalPositive": 2,
+        "totalNegative": 2,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.34238,
+          "high": 1,
+          "successes": 2,
+          "trials": 2
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.65762,
+          "successes": 0,
+          "trials": 2
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.34238,
+          "high": 1,
+          "successes": 2,
+          "trials": 2
+        }
+      },
+      "secrets": {
+        "tp": 6,
+        "fn": 0,
+        "fp": 0,
+        "tn": 6,
+        "totalPositive": 6,
+        "totalNegative": 6,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.609666,
+          "high": 1,
+          "successes": 6,
+          "trials": 6
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.390334,
+          "successes": 0,
+          "trials": 6
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.609666,
+          "high": 1,
+          "successes": 6,
+          "trials": 6
+        }
+      },
+      "stripe-auth": {
+        "tp": 5,
+        "fn": 0,
+        "fp": 0,
+        "tn": 5,
+        "totalPositive": 5,
+        "totalNegative": 5,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.565518,
+          "high": 1,
+          "successes": 5,
+          "trials": 5
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.434482,
+          "successes": 0,
+          "trials": 5
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.565518,
+          "high": 1,
+          "successes": 5,
+          "trials": 5
+        }
+      },
+      "supabase-firebase-rules": {
+        "tp": 3,
+        "fn": 0,
+        "fp": 0,
+        "tn": 3,
+        "totalPositive": 3,
+        "totalNegative": 3,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.438503,
+          "high": 1,
+          "successes": 3,
+          "trials": 3
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.561497,
+          "successes": 0,
+          "trials": 3
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.438503,
+          "high": 1,
+          "successes": 3,
+          "trials": 3
+        }
+      },
+      "vibe-code-structural": {
+        "tp": 14,
+        "fn": 0,
+        "fp": 0,
+        "tn": 14,
+        "totalPositive": 14,
+        "totalNegative": 14,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.784689,
+          "high": 1,
+          "successes": 14,
+          "trials": 14
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.215311,
+          "successes": 0,
+          "trials": 14
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.784689,
+          "high": 1,
+          "successes": 14,
+          "trials": 14
+        }
+      },
+      "websocket-security": {
+        "tp": 2,
+        "fn": 0,
+        "fp": 0,
+        "tn": 2,
+        "totalPositive": 2,
+        "totalNegative": 2,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.34238,
+          "high": 1,
+          "successes": 2,
+          "trials": 2
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.65762,
+          "successes": 0,
+          "trials": 2
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.34238,
+          "high": 1,
+          "successes": 2,
+          "trials": 2
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "id": "ext-sqli-login-01",
+      "suite": "owasp-juice-shop",
+      "split": "dev-tune",
+      "auditorClass": "injection-and-upload",
+      "title": "OWASP Juice Shop — Multi-file Login SQL Injection",
+      "reference": "OWASP Juice Shop routes/login.ts",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "sql-raw-query-interpolation"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 377
+    },
+    {
+      "id": "ext-xss-dom-02",
+      "suite": "owasp-juice-shop",
+      "split": "dev-tune",
+      "auditorClass": "hygiene",
+      "title": "OWASP Juice Shop — Multi-file DOM XSS innerHTML sink",
+      "reference": "OWASP Juice Shop search-result.component.ts",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "xss-sink"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 25
+    },
+    {
+      "id": "ext-open-redirect-03",
+      "suite": "owasp-juice-shop",
+      "split": "dev-tune",
+      "auditorClass": "injection-and-upload",
+      "title": "OWASP Juice Shop — Multi-file Unvalidated Open Redirect",
+      "reference": "OWASP Juice Shop routes/redirect.ts",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "open-redirect-unvalidated"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 26
+    },
+    {
+      "id": "ext-cors-wildcard-04",
+      "suite": "owasp-juice-shop",
+      "split": "dev-tune",
+      "auditorClass": "api-abuse-and-cors",
+      "title": "OWASP Juice Shop — Multi-file Permissive Wildcard CORS Header",
+      "reference": "OWASP Juice Shop server.ts CORS middleware",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "cors-wildcard"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 20
+    },
+    {
+      "id": "ext-cmd-exec-05",
+      "suite": "oss-cve-pairs",
+      "split": "dev-tune",
+      "auditorClass": "api-framework-security",
+      "title": "OSS CVE Pair — Multi-file Shell Command Injection via child_process.exec",
+      "reference": "CWE-78 Node.js exec() template interpolation",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "command-injection-shell-exec"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 21
+    },
+    {
+      "id": "ext-ssrf-fetch-06",
+      "suite": "oss-cve-pairs",
+      "split": "dev-tune",
+      "auditorClass": "injection-and-upload",
+      "title": "OSS CVE Pair — Multi-file Server-Side Request Forgery (SSRF)",
+      "reference": "CWE-918 unvalidated server fetch(req.body.url)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "ssrf-unvalidated-fetch"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 27
+    },
+    {
+      "id": "ext-timing-compare-07",
+      "suite": "oss-cve-pairs",
+      "split": "dev-tune",
+      "auditorClass": "auth-crypto",
+      "title": "OSS CVE Pair — Multi-file Timing-Unsafe Webhook Signature Comparison",
+      "reference": "CWE-208 non-constant-time secret comparison",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "non-constant-time-secret-compare"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 25
+    },
+    {
+      "id": "ext-hardcoded-secret-08",
+      "suite": "oss-cve-pairs",
+      "split": "dev-tune",
+      "auditorClass": "secrets",
+      "title": "OSS CVE Pair — Multi-file Hardcoded Provider Credential",
+      "reference": "CWE-798 hardcoded provider credential",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "secret-exposure"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 18
+    },
+    {
+      "id": "ext-path-traversal-09",
+      "suite": "oss-cve-pairs",
+      "split": "held-out-blind",
+      "auditorClass": "api-framework-security",
+      "title": "OSS CVE Pair — Multi-file Path Traversal in File Download Handler",
+      "reference": "CWE-22 unvalidated path.join(req.query.file)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "path-traversal-fs-sink"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "ext-jwt-decode-10",
+      "suite": "oss-cve-pairs",
+      "split": "held-out-blind",
+      "auditorClass": "auth-crypto",
+      "title": "OSS CVE Pair — Multi-file JWT Decode Without Signature Verification",
+      "reference": "CWE-347 jwt.decode used for auth identity",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "jwt-unverified-decode"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 22
+    },
+    {
+      "id": "fp-trap-nextjs16-server-action-11",
+      "suite": "framework-fp-traps",
+      "split": "dev-tune",
+      "auditorClass": "supabase-firebase-rules",
+      "title": "Next.js 16 FP Trap — Better Auth + withAuthAction + non-exported helper",
+      "reference": "Blueprint §7.2 Next.js 16",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "nextjs-unprotected-server-action"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 28
+    },
+    {
+      "id": "fp-trap-nextjs16-proxy-matcher-12",
+      "suite": "framework-fp-traps",
+      "split": "held-out-blind",
+      "auditorClass": "api-framework-security",
+      "title": "Next.js 16 FP Trap — proxy.ts negative lookahead matcher vs bypassed /api/admin",
+      "reference": "Blueprint §7.2 Next.js 16 proxy.ts",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "middleware-matcher-bypass"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 23
+    },
+    {
+      "id": "fp-trap-supabase-rls-chronological-13",
+      "suite": "framework-fp-traps",
+      "split": "dev-tune",
+      "auditorClass": "supabase-firebase-rules",
+      "title": "Supabase FP Trap — 2-file chronological RLS + public catalog plans + private schema",
+      "reference": "Blueprint §7.2 Supabase chronological DDL",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "schema-rls-operation-drift"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 22
+    },
+    {
+      "id": "fp-trap-supabase-getsession-vs-getuser-14",
+      "suite": "framework-fp-traps",
+      "split": "dev-tune",
+      "auditorClass": "supabase-firebase-rules",
+      "title": "Supabase FP Trap — unverified auth.getSession() vs verified supabase.auth.getUser()",
+      "reference": "Blueprint §7.2 Supabase auth",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "nextjs-unprotected-server-action"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 23
+    },
+    {
+      "id": "fp-trap-hono-route-inheritance-15",
+      "suite": "framework-fp-traps",
+      "split": "dev-tune",
+      "auditorClass": "api-framework-security",
+      "title": "Hono FP Trap — app.route(/admin, adminApp) inheriting bearerAuth + createMiddleware()",
+      "reference": "Blueprint §7.2 Hono",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "middleware-matcher-bypass"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "fp-trap-hono-dynamic-cors-16",
+      "suite": "framework-fp-traps",
+      "split": "held-out-blind",
+      "auditorClass": "vibe-code-structural",
+      "title": "Hono FP Trap — wildcard cors({ origin: \"*\", credentials: true }) vs dynamic origin callback",
+      "reference": "Blueprint §7.2 Hono CORS",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "modern-framework-security-gap"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "fp-trap-prisma6-omit-dto-17",
+      "suite": "framework-fp-traps",
+      "split": "dev-tune",
+      "auditorClass": "vibe-code-structural",
+      "title": "Prisma 6 FP Trap — balance race vs $transaction + global omit + DTO projection",
+      "reference": "Blueprint §7.2 Prisma 6",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "non-atomic-balance-race"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 21
+    },
+    {
+      "id": "fp-trap-prisma6-nplusone-18",
+      "suite": "framework-fp-traps",
+      "split": "dev-tune",
+      "auditorClass": "vibe-code-structural",
+      "title": "Prisma 6 FP Trap — N+1 loop vs batched query + server-only login helper",
+      "reference": "Blueprint §7.2 Prisma 6",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "orm-n-plus-one-loop"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 24
+    },
+    {
+      "id": "fp-trap-drizzle-multiline-where-19",
+      "suite": "framework-fp-traps",
+      "split": "dev-tune",
+      "auditorClass": "vibe-code-structural",
+      "title": "Drizzle FP Trap — unguarded db.delete() vs 400-char multi-line .set().where(eq())",
+      "reference": "Blueprint §7.2 Drizzle",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "modern-framework-security-gap"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 22
+    },
+    {
+      "id": "fp-trap-drizzle-tagged-sql-20",
+      "suite": "framework-fp-traps",
+      "split": "held-out-blind",
+      "auditorClass": "injection-and-upload",
+      "title": "Drizzle FP Trap — sql.raw interpolation vs parameterized tagged sql template",
+      "reference": "Blueprint §7.2 Drizzle SQL",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "sql-raw-query-interpolation"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 21
+    },
+    {
+      "id": "fp-trap-express-mount-order-21",
+      "suite": "framework-fp-traps",
+      "split": "dev-tune",
+      "auditorClass": "api-framework-security",
+      "title": "Express FP Trap — router.use(requireAuth) after vs before handler + checkMetrics passthrough",
+      "reference": "Blueprint §7.2 Express",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "middleware-matcher-bypass"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "fp-trap-express-scoped-ratelimit-22",
+      "suite": "framework-fp-traps",
+      "split": "dev-tune",
+      "auditorClass": "api-abuse-and-cors",
+      "title": "Express FP Trap — route-scoped rateLimit(/public) not protecting /api/login vs global rateLimit",
+      "reference": "Blueprint §7.2 Express rateLimit",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "missing-api-rate-limit"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 20
+    },
+    {
+      "id": "fp-trap-fastapi-depends-cors-23",
+      "suite": "framework-fp-traps",
+      "split": "dev-tune",
+      "auditorClass": "python-backend",
+      "title": "FastAPI FP Trap — CORS wildcard & DEBUG=True vs Depends + ConfigDict(extra=forbid)",
+      "reference": "Blueprint §7.2 FastAPI",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "python-cors-wildcard-or-debug"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 17
+    },
+    {
+      "id": "fp-trap-fastapi-docstring-eval-24",
+      "suite": "framework-fp-traps",
+      "split": "held-out-blind",
+      "auditorClass": "python-backend",
+      "title": "FastAPI FP Trap — Python eval(req) sink vs docstring mentioning eval()",
+      "reference": "Blueprint §7.2 FastAPI docstring",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "python-code-injection-sink"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 15
+    },
+    {
+      "id": "f0-fetch-json-25",
+      "suite": "wave-f0-controls",
+      "split": "dev-tune",
+      "auditorClass": "edge-cache-and-resilience",
+      "title": "Wave F0 — fetch-json-unchecked-response vs res.ok + content-type guard",
+      "reference": "Blueprint §7.2 Wave F0",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "fetch-json-unchecked-response"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 20
+    },
+    {
+      "id": "f0-fetch-json-26",
+      "suite": "wave-f0-controls",
+      "split": "held-out-blind",
+      "auditorClass": "edge-cache-and-resilience",
+      "title": "Wave F0 — fetch-json-unchecked-response vs res.ok + content-type guard",
+      "reference": "Blueprint §7.2 Wave F0",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "fetch-json-unchecked-response"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 18
+    },
+    {
+      "id": "f0-api-html-404-27",
+      "suite": "wave-f0-controls",
+      "split": "dev-tune",
+      "auditorClass": "api-framework-security",
+      "title": "Wave F0 — api-html-404-fallback vs explicit /api JSON 404 guard",
+      "reference": "Blueprint §7.2 Wave F0",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "api-html-404-fallback"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "f0-api-html-404-28",
+      "suite": "wave-f0-controls",
+      "split": "held-out-blind",
+      "auditorClass": "api-framework-security",
+      "title": "Wave F0 — api-html-404-fallback vs explicit /api JSON 404 guard",
+      "reference": "Blueprint §7.2 Wave F0",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "api-html-404-fallback"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "f0-reserved-healthz-29",
+      "suite": "wave-f0-controls",
+      "split": "dev-tune",
+      "auditorClass": "infra-config",
+      "title": "Wave F0 — reserved-healthz-path on Cloud Run vs /api/health",
+      "reference": "Blueprint §7.2 Wave F0",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "reserved-healthz-path"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "f0-reserved-healthz-30",
+      "suite": "wave-f0-controls",
+      "split": "held-out-blind",
+      "auditorClass": "infra-config",
+      "title": "Wave F0 — reserved-healthz-path on Cloud Run vs /api/health",
+      "reference": "Blueprint §7.2 Wave F0",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "reserved-healthz-path"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "f0-clipboard-feedback-31",
+      "suite": "wave-f0-controls",
+      "split": "dev-tune",
+      "auditorClass": "vibe-code-structural",
+      "title": "Wave F0 — unchecked-clipboard-copy-feedback vs checked try/catch UI feedback",
+      "reference": "Blueprint §7.2 Wave F0",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "unchecked-clipboard-copy-feedback"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "f0-clipboard-feedback-32",
+      "suite": "wave-f0-controls",
+      "split": "held-out-blind",
+      "auditorClass": "vibe-code-structural",
+      "title": "Wave F0 — unchecked-clipboard-copy-feedback vs checked try/catch UI feedback",
+      "reference": "Blueprint §7.2 Wave F0",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "unchecked-clipboard-copy-feedback"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 17
+    },
+    {
+      "id": "f0-smooth-scroll-33",
+      "suite": "wave-f0-controls",
+      "split": "dev-tune",
+      "auditorClass": "vibe-code-structural",
+      "title": "Wave F0 — js-smooth-scroll-reduced-motion vs prefers-reduced-motion guard",
+      "reference": "Blueprint §7.2 Wave F0",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "js-smooth-scroll-reduced-motion"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 17
+    },
+    {
+      "id": "f0-smooth-scroll-34",
+      "suite": "wave-f0-controls",
+      "split": "held-out-blind",
+      "auditorClass": "vibe-code-structural",
+      "title": "Wave F0 — js-smooth-scroll-reduced-motion vs prefers-reduced-motion guard",
+      "reference": "Blueprint §7.2 Wave F0",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "js-smooth-scroll-reduced-motion"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 18
+    },
+    {
+      "id": "f0-aria-live-35",
+      "suite": "wave-f0-controls",
+      "split": "dev-tune",
+      "auditorClass": "vibe-code-structural",
+      "title": "Wave F0 — conditional-aria-live-mount vs persistent empty aria-live container",
+      "reference": "Blueprint §7.2 Wave F0",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "conditional-aria-live-mount"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "f0-aria-live-36",
+      "suite": "wave-f0-controls",
+      "split": "dev-tune",
+      "auditorClass": "vibe-code-structural",
+      "title": "Wave F0 — conditional-aria-live-mount vs persistent empty aria-live container",
+      "reference": "Blueprint §7.2 Wave F0",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "conditional-aria-live-mount"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 18
+    },
+    {
+      "id": "f0-useeffect-clobber-37",
+      "suite": "wave-f0-controls",
+      "split": "dev-tune",
+      "auditorClass": "vibe-code-structural",
+      "title": "Wave F0 — child-useeffect-unmount-clobbers-layout-policy vs save/restore cleanup",
+      "reference": "Blueprint §7.2 Wave F0",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "child-useeffect-unmount-clobbers-layout-policy"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 20
+    },
+    {
+      "id": "f0-useeffect-clobber-38",
+      "suite": "wave-f0-controls",
+      "split": "dev-tune",
+      "auditorClass": "vibe-code-structural",
+      "title": "Wave F0 — child-useeffect-unmount-clobbers-layout-policy vs save/restore cleanup",
+      "reference": "Blueprint §7.2 Wave F0",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "child-useeffect-unmount-clobbers-layout-policy"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 18
+    },
+    {
+      "id": "f0-api-error-nostore-39",
+      "suite": "wave-f0-controls",
+      "split": "dev-tune",
+      "auditorClass": "edge-cache-and-resilience",
+      "title": "Wave F0 — api-error-missing-no-store-header vs Cache-Control: no-store",
+      "reference": "Blueprint §7.2 Wave F0",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "api-error-missing-no-store-header"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 21
+    },
+    {
+      "id": "f0-api-error-nostore-40",
+      "suite": "wave-f0-controls",
+      "split": "dev-tune",
+      "auditorClass": "edge-cache-and-resilience",
+      "title": "Wave F0 — api-error-missing-no-store-header vs Cache-Control: no-store",
+      "reference": "Blueprint §7.2 Wave F0",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "api-error-missing-no-store-header"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "cov-secrets-committed-env-41",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "secrets",
+      "title": "secrets — committed-env",
+      "reference": "WeldBench External v2 (secrets)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "committed-env"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 17
+    },
+    {
+      "id": "cov-secrets-client-bundle-42",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "secrets",
+      "title": "secrets — client-bundle-secret-leak",
+      "reference": "WeldBench External v2 (secrets)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "client-bundle-secret-leak"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 17
+    },
+    {
+      "id": "cov-secrets-log-leak-43",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "secrets",
+      "title": "secrets — log-secret-leakage",
+      "reference": "WeldBench External v2 (secrets)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "log-secret-leakage"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 17
+    },
+    {
+      "id": "cov-secrets-aws-key-44",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "secrets",
+      "title": "secrets — secret-exposure",
+      "reference": "WeldBench External v2 (secrets)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "secret-exposure"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 16
+    },
+    {
+      "id": "cov-secrets-stripe-key-45",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "secrets",
+      "title": "secrets — secret-exposure",
+      "reference": "WeldBench External v2 (secrets)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "secret-exposure"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 17
+    },
+    {
+      "id": "cov-crypto-md5-46",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "auth-crypto",
+      "title": "auth-crypto — weak-password-hashing",
+      "reference": "WeldBench External v2 (auth-crypto)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "weak-password-hashing"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 21
+    },
+    {
+      "id": "cov-crypto-localstorage-47",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "auth-crypto",
+      "title": "auth-crypto — client-token-localstorage",
+      "reference": "WeldBench External v2 (auth-crypto)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "client-token-localstorage"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "cov-crypto-sha1-48",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "auth-crypto",
+      "title": "auth-crypto — weak-password-hashing",
+      "reference": "WeldBench External v2 (auth-crypto)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "weak-password-hashing"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 18
+    },
+    {
+      "id": "cov-crypto-timing-hmac-49",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "auth-crypto",
+      "title": "auth-crypto — non-constant-time-secret-compare",
+      "reference": "WeldBench External v2 (auth-crypto)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "non-constant-time-secret-compare"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 20
+    },
+    {
+      "id": "cov-crypto-jwt-decode-50",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "auth-crypto",
+      "title": "auth-crypto — jwt-unverified-decode",
+      "reference": "WeldBench External v2 (auth-crypto)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "jwt-unverified-decode"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 17
+    },
+    {
+      "id": "cov-inj-sqli-knex-51",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "injection-and-upload",
+      "title": "injection-and-upload — sql-raw-query-interpolation",
+      "reference": "WeldBench External v2 (injection-and-upload)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "sql-raw-query-interpolation"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 16
+    },
+    {
+      "id": "cov-inj-ssrf-axios-52",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "injection-and-upload",
+      "title": "injection-and-upload — ssrf-unvalidated-fetch",
+      "reference": "WeldBench External v2 (injection-and-upload)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "ssrf-unvalidated-fetch"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 16
+    },
+    {
+      "id": "cov-inj-redirect-53",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "injection-and-upload",
+      "title": "injection-and-upload — open-redirect-unvalidated",
+      "reference": "WeldBench External v2 (injection-and-upload)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "open-redirect-unvalidated"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 16
+    },
+    {
+      "id": "cov-inj-upload-54",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "injection-and-upload",
+      "title": "injection-and-upload — unsafe-file-upload-handling",
+      "reference": "WeldBench External v2 (injection-and-upload)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "unsafe-file-upload-handling"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 15
+    },
+    {
+      "id": "cov-inj-prefix-trav-55",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "injection-and-upload",
+      "title": "injection-and-upload — path-prefix-traversal",
+      "reference": "WeldBench External v2 (injection-and-upload)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "path-prefix-traversal"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 17
+    },
+    {
+      "id": "cov-inj-sqli-pg-56",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "injection-and-upload",
+      "title": "injection-and-upload — sql-raw-query-interpolation",
+      "reference": "WeldBench External v2 (injection-and-upload)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "sql-raw-query-interpolation"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 15
+    },
+    {
+      "id": "cov-apifw-cmd-spawn-57",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "api-framework-security",
+      "title": "api-framework-security — command-injection-shell-exec",
+      "reference": "WeldBench External v2 (api-framework-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "command-injection-shell-exec"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 16
+    },
+    {
+      "id": "cov-apifw-fs-trav-58",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "api-framework-security",
+      "title": "api-framework-security — path-traversal-fs-sink",
+      "reference": "WeldBench External v2 (api-framework-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "path-traversal-fs-sink"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "cov-apifw-gql-introspection-59",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "api-framework-security",
+      "title": "api-framework-security — graphql-introspection-or-depth-unbounded",
+      "reference": "WeldBench External v2 (api-framework-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "graphql-introspection-or-depth-unbounded"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 16
+    },
+    {
+      "id": "cov-apifw-cron-auth-60",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "api-framework-security",
+      "title": "api-framework-security — unprotected-trpc-or-cron-endpoint",
+      "reference": "WeldBench External v2 (api-framework-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "unprotected-trpc-or-cron-endpoint"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 17
+    },
+    {
+      "id": "cov-apifw-cmd-exec-61",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "api-framework-security",
+      "title": "api-framework-security — command-injection-shell-exec",
+      "reference": "WeldBench External v2 (api-framework-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "command-injection-shell-exec"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 17
+    },
+    {
+      "id": "cov-stripe-unverified-62",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "stripe-auth",
+      "title": "stripe-auth — unverified-stripe-webhook",
+      "reference": "WeldBench External v2 (stripe-auth)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "unverified-stripe-webhook"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 20
+    },
+    {
+      "id": "cov-stripe-tls-63",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "stripe-auth",
+      "title": "stripe-auth — tls-verification-disabled",
+      "reference": "WeldBench External v2 (stripe-auth)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "tls-verification-disabled"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 15
+    },
+    {
+      "id": "cov-stripe-price-64",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "stripe-auth",
+      "title": "stripe-auth — client-controlled-price-amount",
+      "reference": "WeldBench External v2 (stripe-auth)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "client-controlled-price-amount"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 17
+    },
+    {
+      "id": "cov-stripe-idempotency-65",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "stripe-auth",
+      "title": "stripe-auth — webhook-missing-idempotency",
+      "reference": "WeldBench External v2 (stripe-auth)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "webhook-missing-idempotency"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "cov-stripe-json-before-verify-66",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "stripe-auth",
+      "title": "stripe-auth — webhook-parsed-json-before-verify",
+      "reference": "WeldBench External v2 (stripe-auth)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "webhook-parsed-json-before-verify"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 16
+    },
+    {
+      "id": "cov-oauth-state-67",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "oauth-session-security",
+      "title": "oauth-session-security — oauth-missing-state-or-pkce",
+      "reference": "WeldBench External v2 (oauth-session-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "oauth-missing-state-or-pkce"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 17
+    },
+    {
+      "id": "cov-oauth-jwt-alg-68",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "oauth-session-security",
+      "title": "oauth-session-security — jwt-missing-expiration-or-alg-pinning",
+      "reference": "WeldBench External v2 (oauth-session-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "jwt-missing-expiration-or-alg-pinning"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 17
+    },
+    {
+      "id": "cov-oauth-cookie-flags-69",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "oauth-session-security",
+      "title": "oauth-session-security — session-cookie-unsafe-options",
+      "reference": "WeldBench External v2 (oauth-session-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "session-cookie-unsafe-options"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 16
+    },
+    {
+      "id": "cov-oauth-wildcard-redir-70",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "oauth-session-security",
+      "title": "oauth-session-security — oauth-wildcard-redirect-uri",
+      "reference": "WeldBench External v2 (oauth-session-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "oauth-wildcard-redirect-uri"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 15
+    },
+    {
+      "id": "cov-fg-trivial-71",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "false-green",
+      "title": "false-green — false-green-test",
+      "reference": "WeldBench External v2 (false-green)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "false-green-test"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 16
+    },
+    {
+      "id": "cov-fg-skipped-72",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "false-green",
+      "title": "false-green — skipped-test-suite",
+      "reference": "WeldBench External v2 (false-green)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "skipped-test-suite"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 15
+    },
+    {
+      "id": "cov-fg-masked-ci-73",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "false-green",
+      "title": "false-green — masked-ci-failure",
+      "reference": "WeldBench External v2 (false-green)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "masked-ci-failure"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 13
+    },
+    {
+      "id": "cov-fg-empty-test-74",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "false-green",
+      "title": "false-green — false-green-test",
+      "reference": "WeldBench External v2 (false-green)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "false-green-test"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 14
+    },
+    {
+      "id": "cov-gha-unpinned-75",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "github-actions-security",
+      "title": "github-actions-security — github-actions-unpinned-sha",
+      "reference": "WeldBench External v2 (github-actions-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "github-actions-unpinned-sha"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 14
+    },
+    {
+      "id": "cov-gha-perms-76",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "github-actions-security",
+      "title": "github-actions-security — github-actions-missing-permissions",
+      "reference": "WeldBench External v2 (github-actions-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "github-actions-missing-permissions"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 12
+    },
+    {
+      "id": "cov-gha-script-inj-77",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "github-actions-security",
+      "title": "github-actions-security — github-actions-script-injection",
+      "reference": "WeldBench External v2 (github-actions-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "github-actions-script-injection"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 13
+    },
+    {
+      "id": "cov-gha-write-all-78",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "github-actions-security",
+      "title": "github-actions-security — github-actions-missing-permissions",
+      "reference": "WeldBench External v2 (github-actions-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "github-actions-missing-permissions"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 14
+    },
+    {
+      "id": "cov-gql-batch-csrf-79",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "graphql-trpc-security",
+      "title": "graphql-trpc-security — graphql-batching-or-csrf-unprotected",
+      "reference": "WeldBench External v2 (graphql-trpc-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "graphql-batching-or-csrf-unprotected"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 16
+    },
+    {
+      "id": "cov-gql-mutation-auth-80",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "graphql-trpc-security",
+      "title": "graphql-trpc-security — graphql-resolver-missing-auth-guard",
+      "reference": "WeldBench External v2 (graphql-trpc-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "graphql-resolver-missing-auth-guard"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "cov-trpc-idor-81",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "graphql-trpc-security",
+      "title": "graphql-trpc-security — trpc-missing-input-validation-or-idor",
+      "reference": "WeldBench External v2 (graphql-trpc-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "trpc-missing-input-validation-or-idor"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 22
+    },
+    {
+      "id": "cov-trpc-weak-input-82",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "graphql-trpc-security",
+      "title": "graphql-trpc-security — trpc-missing-input-validation-or-idor",
+      "reference": "WeldBench External v2 (graphql-trpc-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "trpc-missing-input-validation-or-idor"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "cov-llm-max-tokens-83",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "llm-agent-security",
+      "title": "llm-agent-security — llm-unbounded-token-cost",
+      "reference": "WeldBench External v2 (llm-agent-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "llm-unbounded-token-cost"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 20
+    },
+    {
+      "id": "cov-llm-max-steps-84",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "llm-agent-security",
+      "title": "llm-agent-security — llm-agent-runaway-loop-or-drain",
+      "reference": "WeldBench External v2 (llm-agent-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "llm-agent-runaway-loop-or-drain"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "cov-mcp-shell-true-85",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "llm-agent-security",
+      "title": "llm-agent-security — mcp-tool-unvalidated-sink",
+      "reference": "WeldBench External v2 (llm-agent-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "mcp-tool-unvalidated-sink"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 21
+    },
+    {
+      "id": "cov-mcp-destructive-86",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "llm-agent-security",
+      "title": "llm-agent-security — mcp-unguarded-destructive-tool",
+      "reference": "WeldBench External v2 (llm-agent-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "mcp-unguarded-destructive-tool"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "cov-parse-proto-87",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "file-parsing-prototype",
+      "title": "file-parsing-prototype — prototype-pollution-unsafe-merge",
+      "reference": "WeldBench External v2 (file-parsing-prototype)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "prototype-pollution-unsafe-merge"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 21
+    },
+    {
+      "id": "cov-parse-zipslip-88",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "file-parsing-prototype",
+      "title": "file-parsing-prototype — zip-slip-archive-extraction",
+      "reference": "WeldBench External v2 (file-parsing-prototype)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "zip-slip-archive-extraction"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 27
+    },
+    {
+      "id": "cov-parse-redos-89",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "file-parsing-prototype",
+      "title": "file-parsing-prototype — redos-catastrophic-regex",
+      "reference": "WeldBench External v2 (file-parsing-prototype)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "redos-catastrophic-regex"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 23
+    },
+    {
+      "id": "cov-edge-cache-leak-90",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "edge-cache-and-resilience",
+      "title": "edge-cache-and-resilience — edge-cache-auth-leak",
+      "reference": "WeldBench External v2 (edge-cache-and-resilience)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "edge-cache-auth-leak"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 21
+    },
+    {
+      "id": "cov-edge-fetch-timeout-91",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "edge-cache-and-resilience",
+      "title": "edge-cache-and-resilience — outbound-fetch-missing-timeout",
+      "reference": "WeldBench External v2 (edge-cache-and-resilience)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "outbound-fetch-missing-timeout"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 18
+    },
+    {
+      "id": "cov-edge-csv-92",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "edge-cache-and-resilience",
+      "title": "edge-cache-and-resilience — csv-formula-injection",
+      "reference": "WeldBench External v2 (edge-cache-and-resilience)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "csv-formula-injection"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 20
+    },
+    {
+      "id": "cov-postmsg-origin-93",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "postmessage-origin",
+      "title": "postmessage-origin — postmessage-missing-origin-check",
+      "reference": "WeldBench External v2 (postmessage-origin)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "postmessage-missing-origin-check"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "cov-ws-origin-94",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "websocket-security",
+      "title": "websocket-security — websocket-missing-origin-check",
+      "reference": "WeldBench External v2 (websocket-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "websocket-missing-origin-check"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "cov-ws-unauth-95",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "websocket-security",
+      "title": "websocket-security — websocket-unauthenticated-connection",
+      "reference": "WeldBench External v2 (websocket-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "websocket-unauthenticated-connection"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 16
+    },
+    {
+      "id": "cov-infra-docker-96",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "infra-config",
+      "title": "infra-config — docker-root-or-secret-arg",
+      "reference": "WeldBench External v2 (infra-config)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "docker-root-or-secret-arg"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 15
+    },
+    {
+      "id": "cov-infra-nextjs-97",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "infra-config",
+      "title": "infra-config — nextjs-unsafe-config",
+      "reference": "WeldBench External v2 (infra-config)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "nextjs-unsafe-config"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 16
+    },
+    {
+      "id": "cov-db-mig-lock-98",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "db-migration-safety",
+      "title": "db-migration-safety — migration-unsafe-table-lock-ddl",
+      "reference": "WeldBench External v2 (db-migration-safety)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "migration-unsafe-table-lock-ddl"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 15
+    },
+    {
+      "id": "cov-vibe-theater-99",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "vibe-code-structural",
+      "title": "vibe-code-structural — security-theater-stub",
+      "reference": "WeldBench External v2 (vibe-code-structural)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "security-theater-stub"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 17
+    },
+    {
+      "id": "cov-vibe-idempotency-100",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "vibe-code-structural",
+      "title": "vibe-code-structural — mutation-missing-idempotency",
+      "reference": "WeldBench External v2 (vibe-code-structural)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "mutation-missing-idempotency"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 15
+    }
+  ]
+}

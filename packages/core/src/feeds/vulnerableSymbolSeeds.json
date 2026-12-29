@@ -1,0 +1,189 @@
+[
+  {
+    "advisoryId": "CVE-2021-23337",
+    "packageName": "lodash",
+    "ecosystem": "npm",
+    "vulnerableSymbols": ["template"],
+    "vulnerableSubpaths": ["template"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "GHSA-jf85-cpcp-j695",
+    "packageName": "lodash",
+    "ecosystem": "npm",
+    "vulnerableSymbols": ["merge", "mergeWith", "defaultsDeep", "zipObjectDeep", "set", "setWith"],
+    "vulnerableSubpaths": ["merge", "mergeWith", "defaultsDeep", "zipObjectDeep", "set", "setWith"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "GHSA-35jh-r3h4-6jhm",
+    "packageName": "lodash",
+    "ecosystem": "npm",
+    "vulnerableSymbols": ["template", "merge", "mergeWith", "defaultsDeep", "zipObjectDeep", "set"],
+    "vulnerableSubpaths": ["template", "merge", "defaultsDeep", "zipObjectDeep", "set"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2021-23337-tpl",
+    "packageName": "lodash.template",
+    "ecosystem": "npm",
+    "vulnerableSymbols": ["default", "template"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2022-23529",
+    "packageName": "jsonwebtoken",
+    "ecosystem": "npm",
+    "vulnerableSymbols": ["verify", "decode"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2021-44906",
+    "packageName": "minimist",
+    "ecosystem": "npm",
+    "vulnerableSymbols": ["default", "minimist"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2024-37890",
+    "packageName": "ws",
+    "ecosystem": "npm",
+    "vulnerableSymbols": ["WebSocketServer", "Server", "WebSocket"],
+    "vulnerableSubpaths": ["lib/websocket-server", "lib/websocket"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2024-28863",
+    "packageName": "tar",
+    "ecosystem": "npm",
+    "vulnerableSymbols": ["extract", "x", "unpack", "Unpack"],
+    "vulnerableSubpaths": ["lib/unpack", "lib/extract"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2024-39338",
+    "packageName": "axios",
+    "ecosystem": "npm",
+    "vulnerableSymbols": ["default", "get", "post", "put", "delete", "request", "create"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2024-29041",
+    "packageName": "express",
+    "ecosystem": "npm",
+    "vulnerableSymbols": ["default", "express", "response"],
+    "vulnerableSubpaths": ["lib/response"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2025-29927",
+    "packageName": "next",
+    "ecosystem": "npm",
+    "vulnerableSymbols": ["NextResponse", "NextRequest", "redirect", "rewrite", "middleware"],
+    "vulnerableSubpaths": ["server", "navigation", "headers"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2024-41818",
+    "packageName": "fast-xml-parser",
+    "ecosystem": "npm",
+    "vulnerableSymbols": ["XMLParser", "parse", "XMLBuilder"],
+    "vulnerableSubpaths": ["src/xmlparser/XMLParser"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2025-64718",
+    "packageName": "js-yaml",
+    "ecosystem": "npm",
+    "vulnerableSymbols": ["load", "loadAll"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2022-21680",
+    "packageName": "marked",
+    "ecosystem": "npm",
+    "vulnerableSymbols": ["marked", "parse", "parseInline", "Renderer"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2024-45801",
+    "packageName": "dompurify",
+    "ecosystem": "npm",
+    "vulnerableSymbols": ["sanitize", "default"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2024-21501",
+    "packageName": "sanitize-html",
+    "ecosystem": "npm",
+    "vulnerableSymbols": ["default", "sanitizeHtml"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2022-24999",
+    "packageName": "qs",
+    "ecosystem": "npm",
+    "vulnerableSymbols": ["parse"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2022-25883",
+    "packageName": "semver",
+    "ecosystem": "npm",
+    "vulnerableSymbols": ["validRange", "Range", "satisfies"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2021-23369",
+    "packageName": "handlebars",
+    "ecosystem": "npm",
+    "vulnerableSymbols": ["compile", "precompile", "template"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2024-34064",
+    "packageName": "jinja2",
+    "ecosystem": "PyPI",
+    "vulnerableSymbols": ["Environment", "Template", "xmlattr"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2020-14343",
+    "packageName": "pyyaml",
+    "ecosystem": "PyPI",
+    "vulnerableSymbols": ["load", "unsafe_load", "FullLoader", "Loader"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2024-26130",
+    "packageName": "cryptography",
+    "ecosystem": "PyPI",
+    "vulnerableSymbols": ["load_pem_pkcs7_certificates", "pkcs12"],
+    "vulnerableSubpaths": ["hazmat/primitives/serialization/pkcs12"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2023-50447",
+    "packageName": "pillow",
+    "ecosystem": "PyPI",
+    "vulnerableSymbols": ["ImageMath", "eval"],
+    "vulnerableSubpaths": ["ImageMath"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2024-47874",
+    "packageName": "starlette",
+    "ecosystem": "PyPI",
+    "vulnerableSymbols": ["UploadFile", "Form", "Request"],
+    "vulnerableSubpaths": ["datastructures", "formparsers"],
+    "source": "curated-seed"
+  },
+  {
+    "advisoryId": "CVE-2024-35195",
+    "packageName": "requests",
+    "ecosystem": "PyPI",
+    "vulnerableSymbols": ["Session", "get", "post", "request"],
+    "vulnerableSubpaths": ["sessions", "api"],
+    "source": "curated-seed"
+  }
+]

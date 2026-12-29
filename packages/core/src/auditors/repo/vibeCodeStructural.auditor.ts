@@ -1,0 +1,1359 @@
+import { parseSourceFile } from '../../analysis/astHelper.js';
+import { extractDbSchemaGraph } from '../../analysis/schemaExtractor.js';
+import type {
+  ArcContextGraphV2,
+  AuditFinding,
+  DbSchemaGraph,
+  ProdWeldRepoAuditor,
+  SecurityTheaterStubEntry
+} from '../../types.js';
+import { stripJsCommentsPreserveLines } from './lexingHelpers.js';
+
+const AUDITOR_ID = 'vibe-code-structural';
+const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
+const SKIP_PATH_RE =
+  /(?:^|\/)(?:node_modules|\.git|dist|out|coverage|fixtures|__tests__)\/|\.(?:test|spec)\.[^/]+$|\.auditor\.ts$/i;
+
+const ORM_QUERY_RE =
+  /(?:prisma\.[A-Za-z0-9_]+\.(?:findUnique|findFirst|findMany|count)|db\.select\s*\([^)]*\)\.from|(?:\w+Model|User|Order|Account)\.(?:findById|findOne))\s*\(/;
+
+const BALANCE_VAR_RE = /\b(?:balance|credits?|inventory|stock|walletBalance|quotaRemaining)\b/i;
+const ATOMIC_GUARD_RE = /\$transaction\b|\.transaction\s*\(|FOR\s+UPDATE|\b(?:decrement|increment)\s*:|sql`[^`]*-\s*\$\{/i;
+const NON_ATOMIC_READ_RE = /\b(?:findUnique|findFirst|findById|findOne|select\s*\()/;
+const NON_ATOMIC_WRITE_RE = /\.(?:update|updateOne|save)\s*\(/;
+const ARITHMETIC_WRITE_RE = /(?:balance|credits?|inventory|stock|walletBalance|quotaRemaining)\s*(?::\s*[^,\n}]*[-+]|\s*[-+]=)/i;
+
+const MONEY_MUTATION_CALL_RE =
+  /\b(?:charges\.create|transfers\.create|refunds\.create|paymentIntents\.create|payouts\.create|orders\.create)\s*\(/;
+const IDEMPOTENCY_GUARD_RE =
+  /\b(?:idempotencyKey|idempotency_key|Idempotency-Key|idempotency|processedEvents|seenEvents|webhookEvents|alreadyProcessed|upsert|onConflictDoNothing|onConflictDoUpdate|dedupKey)\b/i;
+
+const HONO_UNSAFE_CORS_RE = /\bcors\s*\(\s*\{[^}]*origin\s*:\s*['"]\*['"][^}]*credentials\s*:\s*true/s;
+const DRIZZLE_MUTATION_RE = /\bdb\.(?:delete|update)\s*\([^)]+\)/g;
+const BULLMQ_WORKER_RE = /\bnew\s+Worker\s*\(/g;
+const SVELTE_RAW_HTML_RE = /\{@html\s+([^}]+)\}/g;
+const ASTRO_RAW_HTML_RE = /\bset:html\s*=\s*\{([^}]+)\}/g;
+const HTML_SANITIZE_RE = /\b(?:DOMPurify\.sanitize|sanitizeHtml|escapeHtml|sanitize)\b/i;
+
+// Wave F0 additions in ArcFrame:
+const POLICY_SETTER_RE =
+  /\bset[A-Z]\w*(?:Policy|Restriction|Overlay|Mode|Lock|Exam|Guard|Access|Feature|Tool|Tools)\s*\(/;
+const POLICY_OWNER_OR_LOC_GUARD_RE =
+  /\b(?:ownerToken|ownerId|ownerRef|currentOwner|activeOwner|isRestricted|window\.location|location\.hash|location\.search|prevPolicy|priorPolicy|resolveRoutePolicy)\b/i;
+const RESTRICTION_QUERY_KEY_RE =
+  /(?:policy|restrict|overlay|exam|lock|calc|calculator|hint|hints|tts|audio|speech|tool|tools|keypad|timer|answers|mode)/i;
+const FEATURE_DETECT_FN_RE =
+  /\b(?:function\s+(?:is\w*Supported|has\w*Support|canUse\w+|supports\w+)\b|(?:const|let|var)\s+(?:is\w*Supported|has\w*Support|canUse\w+|supports\w+)\s*=)/;
+const RESTRICTED_BROWSER_GETTER_RE =
+  /\b(?:window|globalThis|self)\.(?:speechSynthesis|localStorage|sessionStorage|indexedDB|caches|AudioContext|webkitAudioContext)\b|\bnavigator\.(?:clipboard|mediaDevices|storage)\b/;
+const SMOOTH_SCROLL_LITERAL_RE =
+  /\.(?:scrollTo|scrollBy|scrollIntoView)\s*\(\s*\{[^}]*\bbehavior\s*:\s*['"]smooth['"]/g;
+const REDUCED_MOTION_GUARD_RE = /prefers-reduced-motion/i;
+const EXEC_COMMAND_COPY_RE = /document\.execCommand\s*\(\s*['"]copy['"]\s*\)/g;
+const CLIPBOARD_WRITE_SWALLOWED_RE =
+  /navigator\.clipboard\??\.writeText\s*\([^)]*\)\s*\.catch\s*\(\s*(?:\(\s*(?:_?err)?\s*\)|_?err)?\s*=>\s*(?:\{\s*\}|false|null|undefined|void\s+0)\s*\)|(?:\bvoid\s+)?navigator\.clipboard\??\.writeText\s*\([^)]*\)\s*;/g;
+const CLIPBOARD_SWALLOWED_TRY_CATCH_RE =
+  /\btry\s*\{[^}]*navigator\.clipboard\??\.writeText\s*\([^)]*\)[^}]*\}\s*catch\s*(?:\([^)]*\))?\s*\{([^}]*)\}/g;
+const COPIED_UI_STATE_RE = /\b(?:setCopied|setCopyStatus|Copied!|copied\s*:\s*true)\b/;
+
+// Wave G: Security-theater stub AST fallback (excludes telemetry/metrics middleware like checkMetrics)
+const AUTH_ROLE_NAME_RE =
+  /^(?:(?:require|verify|ensure|check|validate|authenticate|authorize)(?:Auth|Session|User|Admin|Token|Jwt|Role|Access|Login)|withAuth|authMiddleware|authenticateRequest)$/i;
+const WEBHOOK_ROLE_NAME_RE =
+  /^(?:verify|validate|check)(?:Webhook|Signature|Hmac|StripeSignature|GithubSignature)$/i;
+const SANITIZER_ROLE_NAME_RE =
+  /^(?:sanitize|escape|clean)(?:Html|Sql|Path|Input|Url|Redirect|Output)$/i;
+const ORIGIN_ROLE_NAME_RE =
+  /^(?:isAllowed|validate|check|verify)(?:Origin|Host|Redirect|CorsOrigin)$/i;
+const OWNERSHIP_ROLE_NAME_RE =
+  /^(?:check|verify|assert|ensure)(?:Ownership|Owner|Tenant|TenantAccess)$/i;
+
+const REAL_VERIFICATION_SIGNAL_RE =
+  /\b(?:jwt\.verify|jwtVerify|verifyIdToken|getServerSession|getSession|getUser|auth\.api\.getSession|constructEvent|timingSafeEqual|crypto\.subtle\.verify|createHmac|DOMPurify|escapeHtml|ALLOWED_|allowlist|status\s*\(\s*40[13]|new\s+Response\s*\([^)]*40[13]|throw\s+new|userId\s*===|ownerId\s*===|tenantId\s*===|startsWith\s*\(|new\s+URL\s*\()/i;
+
+function classifyClaimedSecurityRole(
+  fnName: string
+): SecurityTheaterStubEntry['claimedRole'] | null {
+  if (AUTH_ROLE_NAME_RE.test(fnName)) return 'auth-guard';
+  if (WEBHOOK_ROLE_NAME_RE.test(fnName)) return 'webhook-verifier';
+  if (SANITIZER_ROLE_NAME_RE.test(fnName)) return 'sanitizer';
+  if (ORIGIN_ROLE_NAME_RE.test(fnName)) return 'origin-validator';
+  if (OWNERSHIP_ROLE_NAME_RE.test(fnName)) return 'ownership-check';
+  return null;
+}
+
+function detectSecurityTheaterStubsAst(
+  rawCode: string,
+  filePath: string
+): SecurityTheaterStubEntry[] {
+  const parsed = parseSourceFile(filePath, rawCode);
+  if (!parsed) return [];
+  const { ts, sourceFile } = parsed;
+  const entries: SecurityTheaterStubEntry[] = [];
+
+  const inspectFn = (fnName: string, bodyNode: any, line: number): void => {
+    const claimedRole = classifyClaimedSecurityRole(fnName);
+    if (!claimedRole || !bodyNode) return;
+    const rawBody = bodyNode.getText(sourceFile);
+    const strippedBody = stripJsCommentsPreserveLines(rawBody);
+    const compact = strippedBody.replace(/\s+/g, ' ').trim();
+
+    // 1. Fail-open catch: try { ... } catch { return true / next(); }
+    const catchMatch = /\bcatch\s*(?:\([^)]*\))?\s*\{([^}]{0,260})\}/.exec(strippedBody);
+    if (catchMatch?.[1]) {
+      const catchBody = catchMatch[1];
+      if (
+        (/\breturn\s+(?:true|\{\s*ok\s*:\s*true|\{\s*valid\s*:\s*true)\b|\bnext\s*\(\s*\)/.test(catchBody)) &&
+        !/\b(?:throw|401|403|return\s+false|return\s+null)\b/.test(catchBody)
+      ) {
+        entries.push({
+          filePath,
+          fnName,
+          line,
+          claimedRole,
+          stubKind: 'fail-open-catch',
+          evidence: `${fnName} catch block fails open: ${catchBody.replace(/\s+/g, ' ').trim()}`.slice(0, 140)
+        });
+        return;
+      }
+    }
+
+    // 2. Non-timing-safe HMAC / webhook compare
+    if (
+      claimedRole === 'webhook-verifier' &&
+      /(?:signature|sig|hmac|digest)\s*(?:===|!==|==|!=)\s*(?:expected|computed|hash|sig|signature|hmac)/i.test(
+        strippedBody
+      ) &&
+      !/\b(?:timingSafeEqual|crypto\.subtle\.verify)\b/.test(strippedBody)
+    ) {
+      entries.push({
+        filePath,
+        fnName,
+        line,
+        claimedRole,
+        stubKind: 'non-timing-safe-hmac',
+        evidence: `${fnName} compares webhook signature using non-constant-time ===/!==`.slice(0, 140)
+      });
+      return;
+    }
+
+    // 3. Identity sanitizer: returns input unchanged
+    if (claimedRole === 'sanitizer') {
+      const idMatch = /^\{\s*return\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*;?\s*\}$/.exec(compact);
+      if (idMatch) {
+        entries.push({
+          filePath,
+          fnName,
+          line,
+          claimedRole,
+          stubKind: 'identity-sanitizer',
+          evidence: `${fnName} is an identity pass-through: ${compact}`.slice(0, 140)
+        });
+        return;
+      }
+    }
+
+    // 4. Dead-branch bypass
+    if (
+      /\bif\s*\(\s*(?:true|1|!0|process\.env\.SKIP_AUTH|process\.env\.DISABLE_AUTH)\s*\)\s*(?:\{\s*)?(?:return\s+(?:true|next\s*\(\s*\))|next\s*\(\s*\))/.test(
+        strippedBody
+      )
+    ) {
+      entries.push({
+        filePath,
+        fnName,
+        line,
+        claimedRole,
+        stubKind: 'dead-branch-bypass',
+        evidence: `${fnName} contains dead-branch / env bypass returning allow`.slice(0, 140)
+      });
+      return;
+    }
+
+    // 5. No-op / TODO allow stub without real verification
+    const allows =
+      /\breturn\s+(?:true|\{\s*(?:ok|valid|allowed)\s*:\s*true[^}]*\}|\{\s*user\s*:)|\bnext\s*\(\s*\)/.test(
+        strippedBody
+      );
+    if (allows && !REAL_VERIFICATION_SIGNAL_RE.test(strippedBody)) {
+      const hasTodo = /\b(?:TODO|FIXME|STUB|PLACEHOLDER)\b/i.test(rawBody);
+      entries.push({
+        filePath,
+        fnName,
+        line,
+        claimedRole,
+        stubKind: hasTodo ? 'todo-unimplemented' : 'noop-return-allow',
+        evidence: `${fnName} allows access without verification: ${compact}`.slice(0, 140)
+      });
+    }
+  };
+
+  const visit = (node: any): void => {
+    if (ts.isFunctionDeclaration(node) && node.name && node.body) {
+      const pos = node.getStart(sourceFile);
+      inspectFn(node.name.text, node.body, sourceFile.getLineAndCharacterOfPosition(pos).line + 1);
+    } else if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer &&
+      (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))
+    ) {
+      const pos = node.getStart(sourceFile);
+      inspectFn(
+        node.name.text,
+        node.initializer.body,
+        sourceFile.getLineAndCharacterOfPosition(pos).line + 1
+      );
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+
+  return entries;
+}
+
+function collectGlobalPrismaOmittedModels(files: readonly { relPath: string; readText: () => string }[]): Map<string, Set<string>> {
+  const omittedByModel = new Map<string, Set<string>>();
+  for (const f of files) {
+    const p = f.relPath.replace(/\\/g, '/');
+    if (SKIP_PATH_RE.test(p) || !CODE_EXT_RE.test(p)) continue;
+    const txt = f.readText();
+    if (!txt.includes('PrismaClient') || !txt.includes('omit')) continue;
+    const omitMatch = /new\s+PrismaClient\s*\(\s*\{[\s\S]{0,600}?\bomit\s*:\s*\{([\s\S]{0,600}?)\}\s*\}/m.exec(txt);
+    if (!omitMatch?.[1]) continue;
+    for (const modelMatch of omitMatch[1].matchAll(/\b([A-Za-z0-9_]+)\s*:\s*\{([^}]*)\}/g)) {
+      const modelName = modelMatch[1]!.toLowerCase();
+      const fields = new Set<string>();
+      for (const fm of modelMatch[2]!.matchAll(/\b([A-Za-z0-9_]+)\s*:\s*true\b/g)) {
+        fields.add(fm[1]!.toLowerCase());
+      }
+      if (fields.size > 0) {
+        omittedByModel.set(modelName, fields);
+      }
+    }
+  }
+  return omittedByModel;
+}
+
+interface OverfetchHit {
+  line: number;
+  severity: 'P0' | 'P1';
+  tableName: string;
+  sensitiveCols: string[];
+  evidence: string;
+}
+
+function detectSilentPiiOverfetchAst(
+  code: string,
+  filePath: string,
+  dbSchema: DbSchemaGraph,
+  globalPrismaOmits: ReadonlyMap<string, ReadonlySet<string>>
+): OverfetchHit[] {
+  if (!/\b(?:prisma|findUnique|findFirst|findMany|\.select\s*\(|supabase\s*\.\s*from)\b/.test(code)) {
+    return [];
+  }
+  const parsed = parseSourceFile(filePath, code);
+  if (!parsed) return [];
+  const { ts, sourceFile } = parsed;
+  const hits: OverfetchHit[] = [];
+
+  const getSensitiveTableCols = (rawTable: string): { tableName: string; sensitive: string[]; hasSecret: boolean } | null => {
+    const tName = rawTable.toLowerCase();
+    const tbl = dbSchema.tables[tName];
+    if (!tbl) return null;
+    const omitted = globalPrismaOmits.get(tName);
+    const sensitiveCols = tbl.columns.filter(
+      (c) => (c.isPii || c.isSecret) && (!omitted || !omitted.has(c.name.toLowerCase()))
+    );
+    if (sensitiveCols.length === 0) return null;
+    return {
+      tableName: tbl.name,
+      sensitive: sensitiveCols.map((c) => c.name),
+      hasSecret: sensitiveCols.some((c) => c.isSecret)
+    };
+  };
+
+  const inspectFunction = (fnNode: any): void => {
+    if (!fnNode.body) return;
+    const queries = new Map<string, { line: number; tableName: string; sensitive: string[]; hasSecret: boolean; callText: string }>();
+    const dtoHelpers = new Set<string>();
+
+    // Collect local DTO projection helpers in file
+    for (const st of sourceFile.statements) {
+      if (ts.isFunctionDeclaration(st) && st.name && /^toPublic|^mapToPublic|^pickPublic|^sanitize/i.test(st.name.text)) {
+        dtoHelpers.add(st.name.text);
+      }
+    }
+
+    const scanBody = (node: any): void => {
+      if (node !== fnNode.body && (ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node))) {
+        return;
+      }
+
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+        const initText = node.initializer.getText(sourceFile);
+        const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+
+        // Prisma unprojected query
+        const prismaM = /\bprisma(?:\?\.)?\s*\.\s*([A-Za-z0-9_]+)\s*\.\s*(findUnique|findFirst|findMany)\s*\(([\s\S]*)\)/.exec(initText);
+        if (prismaM?.[1] && !/\b(?:select|omit)\s*:/.test(prismaM[3] ?? '')) {
+          const info = getSensitiveTableCols(prismaM[1]);
+          if (info) {
+            queries.set(node.name.text, { line, ...info, callText: initText.replace(/\s+/g, ' ').slice(0, 100) });
+          }
+        }
+
+        // Drizzle unprojected db.select().from(table)
+        const drizzleM = /\bdb\s*\.\s*select\s*\(\s*\)\s*\.\s*from\s*\(\s*([A-Za-z0-9_]+)\s*\)/.exec(initText);
+        if (drizzleM?.[1]) {
+          const info = getSensitiveTableCols(drizzleM[1]);
+          if (info) {
+            queries.set(node.name.text, { line, ...info, callText: initText.replace(/\s+/g, ' ').slice(0, 100) });
+          }
+        }
+
+        // Supabase unprojected .from('table').select('*') or .select()
+        const supaM = /\bsupabase\s*\.\s*from\s*\(\s*['"]([A-Za-z0-9_.]+)['"]\s*\)\s*\.\s*select\s*\(\s*(?:['"]\*['"])?\s*\)/.exec(initText);
+        if (supaM?.[1]) {
+          const info = getSensitiveTableCols(supaM[1]);
+          if (info) {
+            queries.set(node.name.text, { line, ...info, callText: initText.replace(/\s+/g, ' ').slice(0, 100) });
+          }
+        }
+      }
+
+      ts.forEachChild(node, scanBody);
+    };
+    scanBody(fnNode.body);
+
+    if (queries.size === 0) return;
+
+    const isDtoProjectedReturn = (retText: string, varName: string): boolean => {
+      const esc = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      // DTO function call: toPublicUser(row) / toPublicDto(row)
+      if (new RegExp(`\\b(?:toPublic\\w*|mapTo\\w*Dto|project\\w*)\\s*\\(\\s*${esc}\\b`, 'i').test(retText)) {
+        return true;
+      }
+      for (const helper of dtoHelpers) {
+        if (new RegExp(`\\b${helper}\\s*\\(\\s*${esc}\\b`).test(retText)) return true;
+      }
+      // Explicit object literal projection without spreading ...row and without exposing sensitive cols
+      if (/^\{[\s\S]*\}$/.test(retText.trim()) && !new RegExp(`\\.\\.\\.\\s*${esc}\\b`).test(retText)) {
+        const sensitiveFieldAccessRe = new RegExp(
+          `\\b${esc}\\.(?:password|passwordHash|hashedPassword|secret|token|apiKey|ssn|privateKey)\\b`,
+          'i'
+        );
+        if (!sensitiveFieldAccessRe.test(retText)) return true;
+      }
+      return false;
+    };
+
+    const checkSinks = (node: any): void => {
+      if (node !== fnNode.body && (ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node))) {
+        return;
+      }
+
+      if (ts.isReturnStatement(node) && node.expression) {
+        const retText = node.expression.getText(sourceFile);
+        for (const [varName, info] of queries.entries()) {
+          const esc = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          if (!new RegExp(`\\b${esc}\\b`).test(retText)) continue;
+          if (isDtoProjectedReturn(retText, varName)) continue;
+          // Direct return of row, { row }, or res.json(row) / NextResponse.json(row)
+          if (
+            new RegExp(`^(?:${esc}|\\{\\s*(?:[A-Za-z0-9_]+\\s*:\\s*)?${esc}\\s*\\}|(?:res|NextResponse|c)\\.json\\s*\\(\\s*${esc}\\b)`).test(
+              retText.trim()
+            )
+          ) {
+            hits.push({
+              line: info.line,
+              severity: info.hasSecret ? 'P0' : 'P1',
+              tableName: info.tableName,
+              sensitiveCols: info.sensitive,
+              evidence: `${info.callText} returned without select/omit projection`
+            });
+            return;
+          }
+        }
+      }
+
+      if (ts.isCallExpression(node)) {
+        const callee = node.expression.getText(sourceFile);
+        if (/\.(?:json|send)$/.test(callee) && node.arguments.length >= 1) {
+          const argText = node.arguments[0]!.getText(sourceFile);
+          for (const [varName, info] of queries.entries()) {
+            const esc = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            if (new RegExp(`\\b${esc}\\b`).test(argText) && !isDtoProjectedReturn(argText, varName)) {
+              hits.push({
+                line: info.line,
+                severity: info.hasSecret ? 'P0' : 'P1',
+                tableName: info.tableName,
+                sensitiveCols: info.sensitive,
+                evidence: `${info.callText} serialized in ${callee}()`
+              });
+              return;
+            }
+          }
+        }
+      }
+
+      // JSX prop passing <ClientComponent user={row} />
+      if (ts.isJsxAttribute(node) && node.initializer && ts.isJsxExpression(node.initializer) && node.initializer.expression) {
+        const propExpr = node.initializer.expression.getText(sourceFile);
+        for (const [varName, info] of queries.entries()) {
+          const esc = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          if (new RegExp(`^${esc}$`).test(propExpr.trim())) {
+            hits.push({
+              line: info.line,
+              severity: info.hasSecret ? 'P0' : 'P1',
+              tableName: info.tableName,
+              sensitiveCols: info.sensitive,
+              evidence: `${info.callText} passed unprojected into JSX prop`
+            });
+            return;
+          }
+        }
+      }
+
+      ts.forEachChild(node, checkSinks);
+    };
+    checkSinks(fnNode.body);
+  };
+
+  const visit = (node: any): void => {
+    if (ts.isFunctionDeclaration(node) && node.body) inspectFunction(node);
+    else if (
+      ts.isVariableDeclaration(node) &&
+      node.initializer &&
+      (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))
+    ) {
+      inspectFunction(node.initializer);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+
+  return hits;
+}
+
+function findLineNumber(content: string, index: number): number {
+  let line = 1;
+  for (let i = 0; i < index; i++) {
+    if (content.charCodeAt(i) === 10) line++;
+  }
+  return line;
+}
+
+function detectOrmNPlusOneAst(code: string, filePath: string): { line: number; evidence: string } | null {
+  const parsed = parseSourceFile(filePath, code);
+  if (!parsed) return null;
+  const { ts, sourceFile } = parsed;
+  let hit: { line: number; evidence: string } | null = null;
+
+  const visit = (node: any, insideLoop: boolean): void => {
+    if (hit) return;
+    const isLoopNode =
+      ts.isForStatement(node) ||
+      ts.isForOfStatement(node) ||
+      ts.isForInStatement(node) ||
+      ts.isWhileStatement(node) ||
+      ts.isDoStatement(node);
+
+    let isAsyncArrayCallback = false;
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      (node.expression.name.text === 'map' || node.expression.name.text === 'forEach') &&
+      node.arguments.length >= 1
+    ) {
+      const cb = node.arguments[0];
+      if (
+        (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) &&
+        cb.modifiers?.some((m: any) => m.kind === ts.SyntaxKind.AsyncKeyword)
+      ) {
+        isAsyncArrayCallback = true;
+      }
+    }
+
+    const nextLoop = insideLoop || isLoopNode || isAsyncArrayCallback;
+
+    if (nextLoop && ts.isAwaitExpression(node)) {
+      const exprText = node.expression.getText(sourceFile);
+      if (ORM_QUERY_RE.test(exprText)) {
+        const pos = node.getStart(sourceFile);
+        const line = sourceFile.getLineAndCharacterOfPosition(pos).line + 1;
+        hit = { line, evidence: node.getText(sourceFile).replace(/\s+/g, ' ').slice(0, 140) };
+        return;
+      }
+    }
+
+    ts.forEachChild(node, (child: any) => visit(child, nextLoop));
+  };
+
+  visit(sourceFile, false);
+  return hit;
+}
+
+function detectReactSsrOrEffectRaceAst(
+  code: string,
+  filePath: string
+): { line: number; evidence: string; detail: string } | null {
+  if (!/\.(?:tsx|jsx)$/i.test(filePath)) return null;
+  if (!/\b(?:useState|useEffect|from\s+['"]react['"]|['"]use client['"])/.test(code)) return null;
+
+  const parsed = parseSourceFile(filePath, code);
+  if (!parsed) return null;
+  const { ts, sourceFile } = parsed;
+
+  // 1. Check useEffect unmount cleanup clobbering global document.body / documentElement style without restoring previous value
+  let effectHit: { line: number; evidence: string; detail: string } | null = null;
+  const visitEffect = (node: any): void => {
+    if (effectHit) return;
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === 'useEffect' &&
+      node.arguments.length >= 1
+    ) {
+      const bodyText = node.arguments[0].getText(sourceFile);
+      const hasReturnCleanup = /\breturn\s*\(\s*\)\s*=>|\breturn\s+function\b/.test(bodyText);
+      const clobbersDocStyle =
+        /document\.(?:body|documentElement)\.style\.(?:overflow|position|paddingRight|height|width)\s*=\s*['"][^'"]*['"]/.test(
+          bodyText
+        );
+      const savesPrev =
+        /\bconst\s+(?:prev|previous|orig|original|prior|old)[A-Za-z0-9_]*\s*=\s*document\.(?:body|documentElement)\.style\./i.test(
+          bodyText
+        );
+      if (hasReturnCleanup && clobbersDocStyle && !savesPrev) {
+        const pos = node.getStart(sourceFile);
+        const line = sourceFile.getLineAndCharacterOfPosition(pos).line + 1;
+        effectHit = {
+          line,
+          evidence: 'useEffect cleanup overwrites document.body/documentElement.style without restoring prior value',
+          detail:
+            'Child useEffect unmount cleanup resets document.body or document.documentElement styles to a hardcoded string instead of restoring the previous value, clobbering parent layout/modal policies.'
+        };
+      }
+    }
+    ts.forEachChild(node, visitEffect);
+  };
+  visitEffect(sourceFile);
+  if (effectHit) return effectHit;
+
+  // 2. Check SSR hydration mismatch: direct window/localStorage access inside useState(...) initializer without typeof window guard
+  let ssrHit: { line: number; evidence: string; detail: string } | null = null;
+  const visitSsr = (node: any): void => {
+    if (ssrHit) return;
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === 'useState' &&
+      node.arguments.length >= 1
+    ) {
+      const argText = node.arguments[0].getText(sourceFile);
+      const touchesBrowserGlobal = /\b(?:localStorage\.getItem|sessionStorage\.getItem|window\.innerWidth|window\.matchMedia)\s*\(/.test(
+        argText
+      );
+      const hasWindowGuard = /typeof\s+window\s*[!=]==?\s*['"]undefined['"]/.test(argText);
+      if (touchesBrowserGlobal && !hasWindowGuard) {
+        const pos = node.getStart(sourceFile);
+        const line = sourceFile.getLineAndCharacterOfPosition(pos).line + 1;
+        ssrHit = {
+          line,
+          evidence: node.getText(sourceFile).replace(/\s+/g, ' ').slice(0, 140),
+          detail:
+            'Reading localStorage, sessionStorage, or window dimensions directly inside useState() without a `typeof window !== "undefined"` guard causes SSR crashes and React hydration mismatches.'
+        };
+      }
+    }
+    ts.forEachChild(node, visitSsr);
+  };
+  visitSsr(sourceFile);
+  return ssrHit;
+}
+
+function detectChildEffectLayoutClobberAst(
+  code: string,
+  filePath: string
+): { line: number; evidence: string } | null {
+  if (!/\buseEffect\s*\(/.test(code) || !POLICY_SETTER_RE.test(code)) return null;
+  const parsed = parseSourceFile(filePath, code);
+  if (!parsed) return null;
+  const { ts, sourceFile } = parsed;
+  let hit: { line: number; evidence: string } | null = null;
+
+  const visit = (node: any): void => {
+    if (hit) return;
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === 'useEffect' &&
+      node.arguments.length >= 1
+    ) {
+      const fnText = node.arguments[0].getText(sourceFile);
+      const cleanupMatch = /\breturn\s*(?:\(\s*\)\s*=>|function\s*\(\s*\))\s*\{([\s\S]*)\}/.exec(fnText) ??
+        /\breturn\s*\(\s*\)\s*=>\s*([^\n;]+)/.exec(fnText);
+      if (cleanupMatch) {
+        const cleanupBody = cleanupMatch[1] ?? '';
+        if (POLICY_SETTER_RE.test(cleanupBody) && !POLICY_OWNER_OR_LOC_GUARD_RE.test(cleanupBody)) {
+          const pos = node.getStart(sourceFile);
+          const line = sourceFile.getLineAndCharacterOfPosition(pos).line + 1;
+          hit = {
+            line,
+            evidence: cleanupBody.replace(/\s+/g, ' ').trim().slice(0, 140)
+          };
+          return;
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return hit;
+}
+
+function detectLazyRoutePolicyDeferralAst(
+  code: string,
+  filePath: string
+): { line: number; evidence: string; detail: string } | null {
+  const parsed = parseSourceFile(filePath, code);
+  if (!parsed) return null;
+  const { ts, sourceFile } = parsed;
+
+  // Pattern A: Parent route policy effect skips a lazy/restricted route via early return
+  if (/\buse(?:Layout)?Effect\s*\(/.test(code) && POLICY_SETTER_RE.test(code)) {
+    let deferralHit: { line: number; evidence: string; detail: string } | null = null;
+    const visit = (node: any): void => {
+      if (deferralHit) return;
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        (node.expression.text === 'useLayoutEffect' || node.expression.text === 'useEffect') &&
+        node.arguments.length >= 1
+      ) {
+        const bodyText = node.arguments[0].getText(sourceFile);
+        const skipsRoute =
+          /\bif\s*\([^)]*(?:\bpath(?:name)?\b|\broute\b)[^)]*(?:===|!==|\.startsWith\s*\()\s*['"]\/[^'"]+['"][^)]*\)\s*(?:\{\s*)?return\s*;?/.test(
+            bodyText
+          );
+        const setsPolicy = POLICY_SETTER_RE.test(bodyText);
+        const hasSyncResolver = /\bresolveRoutePolicy\b/.test(bodyText);
+        if (skipsRoute && setsPolicy && !hasSyncResolver) {
+          const pos = node.getStart(sourceFile);
+          const line = sourceFile.getLineAndCharacterOfPosition(pos).line + 1;
+          deferralHit = {
+            line,
+            evidence: bodyText.replace(/\s+/g, ' ').slice(0, 140),
+            detail:
+              'Parent route policy effect skips a child route with an early return, leaving prior permissive UI open during Suspense lazy-chunk loading or chunk load failure.'
+          };
+          return;
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sourceFile);
+    if (deferralHit) return deferralHit;
+  }
+
+  // Pattern B: Case-sensitive first-value-wins query param check on a restriction flag (comment-stripped)
+  const strippedCode = stripJsCommentsPreserveLines(code);
+  const caseSensParamRe =
+    /(?:\b(?:searchParams|params|queryParams)\s*\.\s*get\s*\(\s*['"]([a-zA-Z0-9_-]+)['"]\s*\)|\b(?:params|query)\s*\.\s*([a-zA-Z0-9_]+))\s*===?\s*['"](?:off|false|disabled|0|none|locked)['"]/g;
+  let pm: RegExpExecArray | null;
+  while ((pm = caseSensParamRe.exec(strippedCode)) !== null) {
+    const key = pm[1] ?? pm[2] ?? '';
+    if (!RESTRICTION_QUERY_KEY_RE.test(key)) continue;
+    const winStart = Math.max(0, pm.index - 200);
+    const winEnd = Math.min(strippedCode.length, pm.index + pm[0].length + 180);
+    const win = strippedCode.slice(winStart, winEnd);
+    const normalized =
+      /\.toLowerCase\s*\(\s*\)|\.toUpperCase\s*\(\s*\)|\.getAll\s*\(|for\s*\(\s*const\s*\[\s*\w+\s*,\s*\w+\s*\]\s+of\b/.test(
+        win
+      );
+    if (!normalized) {
+      const line = findLineNumber(code, pm.index);
+      return {
+        line,
+        evidence: pm[0].slice(0, 140),
+        detail:
+          'Restriction query parameter check relies on case-sensitive first-value-wins lookup instead of iterating all entries case-insensitively and failing closed.'
+      };
+    }
+  }
+  return null;
+}
+
+function detectUnguardedFeatureDetectGetterAst(
+  code: string,
+  filePath: string
+): { line: number; evidence: string } | null {
+  if (!FEATURE_DETECT_FN_RE.test(code) || !RESTRICTED_BROWSER_GETTER_RE.test(code)) return null;
+  const parsed = parseSourceFile(filePath, code);
+  if (!parsed) return null;
+  const { ts, sourceFile } = parsed;
+  let hit: { line: number; evidence: string } | null = null;
+
+  const isFeatureDetectName = (name: string): boolean =>
+    /^(?:is\w*Supported|has\w*Support|canUse\w+|supports\w+)$/.test(name);
+
+  const checkBodyForUnguardedGetter = (node: any, insideTry: boolean): void => {
+    if (hit) return;
+    if (ts.isTryStatement(node)) {
+      // Only descend into catch/finally as unguarded; tryBlock is guarded
+      if (node.catchClause) checkBodyForUnguardedGetter(node.catchClause, false);
+      if (node.finallyBlock) checkBodyForUnguardedGetter(node.finallyBlock, false);
+      return;
+    }
+    if (!insideTry && ts.isPropertyAccessExpression(node)) {
+      const exprText = node.getText(sourceFile);
+      if (RESTRICTED_BROWSER_GETTER_RE.test(exprText)) {
+        const pos = node.getStart(sourceFile);
+        const line = sourceFile.getLineAndCharacterOfPosition(pos).line + 1;
+        hit = { line, evidence: exprText.slice(0, 120) };
+        return;
+      }
+    }
+    ts.forEachChild(node, (child: any) => checkBodyForUnguardedGetter(child, insideTry));
+  };
+
+  const visit = (node: any): void => {
+    if (hit) return;
+    if (ts.isFunctionDeclaration(node) && node.name && isFeatureDetectName(node.name.text) && node.body) {
+      checkBodyForUnguardedGetter(node.body, false);
+      return;
+    }
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      isFeatureDetectName(node.name.text) &&
+      node.initializer
+    ) {
+      checkBodyForUnguardedGetter(node.initializer, false);
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sourceFile);
+  return hit;
+}
+
+function getJsxAttributeStringValue(ts: any, attr: any): string | undefined {
+  if (!ts.isJsxAttribute(attr) || !attr.initializer) return undefined;
+  if (ts.isStringLiteral(attr.initializer)) return attr.initializer.text;
+  if (
+    ts.isJsxExpression(attr.initializer) &&
+    attr.initializer.expression &&
+    (ts.isStringLiteral(attr.initializer.expression) ||
+      ts.isNoSubstitutionTemplateLiteral(attr.initializer.expression))
+  ) {
+    return attr.initializer.expression.text;
+  }
+  return undefined;
+}
+
+function unwrapJsxContainer(ts: any, node: any): any {
+  let cur = node;
+  while (cur && ts.isParenthesizedExpression(cur)) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function inspectConditionalLiveRegionJsx(
+  ts: any,
+  expr: any,
+  isShortCircuitAnd: boolean
+): { kind: 'aria-live' | 'role-status'; attrText: string } | null {
+  const unwrapped = unwrapJsxContainer(ts, expr);
+  if (!unwrapped) return null;
+  let opening: any = null;
+  if (ts.isJsxElement(unwrapped)) {
+    opening = unwrapped.openingElement;
+  } else if (ts.isJsxSelfClosingElement(unwrapped)) {
+    opening = unwrapped;
+  }
+  if (!opening?.attributes?.properties) return null;
+
+  let ariaLiveVal: string | undefined;
+  let roleVal: string | undefined;
+  for (const prop of opening.attributes.properties) {
+    if (!ts.isJsxAttribute(prop) || !ts.isIdentifier(prop.name)) continue;
+    const name = prop.name.text;
+    if (name === 'aria-live') ariaLiveVal = getJsxAttributeStringValue(ts, prop);
+    if (name === 'role') roleVal = getJsxAttributeStringValue(ts, prop);
+  }
+
+  if (ariaLiveVal === 'polite' || ariaLiveVal === 'assertive') {
+    return { kind: 'aria-live', attrText: `aria-live="${ariaLiveVal}"` };
+  }
+  if (isShortCircuitAnd && roleVal === 'status') {
+    return { kind: 'role-status', attrText: 'role="status"' };
+  }
+  return null;
+}
+
+function detectConditionalAriaLiveMountAst(
+  code: string,
+  filePath: string
+): { line: number; evidence: string } | null {
+  if (!/\.(?:tsx|jsx)$/i.test(filePath)) return null;
+  if (!/(?:aria-live|role\s*=\s*['"]status['"])/.test(code)) return null;
+  const parsed = parseSourceFile(filePath, code);
+  if (!parsed) return null;
+  const { ts, sourceFile } = parsed;
+  let hit: { line: number; evidence: string } | null = null;
+
+  const isNullishBranch = (node: any): boolean => {
+    const u = unwrapJsxContainer(ts, node);
+    if (!u) return false;
+    return (
+      u.kind === ts.SyntaxKind.NullKeyword ||
+      u.kind === ts.SyntaxKind.FalseKeyword ||
+      (ts.isIdentifier(u) && u.text === 'undefined')
+    );
+  };
+
+  const visit = (node: any): void => {
+    if (hit) return;
+    if (ts.isJsxExpression(node) && node.expression) {
+      const expr = unwrapJsxContainer(ts, node.expression);
+      if (
+        ts.isBinaryExpression(expr) &&
+        expr.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+      ) {
+        const res = inspectConditionalLiveRegionJsx(ts, expr.right, true);
+        if (res) {
+          const pos = expr.getStart(sourceFile);
+          const line = sourceFile.getLineAndCharacterOfPosition(pos).line + 1;
+          hit = {
+            line,
+            evidence: `${expr.getText(sourceFile).replace(/\s+/g, ' ').slice(0, 120)} (${res.attrText})`
+          };
+          return;
+        }
+      } else if (ts.isConditionalExpression(expr)) {
+        const whenTrueNull = isNullishBranch(expr.whenTrue);
+        const whenFalseNull = isNullishBranch(expr.whenFalse);
+        if (whenTrueNull || whenFalseNull) {
+          const branch = whenFalseNull ? expr.whenTrue : expr.whenFalse;
+          const res = inspectConditionalLiveRegionJsx(ts, branch, false);
+          if (res) {
+            const pos = expr.getStart(sourceFile);
+            const line = sourceFile.getLineAndCharacterOfPosition(pos).line + 1;
+            hit = {
+              line,
+              evidence: `${expr.getText(sourceFile).replace(/\s+/g, ' ').slice(0, 120)} (${res.attrText})`
+            };
+            return;
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sourceFile);
+  return hit;
+}
+
+function detectUncheckedClipboardCopy(
+  code: string
+): { index: number; evidence: string; detail: string } | null {
+  EXEC_COMMAND_COPY_RE.lastIndex = 0;
+  let em: RegExpExecArray | null;
+  while ((em = EXEC_COMMAND_COPY_RE.exec(code)) !== null) {
+    const lineStart = code.lastIndexOf('\n', em.index - 1) + 1;
+    const prefix = code.slice(lineStart, em.index).trim();
+    const checked =
+      /(?:=|return|if\s*\(|!|\?|\|\||&&|\()$/.test(prefix) ||
+      /\b(?:const|let|var)\s+\w+\s*=\s*$/.test(prefix);
+    if (!checked) {
+      return {
+        index: em.index,
+        evidence: em[0],
+        detail:
+          'document.execCommand("copy") return value is ignored; browsers can return false when clipboard access is blocked while UI still reports success.'
+      };
+    }
+  }
+
+  CLIPBOARD_WRITE_SWALLOWED_RE.lastIndex = 0;
+  let cm: RegExpExecArray | null;
+  while ((cm = CLIPBOARD_WRITE_SWALLOWED_RE.exec(code)) !== null) {
+    const lineStart = code.lastIndexOf('\n', cm.index - 1) + 1;
+    const prefix = code.slice(lineStart, cm.index).trim();
+    if (!cm[0].includes('.catch(') && /\bawait$/.test(prefix)) {
+      continue;
+    }
+    const afterWin = code.slice(cm.index, Math.min(code.length, cm.index + 240));
+    if (COPIED_UI_STATE_RE.test(afterWin)) {
+      return {
+        index: cm.index,
+        evidence: afterWin.replace(/\s+/g, ' ').slice(0, 130),
+        detail:
+          'navigator.clipboard.writeText() error is swallowed or unawaited before setting "Copied!" UI feedback, misleading users when clipboard write fails.'
+      };
+    }
+  }
+
+  CLIPBOARD_SWALLOWED_TRY_CATCH_RE.lastIndex = 0;
+  let tm: RegExpExecArray | null;
+  while ((tm = CLIPBOARD_SWALLOWED_TRY_CATCH_RE.exec(code)) !== null) {
+    const catchBody = tm[1] ?? '';
+    if (/\b(?:return|throw)\b/.test(catchBody) || COPIED_UI_STATE_RE.test(tm[0])) {
+      continue;
+    }
+    const afterTryEnd = tm.index + tm[0].length;
+    const afterWin = code.slice(afterTryEnd, Math.min(code.length, afterTryEnd + 160));
+    const nextStmt = afterWin.split(/[}\n]/).slice(0, 3).join(' ');
+    if (COPIED_UI_STATE_RE.test(nextStmt) && !/\b(?:copied|ok|success)\s*\?/.test(nextStmt)) {
+      return {
+        index: tm.index,
+        evidence: `${tm[0]} ${nextStmt}`.replace(/\s+/g, ' ').slice(0, 130),
+        detail:
+          'try { await navigator.clipboard.writeText(...) } swallows rejection in catch and still sets "Copied!" UI state unconditionally after the catch block.'
+      };
+    }
+  }
+
+  return null;
+}
+
+export const auditor: ProdWeldRepoAuditor = {
+  id: AUDITOR_ID,
+  scope: 'repo',
+  tier: 'fast',
+  displayName: 'ArcFrame — Vibe-Coded Structural & Modern Framework Auditor',
+  description:
+    'Detects ORM N+1 query loops, non-atomic balance/inventory race conditions, non-idempotent financial mutations, React/Next.js SSR hydration & useEffect unmount clobbers, and Hono/Drizzle/Prisma/Svelte/Astro/BullMQ structural footguns.',
+  bugClasses: [
+    'orm-n-plus-one-loop',
+    'non-atomic-balance-race',
+    'mutation-missing-idempotency',
+    'react-ssr-hydration-or-effect-race',
+    'modern-framework-security-gap',
+    'child-useeffect-unmount-clobbers-layout-policy',
+    'lazy-route-policy-deferral-and-param-fail-open',
+    'unguarded-browser-feature-detect-getter',
+    'conditional-aria-live-mount',
+    'js-smooth-scroll-reduced-motion',
+    'unchecked-clipboard-copy-feedback',
+    'security-theater-stub',
+    'silent-pii-credential-overfetch'
+  ],
+  run(ctx) {
+    const findings: AuditFinding[] = [];
+    let checksEvaluated = 0;
+
+    // 0. Wave G/H: Security-theater stub & DbSchemaGraph setup
+    const arcV2 = ctx.appContext as Partial<ArcContextGraphV2> | undefined;
+    const dbSchema = arcV2?.dbSchema ?? extractDbSchemaGraph(ctx.files);
+    const globalPrismaOmits = collectGlobalPrismaOmittedModels(ctx.files);
+    if (arcV2?.securityTheaterStubs && arcV2.securityTheaterStubs.length > 0) {
+      checksEvaluated++;
+      const seenStub = new Set<string>();
+      for (const stub of arcV2.securityTheaterStubs) {
+        const key = `${stub.filePath}::${stub.fnName}::${stub.line}`;
+        if (seenStub.has(key)) continue;
+        seenStub.add(key);
+        const isCritical =
+          stub.claimedRole === 'auth-guard' ||
+          stub.claimedRole === 'webhook-verifier' ||
+          stub.claimedRole === 'ownership-check';
+        findings.push({
+          id: `security-theater-stub-${stub.filePath}-${stub.fnName}-${stub.line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: 'security-theater-stub',
+          severity: isCritical ? 'P0' : 'P1',
+          title: `Security-theater stub "${stub.fnName}" (${stub.stubKind}) in ${stub.filePath}`,
+          detail: `Function "${stub.fnName}" claims role "${stub.claimedRole}" but performs a ${stub.stubKind} bypass instead of real verification.`,
+          evidence: stub.evidence.slice(0, 140),
+          filePath: stub.filePath,
+          line: stub.line,
+          recommendation:
+            'Replace the no-op/fail-open stub with strict fail-closed verification (verify session/signature/origin and reject invalid requests with 401/403 or false).'
+        });
+      }
+    }
+
+    for (const file of ctx.files) {
+      const normPath = file.relPath.replaceAll('\\', '/');
+      if (SKIP_PATH_RE.test(normPath)) continue;
+
+      const lower = normPath.toLowerCase();
+      const isSvelte = lower.endsWith('.svelte');
+      const isAstro = lower.endsWith('.astro');
+      const isCode = CODE_EXT_RE.test(normPath);
+      if (!isCode && !isSvelte && !isAstro) continue;
+
+      const text = file.readText();
+      if (!text) continue;
+      checksEvaluated++;
+
+      // Svelte {@html ...} raw XSS sink
+      if (isSvelte) {
+        SVELTE_RAW_HTML_RE.lastIndex = 0;
+        let sm: RegExpExecArray | null;
+        while ((sm = SVELTE_RAW_HTML_RE.exec(text)) !== null) {
+          const expr = sm[1] ?? '';
+          if (HTML_SANITIZE_RE.test(expr)) continue;
+          const line = findLineNumber(text, sm.index);
+          findings.push({
+            id: `vibe-svelte-html-${normPath}-${line}`,
+            auditorId: AUDITOR_ID,
+            bugClass: 'modern-framework-security-gap',
+            severity: 'P1',
+            title: `Unsanitized Svelte {@html} sink in ${normPath}`,
+            detail: 'Rendering untrusted values via Svelte `{@html ...}` without DOMPurify/sanitization exposes XSS.',
+            evidence: sm[0].slice(0, 120),
+            filePath: normPath,
+            line,
+            recommendation: 'Sanitize the HTML string via DOMPurify.sanitize(...) or render plain text interpolation `{value}`.'
+          });
+          break;
+        }
+        continue;
+      }
+
+      // Astro set:html={...} raw XSS sink
+      if (isAstro) {
+        ASTRO_RAW_HTML_RE.lastIndex = 0;
+        let am: RegExpExecArray | null;
+        while ((am = ASTRO_RAW_HTML_RE.exec(text)) !== null) {
+          const expr = am[1] ?? '';
+          if (HTML_SANITIZE_RE.test(expr)) continue;
+          const line = findLineNumber(text, am.index);
+          findings.push({
+            id: `vibe-astro-html-${normPath}-${line}`,
+            auditorId: AUDITOR_ID,
+            bugClass: 'modern-framework-security-gap',
+            severity: 'P1',
+            title: `Unsanitized Astro set:html sink in ${normPath}`,
+            detail: 'Injecting raw HTML via Astro `set:html={...}` without sanitization introduces XSS risk.',
+            evidence: am[0].slice(0, 120),
+            filePath: normPath,
+            line,
+            recommendation: 'Sanitize HTML through DOMPurify.sanitize(...) before passing to set:html, or render escaped text.'
+          });
+          break;
+        }
+        continue;
+      }
+
+      // 1. ORM N+1 query inside loop / async map (AST-backed)
+      if (ORM_QUERY_RE.test(text)) {
+        const nPlusOne = detectOrmNPlusOneAst(text, normPath);
+        if (nPlusOne) {
+          findings.push({
+            id: `vibe-orm-n-plus-one-${normPath}-${nPlusOne.line}`,
+            auditorId: AUDITOR_ID,
+            bugClass: 'orm-n-plus-one-loop',
+            severity: 'P1',
+            title: `ORM N+1 query inside loop in ${normPath}`,
+            detail:
+              'Awaiting individual Prisma/Drizzle/Mongoose database queries inside a loop scales DB round-trips linearly with item count and stalls connection pools under traffic.',
+            evidence: nPlusOne.evidence,
+            filePath: normPath,
+            line: nPlusOne.line,
+            recommendation:
+              'Batch-fetch records outside the loop using `where: { id: { in: ids } }` (Prisma) or `inArray(table.id, ids)` (Drizzle) and join in memory.'
+          });
+        }
+      }
+
+      // 2. Non-atomic balance / credit / inventory read-check-write race (TOCTOU double-spend)
+      if (
+        BALANCE_VAR_RE.test(text) &&
+        NON_ATOMIC_READ_RE.test(text) &&
+        NON_ATOMIC_WRITE_RE.test(text) &&
+        ARITHMETIC_WRITE_RE.test(text) &&
+        !ATOMIC_GUARD_RE.test(text)
+      ) {
+        const writeMatch = NON_ATOMIC_WRITE_RE.exec(text);
+        const line = writeMatch ? findLineNumber(text, writeMatch.index) : 1;
+        findings.push({
+          id: `vibe-balance-race-${normPath}-${line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: 'non-atomic-balance-race',
+          severity: 'P0',
+          title: `Non-atomic balance/inventory race condition in ${normPath}`,
+          detail:
+            'Reading a balance, credit, or inventory value and performing a separate non-atomic update without a transaction or atomic decrement allows concurrent requests to double-spend or oversell.',
+          evidence: `Read-check-write mutation without $transaction / atomic decrement (line ${line})`,
+          filePath: normPath,
+          line,
+          recommendation:
+            'Wrap the check and update in a database transaction (`$transaction` / `SELECT ... FOR UPDATE`) or use conditional atomic `{ decrement: amount }` with a `gte` guard.'
+        });
+      }
+
+      // 3. Financial / order mutation missing idempotency key
+      const moneyHit = MONEY_MUTATION_CALL_RE.exec(text);
+      if (moneyHit && !IDEMPOTENCY_GUARD_RE.test(text)) {
+        const line = findLineNumber(text, moneyHit.index);
+        findings.push({
+          id: `vibe-mutation-idempotency-${normPath}-${line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: 'mutation-missing-idempotency',
+          severity: 'P1',
+          title: `Financial/order mutation missing idempotency key in ${normPath}`,
+          detail:
+            'Creating charges, payouts, transfers, refunds, or orders without an idempotency key causes duplicate billing on client retries or network timeouts.',
+          evidence: `${moneyHit[0]}...) without idempotencyKey (line ${line})`,
+          filePath: normPath,
+          line,
+          recommendation:
+            'Pass a deterministic `idempotencyKey` (or enforce a unique idempotency constraint / upsert) on every payment or order mutation.'
+        });
+      }
+
+      // 4. React/Next.js SSR hydration & useEffect unmount layout clobber
+      const reactHit = detectReactSsrOrEffectRaceAst(text, normPath);
+      if (reactHit) {
+        findings.push({
+          id: `vibe-react-ssr-effect-${normPath}-${reactHit.line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: 'react-ssr-hydration-or-effect-race',
+          severity: 'P1',
+          title: `React SSR hydration or useEffect unmount race in ${normPath}`,
+          detail: reactHit.detail,
+          evidence: reactHit.evidence,
+          filePath: normPath,
+          line: reactHit.line,
+          recommendation:
+            'Guard browser globals with `typeof window !== "undefined"` / `useEffect`, and save+restore previous `document.body.style` values in cleanup functions.'
+        });
+      }
+
+      // 5. Modern framework structural footguns (Hono, Drizzle, BullMQ, Prisma unbounded findMany)
+      const honoCors = HONO_UNSAFE_CORS_RE.exec(text);
+      if (honoCors && /\bhono\b/i.test(text)) {
+        const line = findLineNumber(text, honoCors.index);
+        findings.push({
+          id: `vibe-hono-cors-${normPath}-${line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: 'modern-framework-security-gap',
+          severity: 'P0',
+          title: `Hono CORS wildcard combined with credentials: true in ${normPath}`,
+          detail: 'Configuring Hono cors() with `origin: "*"` and `credentials: true` exposes authenticated endpoints cross-origin.',
+          evidence: honoCors[0].replace(/\s+/g, ' ').slice(0, 120),
+          filePath: normPath,
+          line,
+          recommendation: 'Restrict Hono cors() `origin` to an explicit environment allowlist array.'
+        });
+      }
+
+      if (/\bdrizzle-orm\b/.test(text)) {
+        DRIZZLE_MUTATION_RE.lastIndex = 0;
+        let dm: RegExpExecArray | null;
+        while ((dm = DRIZZLE_MUTATION_RE.exec(text)) !== null) {
+          const tail = text.slice(dm.index, Math.min(text.length, dm.index + 240));
+          if (!/\.where\s*\(/.test(tail)) {
+            const line = findLineNumber(text, dm.index);
+            findings.push({
+              id: `vibe-drizzle-unscoped-write-${normPath}-${line}`,
+              auditorId: AUDITOR_ID,
+              bugClass: 'modern-framework-security-gap',
+              severity: 'P0',
+              title: `Unscoped Drizzle delete/update without .where() in ${normPath}`,
+              detail: 'Calling `db.delete(table)` or `db.update(table).set(...)` without a `.where(...)` clause mutates or wipes every row in the table.',
+              evidence: dm[0],
+              filePath: normPath,
+              line,
+              recommendation: 'Always attach an explicit `.where(eq(table.id, ...))` scope to Drizzle update/delete mutations.'
+            });
+            break;
+          }
+        }
+      }
+
+      if (/\bbullmq\b/i.test(text)) {
+        BULLMQ_WORKER_RE.lastIndex = 0;
+        const wm = BULLMQ_WORKER_RE.exec(text);
+        if (wm && !/\b(?:removeOnComplete|removeOnFail|concurrency)\b/.test(text)) {
+          const line = findLineNumber(text, wm.index);
+          findings.push({
+            id: `vibe-bullmq-worker-bounds-${normPath}-${line}`,
+            auditorId: AUDITOR_ID,
+            bugClass: 'modern-framework-security-gap',
+            severity: 'P1',
+            title: `BullMQ Worker missing concurrency and job retention bounds in ${normPath}`,
+            detail:
+              'BullMQ workers without explicit `concurrency`, `removeOnComplete`, or `removeOnFail` options risk Redis memory exhaustion and uncontrolled worker saturation.',
+            evidence: `new Worker(...) missing concurrency/retention bounds (line ${line})`,
+            filePath: normPath,
+            line,
+            recommendation:
+              'Configure explicit `concurrency`, `removeOnComplete`, and `removeOnFail` limits on BullMQ workers and queues.'
+          });
+        }
+      }
+
+      // 6. Child passive useEffect unmount cleanup clobbering parent useLayoutEffect policy
+      const childEffectHit = detectChildEffectLayoutClobberAst(text, normPath);
+      if (childEffectHit) {
+        findings.push({
+          id: `child-useeffect-unmount-clobbers-layout-policy-${normPath}-${childEffectHit.line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: 'child-useeffect-unmount-clobbers-layout-policy',
+          severity: 'P1',
+          title: `Child useEffect unmount cleanup overwrites shared route policy in ${normPath}`,
+          detail:
+            'Resetting a shared route/restriction policy inside a passive useEffect unmount cleanup executes after a parent useLayoutEffect on navigation and silently reverts the destination route policy.',
+          evidence: childEffectHit.evidence,
+          filePath: normPath,
+          line: childEffectHit.line,
+          recommendation:
+            'Use useLayoutEffect with an owner token guard or re-evaluate current window.location before resetting shared route policy on unmount.'
+        });
+      }
+
+      // 7. Suspense / lazy route policy deferral and case-sensitive first-value-wins query param fail-open
+      const lazyPolicyHit = detectLazyRoutePolicyDeferralAst(text, normPath);
+      if (lazyPolicyHit) {
+        findings.push({
+          id: `lazy-route-policy-deferral-and-param-fail-open-${normPath}-${lazyPolicyHit.line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: 'lazy-route-policy-deferral-and-param-fail-open',
+          severity: 'P1',
+          title: `Lazy route policy deferral or fail-open query param check in ${normPath}`,
+          detail: lazyPolicyHit.detail,
+          evidence: lazyPolicyHit.evidence,
+          filePath: normPath,
+          line: lazyPolicyHit.line,
+          recommendation:
+            'Enforce route restrictions synchronously in the parent shell via a fail-closed resolveRoutePolicy() helper and iterate all URLSearchParams entries case-insensitively.'
+        });
+      }
+
+      // 8. Unguarded restricted browser API feature-detect getter outside try/catch
+      const getterHit = detectUnguardedFeatureDetectGetterAst(text, normPath);
+      if (getterHit) {
+        findings.push({
+          id: `unguarded-browser-feature-detect-getter-${normPath}-${getterHit.line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: 'unguarded-browser-feature-detect-getter',
+          severity: 'P2',
+          title: `Feature-detect helper reads restricted browser global outside try/catch in ${normPath}`,
+          detail:
+            'Accessing privileged browser getters (e.g., window.speechSynthesis, localStorage, indexedDB) in a feature-detection helper without try/catch throws uncaught SecurityError in hardened browsers or sandboxed iframes.',
+          evidence: getterHit.evidence,
+          filePath: normPath,
+          line: getterHit.line,
+          recommendation:
+            'Wrap feature-detection property accesses inside try { ... } catch { return false; }.'
+        });
+      }
+
+      // 9. Static JSX conditional aria-live / role="status" mount
+      const ariaLiveHit = detectConditionalAriaLiveMountAst(text, normPath);
+      if (ariaLiveHit) {
+        findings.push({
+          id: `conditional-aria-live-mount-${normPath}-${ariaLiveHit.line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: 'conditional-aria-live-mount',
+          severity: 'P1',
+          title: `Conditionally mounted ARIA live region in ${normPath}`,
+          detail:
+            'Conditionally mounting an aria-live="polite|assertive" or role="status" container on demand causes screen readers to miss announcements on mount.',
+          evidence: ariaLiveHit.evidence,
+          filePath: normPath,
+          line: ariaLiveHit.line,
+          recommendation:
+            'Keep the live-region container persistently mounted in the DOM and update its text content dynamically.'
+        });
+      }
+
+      // 10. JS smooth scroll without prefers-reduced-motion guard (comment-stripped)
+      const strippedForHygiene = stripJsCommentsPreserveLines(text);
+      SMOOTH_SCROLL_LITERAL_RE.lastIndex = 0;
+      const smoothHit = SMOOTH_SCROLL_LITERAL_RE.exec(strippedForHygiene);
+      if (smoothHit && !REDUCED_MOTION_GUARD_RE.test(strippedForHygiene)) {
+        const line = findLineNumber(text, smoothHit.index);
+        findings.push({
+          id: `js-smooth-scroll-reduced-motion-${normPath}-${line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: 'js-smooth-scroll-reduced-motion',
+          severity: 'P2',
+          title: `Hardcoded JS smooth scroll without prefers-reduced-motion guard in ${normPath}`,
+          detail:
+            'Calling scrollTo/scrollBy/scrollIntoView with literal behavior: "smooth" without checking matchMedia("(prefers-reduced-motion: reduce)") ignores user vestibular motion preferences.',
+          evidence: smoothHit[0].replace(/\s+/g, ' ').slice(0, 120),
+          filePath: normPath,
+          line,
+          recommendation:
+            'Check window.matchMedia("(prefers-reduced-motion: reduce)").matches and pass behavior: prefersReduced ? "auto" : "smooth".'
+        });
+      }
+
+      // 11. Unchecked clipboard copy feedback (comment-stripped)
+      const clipHit = detectUncheckedClipboardCopy(strippedForHygiene);
+      if (clipHit) {
+        const line = findLineNumber(text, clipHit.index);
+        findings.push({
+          id: `unchecked-clipboard-copy-feedback-${normPath}-${line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: 'unchecked-clipboard-copy-feedback',
+          severity: 'P2',
+          title: `Unchecked clipboard copy sets feedback unconditionally in ${normPath}`,
+          detail: clipHit.detail,
+          evidence: clipHit.evidence,
+          filePath: normPath,
+          line,
+          recommendation:
+            'Check the boolean return of document.execCommand("copy") or await navigator.clipboard.writeText() inside try/catch before showing "Copied!" UI state.'
+        });
+      }
+
+      // 12. Security-theater stub standalone AST fallback (when ArcContext v2 stubs were not supplied)
+      if (!arcV2 || arcV2.schemaVersion !== '2.0.0') {
+        for (const stub of detectSecurityTheaterStubsAst(text, normPath)) {
+          const isCritical =
+            stub.claimedRole === 'auth-guard' ||
+            stub.claimedRole === 'webhook-verifier' ||
+            stub.claimedRole === 'ownership-check';
+          findings.push({
+            id: `security-theater-stub-${normPath}-${stub.fnName}-${stub.line}`,
+            auditorId: AUDITOR_ID,
+            bugClass: 'security-theater-stub',
+            severity: isCritical ? 'P0' : 'P1',
+            title: `Security-theater stub "${stub.fnName}" (${stub.stubKind}) in ${normPath}`,
+            detail: `Function "${stub.fnName}" claims role "${stub.claimedRole}" but performs a ${stub.stubKind} bypass instead of real verification.`,
+            evidence: stub.evidence.slice(0, 140),
+            filePath: normPath,
+            line: stub.line,
+            recommendation:
+              'Replace the no-op/fail-open stub with strict fail-closed verification (verify session/signature/origin and reject invalid requests with 401/403 or false).'
+          });
+        }
+      }
+
+      // 13. Wave H: Silent PII / credential over-fetch returned in responses or RSC props
+      for (const overfetch of detectSilentPiiOverfetchAst(text, normPath, dbSchema, globalPrismaOmits)) {
+        findings.push({
+          id: `silent-pii-credential-overfetch-${normPath}-${overfetch.tableName}-${overfetch.line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: 'silent-pii-credential-overfetch',
+          severity: overfetch.severity,
+          title: `Unprojected ORM query on "${overfetch.tableName}" leaks PII/credential columns in ${normPath}`,
+          detail: `Query fetches unprojected "${overfetch.tableName}" record (containing sensitive columns: ${overfetch.sensitiveCols.slice(0, 4).join(', ')}) and returns/serializes it without select/omit or DTO projection.`,
+          evidence: overfetch.evidence.slice(0, 140),
+          filePath: normPath,
+          line: overfetch.line,
+          recommendation:
+            'Add explicit select/omit projection (or Prisma 6 global omit) or map through a single-hop DTO helper before returning or passing to client components.'
+        });
+      }
+    }
+
+    const hasFail = findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
+    return {
+      status: hasFail ? 'FAIL' : 'PASS',
+      checksEvaluated: Math.max(checksEvaluated, 1),
+      findings
+    };
+  }
+};

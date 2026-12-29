@@ -1,0 +1,445 @@
+name: 'WeldGate — ProdWeld Pre-Deploy Audit Gate'
+description: 'Run ProdWeld security, reliability, and accessibility audit gates against a repository, static build directory, or live URL.'
+
+inputs:
+  tier:
+    description: 'Audit tier to run (fast, push, or release)'
+    required: false
+    default: 'release'
+  url:
+    description: 'Live target URL to audit (used when tier is release)'
+    required: false
+    default: ''
+  preview-url:
+    description: 'Optional ephemeral Preview URL (Vercel / Cloudflare Pages / Netlify) for Static<->Live Forge Fusion'
+    required: false
+    default: ''
+  preview-bypass-header-name:
+    description: 'Optional allowlisted preview bypass header name (e.g. x-vercel-protection-bypass, CF-Access-Client-Id) sent strictly same-origin'
+    required: false
+    default: ''
+  preview-bypass-header-value:
+    description: 'Optional preview bypass header secret value (origin-locked via Playwright context.route, never logged or persisted)'
+    required: false
+    default: ''
+  dir:
+    description: 'Static build directory to serve and audit (used when tier is release and url is empty)'
+    required: false
+    default: ''
+  repo:
+    description: 'Repository directory path to audit'
+    required: false
+    default: '.'
+  out:
+    description: 'Output directory for scorecard and audit artifacts'
+    required: false
+    default: 'out/prodweld'
+  public:
+    description: 'Enable WeldShield public sanitization mode (--public)'
+    required: false
+    default: 'false'
+  crawl:
+    description: 'Enable WeldCrawl same-origin multi-page route discovery (--crawl, release tier)'
+    required: false
+    default: 'false'
+  online:
+    description: 'Enable online checks (npm audit, DNS/TLS verification) for push/release tiers'
+    required: false
+    default: 'false'
+  base-ref:
+    description: 'Optional git base ref for PR-diff incremental mode (e.g. origin/main)'
+    required: false
+    default: ''
+  post-pr-comment:
+    description: 'Opt-in: post Forge Fusion v3 summary comment on pull requests (no-op if permissions absent)'
+    required: false
+    default: 'false'
+  post-review-suggestions:
+    description: 'Opt-in: post diff-anchored 1-click code suggestions via POST /repos/{owner}/{repo}/pulls/{pr}/reviews'
+    required: false
+    default: 'false'
+  upload-sarif:
+    description: 'Opt-in: generate and upload SARIF 2.1.0 to GitHub Code Scanning (no-op if security-events permission absent)'
+    required: false
+    default: 'false'
+  inline-annotations:
+    description: 'Opt-in: emit GitHub Actions inline file/line annotations for P0/P1 findings'
+    required: false
+    default: 'false'
+  node-version:
+    description: 'Node.js version to provision for WeldGate'
+    required: false
+    default: '22'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Resolve ProdWeld action root
+      id: resolve-root
+      shell: bash
+      env:
+        PRODWELD_ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+
+        is_prodweld_root() {
+          local dir="$1"
+          [ -n "$dir" ] && [ -d "$dir" ] || return 1
+          if [ -f "$dir/dist/prodweld.mjs" ]; then
+            return 0
+          fi
+          if [ -f "$dir/scripts/buildCli.ts" ] && [ -f "$dir/package.json" ]; then
+            return 0
+          fi
+          return 1
+        }
+
+        CANDIDATES=()
+        CHECKED=()
+        if [ -n "${PRODWELD_ACTION_PATH:-}" ]; then
+          CANDIDATES+=("$PRODWELD_ACTION_PATH")
+          CANDIDATES+=("$PRODWELD_ACTION_PATH/../../..")
+        else
+          CHECKED+=("<github.action_path unset>")
+        fi
+        CANDIDATES+=("${GITHUB_WORKSPACE:-$PWD}")
+
+        ACTION_ROOT=""
+        for candidate in "${CANDIDATES[@]}"; do
+          CHECKED+=("$candidate")
+          if is_prodweld_root "$candidate"; then
+            ACTION_ROOT="$(cd "$candidate" && pwd)"
+            break
+          fi
+        done
+
+        if [ -z "$ACTION_ROOT" ]; then
+          {
+            echo "Error: Could not resolve ProdWeld action root — dist/prodweld.mjs was not found."
+            echo "Checked candidate paths:"
+            for p in "${CHECKED[@]}"; do
+              echo "  - $p"
+            done
+            echo "To fix, either:"
+            echo "  (a) reference the published root action (uses: <org>/prodweld@v1), or"
+            echo "  (b) build/vendor dist/prodweld.mjs via npm run build:cli (with playwright and axe-core installed)."
+          } >&2
+          exit 1
+        fi
+
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          printf 'action_root=%s\n' "$ACTION_ROOT" >> "$GITHUB_OUTPUT"
+        fi
+        echo "Resolved ProdWeld action root: $ACTION_ROOT"
+
+    - name: Ensure ProdWeld CLI bundle and runtime dependencies
+      shell: bash
+      env:
+        ACTION_ROOT: ${{ steps.resolve-root.outputs.action_root }}
+      run: |
+        set -euo pipefail
+
+        if [ ! -f "$ACTION_ROOT/dist/prodweld.mjs" ]; then
+          if [ -f "$ACTION_ROOT/scripts/buildCli.ts" ] && [ -f "$ACTION_ROOT/package.json" ]; then
+            echo "Building ProdWeld CLI bundle (dist/prodweld.mjs)..."
+            (cd "$ACTION_ROOT" && npm ci && npm run build:cli)
+          else
+            {
+              echo "Error: ProdWeld CLI bundle not found at $ACTION_ROOT/dist/prodweld.mjs."
+              echo "To fix, either:"
+              echo "  (a) reference the published root action (uses: <org>/prodweld@v1), or"
+              echo "  (b) build/vendor dist/prodweld.mjs via npm run build:cli (with playwright and axe-core installed)."
+            } >&2
+            exit 1
+          fi
+        fi
+
+        if { [ ! -d "$ACTION_ROOT/node_modules/playwright" ] || [ ! -d "$ACTION_ROOT/node_modules/axe-core" ]; } && [ -f "$ACTION_ROOT/package.json" ]; then
+          echo "Installing ProdWeld runtime dependencies (playwright, axe-core)..."
+          (cd "$ACTION_ROOT" && npm ci)
+        fi
+
+        if [ ! -f "$ACTION_ROOT/dist/prodweld.mjs" ]; then
+          {
+            echo "Error: dist/prodweld.mjs was not found at $ACTION_ROOT/dist/prodweld.mjs."
+            echo "To fix, either:"
+            echo "  (a) reference the published root action (uses: <org>/prodweld@v1), or"
+            echo "  (b) build/vendor dist/prodweld.mjs via npm run build:cli (with playwright and axe-core installed)."
+          } >&2
+          exit 1
+        fi
+
+    - name: Install Playwright Chromium for WeldGate
+      shell: bash
+      env:
+        ACTION_ROOT: ${{ steps.resolve-root.outputs.action_root }}
+        TIER: ${{ inputs.tier }}
+        INPUT_URL: ${{ inputs.url }}
+        INPUT_PREVIEW_URL: ${{ inputs.preview-url }}
+        INPUT_DIR: ${{ inputs.dir }}
+      run: |
+        set -euo pipefail
+        if [ "$TIER" = "release" ] && { [ -n "$INPUT_URL" ] || [ -n "$INPUT_PREVIEW_URL" ] || [ -n "$INPUT_DIR" ]; }; then
+          (cd "$ACTION_ROOT" && npx playwright install --with-deps chromium)
+        else
+          echo "Skipping Playwright Chromium download for repo-only tier ($TIER)."
+        fi
+
+    - name: Run WeldGate Audit
+      id: run-audit
+      shell: bash
+      env:
+        ACTION_ROOT: ${{ steps.resolve-root.outputs.action_root }}
+        TIER: ${{ inputs.tier }}
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_OUT: ${{ inputs.out }}
+        INPUT_PUBLIC: ${{ inputs.public }}
+        INPUT_ONLINE: ${{ inputs.online }}
+        INPUT_URL: ${{ inputs.url }}
+        INPUT_PREVIEW_URL: ${{ inputs.preview-url }}
+        INPUT_PREVIEW_BYPASS_HEADER_NAME: ${{ inputs.preview-bypass-header-name }}
+        PRODWELD_PREVIEW_BYPASS_HEADER_VALUE: ${{ inputs.preview-bypass-header-value }}
+        INPUT_DIR: ${{ inputs.dir }}
+        INPUT_CRAWL: ${{ inputs.crawl }}
+        INPUT_BASE_REF: ${{ inputs.base-ref }}
+        INPUT_POST_PR_COMMENT: ${{ inputs.post-pr-comment }}
+        INPUT_POST_REVIEW_SUGGESTIONS: ${{ inputs.post-review-suggestions }}
+        INPUT_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+        INPUT_INLINE_ANNOTATIONS: ${{ inputs.inline-annotations }}
+      run: |
+        set -euo pipefail
+
+        case "$TIER" in
+          fast|push|release) ;;
+          *)
+            echo "Invalid WeldGate tier: '$TIER'. Expected one of: fast, push, release." >&2
+            exit 1
+            ;;
+        esac
+
+        ARGS=()
+        if [ -n "$INPUT_REPO" ]; then
+          ARGS+=(--repo "$INPUT_REPO")
+        fi
+        if [ -n "$INPUT_OUT" ]; then
+          ARGS+=(--out "$INPUT_OUT")
+        fi
+        if [ "$INPUT_PUBLIC" = "true" ]; then
+          ARGS+=(--public)
+        fi
+        if [ -n "$INPUT_BASE_REF" ]; then
+          ARGS+=(--base-ref "$INPUT_BASE_REF")
+        fi
+        if [ "$INPUT_POST_PR_COMMENT" = "true" ] || [ "$INPUT_POST_REVIEW_SUGGESTIONS" = "true" ]; then
+          ARGS+=(--pr-comment)
+        fi
+        if [ "$INPUT_UPLOAD_SARIF" = "true" ]; then
+          ARGS+=(--sarif)
+        fi
+        if [ "$TIER" = "push" ] || [ "$TIER" = "release" ]; then
+          if [ "$INPUT_ONLINE" = "true" ]; then
+            ARGS+=(--online)
+          fi
+        fi
+        if [ "$TIER" = "release" ]; then
+          if [ -n "$INPUT_PREVIEW_URL" ]; then
+            ARGS+=(--preview-url "$INPUT_PREVIEW_URL")
+            if [ -n "$INPUT_PREVIEW_BYPASS_HEADER_NAME" ]; then
+              ARGS+=(--preview-bypass-header-name "$INPUT_PREVIEW_BYPASS_HEADER_NAME")
+            fi
+          elif [ -n "$INPUT_URL" ]; then
+            ARGS+=(--url "$INPUT_URL")
+          elif [ -n "$INPUT_DIR" ]; then
+            ARGS+=(--dir "$INPUT_DIR")
+          fi
+          if [ "$INPUT_CRAWL" = "true" ]; then
+            ARGS+=(--crawl)
+          fi
+        fi
+
+        AUDIT_EXIT=0
+        node "$ACTION_ROOT/dist/prodweld.mjs" "check:$TIER" "${ARGS[@]}" || AUDIT_EXIT=$?
+
+        if [ "$INPUT_INLINE_ANNOTATIONS" = "true" ] && [ -f "$INPUT_OUT/scorecard.json" ]; then
+          SCORECARD_PATH="$INPUT_OUT/scorecard.json" node -e "
+            const fs = require('node:fs');
+            const r = JSON.parse(fs.readFileSync(process.env.SCORECARD_PATH, 'utf8'));
+            const escProp = (v) => String(v).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/:/g, '%3A').replace(/,/g, '%2C');
+            const escData = (v) => String(v).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+            for (const f of (r.findings || []).slice(0, 50)) {
+              if (!f.filePath) continue;
+              const lvl = f.severity === 'P0' ? 'error' : f.severity === 'P1' ? 'warning' : 'notice';
+              const line = f.line ? ',line=' + f.line : '';
+              const msg = escData(f.title + ' [' + f.bugClass + ']: ' + f.recommendation);
+              console.log('::' + lvl + ' file=' + escProp(f.filePath) + line + '::' + msg);
+            }
+          " || true
+        fi
+
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          printf 'audit_exit=%s\n' "$AUDIT_EXIT" >> "$GITHUB_OUTPUT"
+        fi
+        exit "$AUDIT_EXIT"
+
+    - name: Post PR Comment (Opt-in)
+      if: always() && inputs.post-pr-comment == 'true'
+      shell: bash
+      env:
+        INPUT_OUT: ${{ inputs.out }}
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        EVENT_PATH: ${{ github.event_path }}
+      run: |
+        set -euo pipefail
+        COMMENT_FILE="$INPUT_OUT/pr-comment.md"
+        if [ ! -f "$COMMENT_FILE" ] || [ -z "${GH_TOKEN:-}" ] || [ -z "${EVENT_PATH:-}" ] || [ ! -f "$EVENT_PATH" ]; then
+          echo "Skipping PR comment (missing pr-comment.md, token, or event payload)."
+          exit 0
+        fi
+        COMMENT_FILE="$COMMENT_FILE" node -e '
+          const fs = require("node:fs");
+          (async () => {
+            const ev = JSON.parse(fs.readFileSync(process.env.EVENT_PATH, "utf8"));
+            const headers = {
+              Authorization: "Bearer " + process.env.GH_TOKEN,
+              Accept: "application/vnd.github+json",
+              "Content-Type": "application/json",
+              "User-Agent": "ProdWeld-WeldGate"
+            };
+            let prNum = ev.pull_request && ev.pull_request.number;
+            if (!prNum && ev.deployment && ev.deployment.sha) {
+              const prsRes = await fetch("https://api.github.com/repos/" + process.env.GH_REPO + "/commits/" + ev.deployment.sha + "/pulls", { headers });
+              if (prsRes.ok) {
+                const prs = await prsRes.json();
+                const openPr = Array.isArray(prs) ? (prs.find((p) => p.state === "open") || prs[0]) : null;
+                if (openPr && openPr.number) prNum = openPr.number;
+              }
+            }
+            if (!prNum) {
+              console.log("Skipping PR comment (no pull request associated with this event).");
+              return;
+            }
+            const body = fs.readFileSync(process.env.COMMENT_FILE, "utf8");
+            const res = await fetch("https://api.github.com/repos/" + process.env.GH_REPO + "/issues/" + prNum + "/comments", {
+              method: "POST",
+              headers,
+              body: JSON.stringify({ body })
+            });
+            if (!res.ok) {
+              console.log("PR comment skipped (HTTP " + res.status + " — check pull-requests: write permission).");
+            } else {
+              console.log("Posted ProdWeld PR comment to #" + prNum);
+            }
+          })().catch((err) => {
+            console.log("PR comment skipped (" + (err && err.message ? err.message : String(err)) + ").");
+          });
+        '
+
+    - name: Post Diff-Anchored PR Review Suggestions (Opt-in)
+      if: always() && inputs.post-review-suggestions == 'true'
+      shell: bash
+      env:
+        INPUT_OUT: ${{ inputs.out }}
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        EVENT_PATH: ${{ github.event_path }}
+      run: |
+        set -euo pipefail
+        SUGGESTIONS_FILE="$INPUT_OUT/pr-review-suggestions.json"
+        if [ ! -f "$SUGGESTIONS_FILE" ] || [ -z "${GH_TOKEN:-}" ] || [ -z "${EVENT_PATH:-}" ] || [ ! -f "$EVENT_PATH" ]; then
+          echo "Skipping PR review suggestions (missing pr-review-suggestions.json, token, or event payload)."
+          exit 0
+        fi
+        SUGGESTIONS_FILE="$SUGGESTIONS_FILE" node -e '
+          const fs = require("node:fs");
+          function parseRightLines(patch) {
+            const set = new Set();
+            if (!patch) return set;
+            let rightLine = 0;
+            let inHunk = false;
+            for (const line of String(patch).split(/\r?\n/)) {
+              const m = /^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/.exec(line);
+              if (m) { rightLine = parseInt(m[1], 10); inHunk = true; continue; }
+              if (!inHunk) continue;
+              if (line.startsWith("+") || line.startsWith(" ")) { set.add(rightLine); rightLine += 1; }
+            }
+            return set;
+          }
+          (async () => {
+            const ev = JSON.parse(fs.readFileSync(process.env.EVENT_PATH, "utf8"));
+            const headers = {
+              Authorization: "Bearer " + process.env.GH_TOKEN,
+              Accept: "application/vnd.github+json",
+              "Content-Type": "application/json",
+              "User-Agent": "ProdWeld-WeldGate"
+            };
+            let prNum = ev.pull_request && ev.pull_request.number;
+            if (!prNum && ev.deployment && ev.deployment.sha) {
+              const prsRes = await fetch("https://api.github.com/repos/" + process.env.GH_REPO + "/commits/" + ev.deployment.sha + "/pulls", { headers });
+              if (prsRes.ok) {
+                const prs = await prsRes.json();
+                const openPr = Array.isArray(prs) ? (prs.find((p) => p.state === "open") || prs[0]) : null;
+                if (openPr && openPr.number) prNum = openPr.number;
+              }
+            }
+            if (!prNum) {
+              console.log("Skipping PR review suggestions (no pull request associated with this event).");
+              return;
+            }
+            const raw = JSON.parse(fs.readFileSync(process.env.SUGGESTIONS_FILE, "utf8"));
+            const candidates = Array.isArray(raw) ? raw : [];
+            if (candidates.length === 0) {
+              console.log("No diff-anchored deterministic suggestions to post.");
+              return;
+            }
+            const filesRes = await fetch("https://api.github.com/repos/" + process.env.GH_REPO + "/pulls/" + prNum + "/files?per_page=100", { headers });
+            let filtered = candidates;
+            if (filesRes.ok) {
+              const prFiles = await filesRes.json();
+              const validByPath = new Map();
+              for (const f of Array.isArray(prFiles) ? prFiles : []) {
+                if (f && f.filename && f.patch) {
+                  validByPath.set(String(f.filename).replace(/\\/g, "/").replace(/^\.\//, ""), parseRightLines(f.patch));
+                }
+              }
+              filtered = candidates.filter((s) => {
+                const p = String(s.path || "").replace(/\\/g, "/").replace(/^\.\//, "");
+                const allowed = validByPath.get(p);
+                return Boolean(allowed && allowed.has(s.line));
+              });
+            }
+            const comments = filtered.slice(0, 10).map((s) => ({ path: s.path, line: s.line, side: s.side || "RIGHT", body: s.body }));
+            if (comments.length === 0) {
+              console.log("No deterministic suggestions matched lines inside the PR diff.");
+              return;
+            }
+            const res = await fetch("https://api.github.com/repos/" + process.env.GH_REPO + "/pulls/" + prNum + "/reviews", {
+              method: "POST",
+              headers,
+              body: JSON.stringify({
+                event: "COMMENT",
+                body: "ProdWeld WeldPatch deterministic 1-click fix suggestions:",
+                comments
+              })
+            });
+            if (!res.ok) {
+              console.log("PR review suggestions skipped (HTTP " + res.status + " — check pull-requests: write permission).");
+            } else {
+              console.log("Posted " + comments.length + " diff-anchored review suggestion(s) to PR #" + prNum);
+            }
+          })().catch((err) => {
+            console.log("PR review suggestions skipped (" + (err && err.message ? err.message : String(err)) + ").");
+          });
+        '
+
+    - name: Upload SARIF to GitHub Code Scanning (Opt-in)
+      if: always() && inputs.upload-sarif == 'true'
+      continue-on-error: true
+      uses: github/codeql-action/upload-sarif@ff0a06e83cb2de871e5a09832bc6a81e7276941f # v3.28.18
+      with:
+        sarif_file: ${{ inputs.out }}/scorecard.sarif

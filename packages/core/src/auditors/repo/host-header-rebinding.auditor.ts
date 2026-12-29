@@ -1,0 +1,155 @@
+import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
+import { findLineNumber, stripJsCommentsPreserveLines } from './lexingHelpers.js';
+
+const AUDITOR_ID = 'host-header-rebinding';
+const BUG_UNTRUSTED_HOST_URL = 'untrusted-host-header-url';
+const BUG_DNS_REBINDING_SERVER = 'dns-rebinding-unguarded-local-server';
+
+const SOURCE_FILE_RE = /\.(?:[cm]?[jt]sx?)$/i;
+const SKIP_PATH_RE =
+  /(?:^|\/)(?:node_modules|dist|build|out|\.next|coverage|fixtures|__tests__|tests?|docs|launch-kit)\/|\.(?:test|spec|d)\.[cm]?[jt]sx?$|\.auditor\.[cm]?[jt]sx?$/i;
+
+const HOST_HEADER_EXPR_SRC =
+  `(?:req\\.headers(?:\\.host|\\[['"](?:host|x-forwarded-host)['"]\\])|req\\.(?:get|header)\\s*\\(\\s*['"](?:host|x-forwarded-host)['"]\\s*\\)|headers\\.get\\s*\\(\\s*['"](?:host|x-forwarded-host)['"]\\s*\\))`;
+
+const HOST_HEADER_URL_RE = new RegExp(
+  `(?:https?:\\/\\/\\$\\{\\s*${HOST_HEADER_EXPR_SRC}|['"]https?:\\/\\/['"]\\s*\\+\\s*${HOST_HEADER_EXPR_SRC})`,
+  'gi'
+);
+
+const HOST_VAR_ASSIGN_RE = new RegExp(
+  `\\b(?:const|let|var)\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\s*=[^;\\n]*${HOST_HEADER_EXPR_SRC}`,
+  'gi'
+);
+
+const HOST_ALLOWLIST_GUARD_RE =
+  /\b(?:ALLOWED_HOSTS|ALLOWLIST|VALID_HOSTS|TRUSTED_HOSTS|isAllowed(?:Local)?Host|assertLocalHostHeader|validateHost|allowedHosts\.has|CANONICAL_ORIGIN|PUBLIC_BASE_URL)\b|host\s*(?:===|!==)\s*['"](?:127\.0\.0\.1|localhost)/i;
+
+const LOOPBACK_SERVER_LISTEN_RE =
+  /\.listen\s*\(\s*[^,\n)]+,\s*['"](?:127\.0\.0\.1|localhost|::1)['"]|\.listen\s*\(\s*\{[^}]*\bhost(?:name)?\s*:\s*['"](?:127\.0\.0\.1|localhost|::1)['"]|\bserve\s*\(\s*\{[^}]*\bhost(?:name)?\s*:\s*['"](?:127\.0\.0\.1|localhost|::1)['"]/;
+const MUTATING_OR_API_ROUTE_RE =
+  /(?:\/api\/|req\.method\s*(?:===|!==)\s*['"](?:POST|PUT|PATCH|DELETE)['"]|\.(?:post|put|patch|delete)\s*\()/i;
+const STRICT_GET_ONLY_RE =
+  /req\.method\s*!==\s*['"]GET['"]\s*&&\s*req\.method\s*!==\s*['"]HEAD['"]/;
+
+function escapeRe(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function findUntrustedHostUrlHit(clean: string): { index: number; evidence: string } | null {
+  HOST_HEADER_URL_RE.lastIndex = 0;
+  const direct = HOST_HEADER_URL_RE.exec(clean);
+  if (direct) {
+    return { index: direct.index, evidence: direct[0].slice(0, 120) };
+  }
+
+  HOST_VAR_ASSIGN_RE.lastIndex = 0;
+  const taintedVars = new Set<string>();
+  let assignMatch: RegExpExecArray | null;
+  while ((assignMatch = HOST_VAR_ASSIGN_RE.exec(clean)) !== null) {
+    if (assignMatch[1]) taintedVars.add(assignMatch[1]);
+  }
+  for (const varName of taintedVars) {
+    const varRe = new RegExp(
+      `(?:https?:\\/\\/\\$\\{\\s*${escapeRe(varName)}\\s*\\}|['"]https?:\\/\\/['"]\\s*\\+\\s*${escapeRe(varName)}\\b)`,
+      'i'
+    );
+    const hit = varRe.exec(clean);
+    if (hit) {
+      return { index: hit.index, evidence: hit[0].slice(0, 120) };
+    }
+  }
+  return null;
+}
+
+export const auditor: ProdWeldRepoAuditor = {
+  id: AUDITOR_ID,
+  scope: 'repo',
+  tier: 'fast',
+  displayName: 'ArcHost — Host Header Injection & DNS Rebinding Auditor',
+  description:
+    'Detects untrusted Host / X-Forwarded-Host URL construction (poisoned reset/OAuth links) and DNS-rebinding-prone local servers missing Host allowlists.',
+  bugClasses: [BUG_UNTRUSTED_HOST_URL, BUG_DNS_REBINDING_SERVER],
+
+  async run(ctx) {
+    const started = Date.now();
+    const findings: AuditFinding[] = [];
+    let checksEvaluated = 0;
+
+    for (const file of ctx.files) {
+      const norm = file.relPath.replace(/\\/g, '/');
+      if (SKIP_PATH_RE.test(norm) || !SOURCE_FILE_RE.test(norm)) continue;
+
+      const raw = file.readText();
+      if (!raw.trim()) continue;
+      checksEvaluated++;
+      const clean = stripJsCommentsPreserveLines(raw);
+
+      // 1. Untrusted Host / X-Forwarded-Host URL construction (CWE-644 / CWE-346)
+      const hostUrlHit = findUntrustedHostUrlHit(clean);
+      if (hostUrlHit && !HOST_ALLOWLIST_GUARD_RE.test(clean)) {
+        const line = findLineNumber(raw, hostUrlHit.index);
+        findings.push({
+          id: `archost-untrusted-url-${norm}-${line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: BUG_UNTRUSTED_HOST_URL,
+          severity: 'P1',
+          title: `Untrusted Host / X-Forwarded-Host URL construction in ${norm}`,
+          detail:
+            'Building absolute links (password reset, OAuth callback, webhook, or redirect URLs) directly from request Host or X-Forwarded-Host headers without an allowlist enables Host Header Poisoning.',
+          evidence: hostUrlHit.evidence,
+          filePath: norm,
+          line,
+          recommendation:
+            'Construct external URLs from a configured canonical origin constant (e.g., PUBLIC_BASE_URL) or validate the Host header against a strict explicit allowlist.'
+        });
+      }
+
+      // 2. DNS-rebinding-prone local/bridge HTTP server missing Host allowlist (CWE-290 / CWE-1286)
+      if (
+        LOOPBACK_SERVER_LISTEN_RE.test(clean) &&
+        MUTATING_OR_API_ROUTE_RE.test(clean) &&
+        !STRICT_GET_ONLY_RE.test(clean) &&
+        !HOST_ALLOWLIST_GUARD_RE.test(clean)
+      ) {
+        const listenIdx = clean.search(/\.listen\s*\(/);
+        const line = listenIdx >= 0 ? findLineNumber(raw, listenIdx) : 1;
+        findings.push({
+          id: `archost-dns-rebind-${norm}-${line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: BUG_DNS_REBINDING_SERVER,
+          severity: 'P1',
+          title: `Local server missing Host allowlist guard (DNS rebinding risk) in ${norm}`,
+          detail:
+            'A loopback-bound local/bridge API server without strict Host header allowlist validation is vulnerable to browser DNS rebinding attacks from malicious web origins.',
+          evidence: `Loopback server exposes mutating/API handler at line ${line} without Host allowlist check`,
+          filePath: norm,
+          line,
+          recommendation:
+            'Reject any request whose Host header is not strictly in an explicit loopback allowlist (127.0.0.1:<port> / localhost:<port>) before dispatching routes.'
+        });
+      }
+    }
+
+    if (checksEvaluated === 0) {
+      return {
+        auditorId: AUDITOR_ID,
+        scope: 'repo',
+        status: 'SKIP_WITH_REASON',
+        durationMs: Date.now() - started,
+        checksEvaluated: 0,
+        skipReason: 'No JS/TS source files found to inspect for Host header or DNS rebinding flaws.',
+        findings: []
+      };
+    }
+
+    return {
+      auditorId: AUDITOR_ID,
+      scope: 'repo',
+      status: findings.length > 0 ? 'FAIL' : 'PASS',
+      durationMs: Date.now() - started,
+      checksEvaluated,
+      findings
+    };
+  }
+};

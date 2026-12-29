@@ -1,0 +1,363 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  computeAttackChainMetrics,
+  computeBinaryBenchmarkMetrics,
+  type BinaryBenchmarkMetrics
+} from './benchmarkMetrics.js';
+import type { FusionChainProposal } from '../exchange/fusionProposals.js';
+import { AUDIT_EXCHANGE_SCHEMA_VERSION } from '../exchange/schema.js';
+import { mapAuditorIdToProprietaryName } from '../report/sanitization.js';
+import {
+  correlateCompoundChains,
+  resolveBugFamily,
+  resolveMegaAuditorIdentity
+} from '../runner/compoundChainCorrelator.js';
+import type { AuditReport, FindingSeverity } from '../types.js';
+
+const SEVERITY_RANK: Readonly<Record<FindingSeverity, number>> = {
+  P0: 0,
+  P1: 1,
+  P2: 2
+};
+
+export interface MineFusionOptions {
+  minCoOccurrences?: number;
+  nowIso?: string;
+  /** Strictly dev-tune only; passing held-out-blind throws FUSION_MINER_SPLIT_ISOLATION_VIOLATION. */
+  split?: 'dev-tune' | 'held-out-blind';
+  /** Optional map of report target.label -> split to filter out any blind cases automatically. */
+  splitByTargetLabel?: ReadonlyMap<string, 'dev-tune' | 'held-out-blind'>;
+}
+
+export interface FusionDevTuneCase {
+  report: AuditReport;
+  expectedPositive: boolean;
+  expectedChainPositive?: boolean;
+}
+
+export interface FusionProposalGateResult {
+  proposal: FusionChainProposal;
+  promoted: boolean;
+  baselineYoudenJ: number | null;
+  candidateYoudenJ: number | null;
+  deltaYoudenJ: number | null;
+  baselineChainF1: number | null;
+  candidateChainF1: number | null;
+  deltaChainF1: number | null;
+  candidateMetrics: BinaryBenchmarkMetrics;
+  rejectionReason?: string;
+}
+
+function collectJsonFilesRecursive(dirPath: string): string[] {
+  if (!fs.existsSync(dirPath)) return [];
+  const out: string[] = [];
+  const stack = [dirPath];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+      const full = path.join(cur, entry.name);
+      if (entry.isDirectory()) stack.push(full);
+      else if (entry.isFile() && entry.name.endsWith('.json')) out.push(full);
+    }
+  }
+  return out.sort();
+}
+
+function isAuditReportShape(raw: unknown): raw is AuditReport {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const obj = raw as Record<string, unknown>;
+  return Array.isArray(obj.findings) && typeof obj.schemaVersion === 'string';
+}
+
+/**
+ * Deterministically mines AuditReports for recurring multi-auditor finding
+ * pairs not yet covered by a bespoke semantic Forge* chain rule.
+ */
+export function mineFusionProposalsFromReports(
+  reports: readonly AuditReport[],
+  opts: MineFusionOptions = {}
+): FusionChainProposal[] {
+  if (opts.split === 'held-out-blind') {
+    throw new Error(
+      'FUSION_MINER_SPLIT_ISOLATION_VIOLATION: fusionMiner must operate strictly on dev-tune data, never held-out-blind.'
+    );
+  }
+  const minCount = Math.max(1, Math.floor(opts.minCoOccurrences ?? 2));
+  const nowIso = opts.nowIso ?? new Date().toISOString();
+
+  const buckets = new Map<
+    string,
+    {
+      auditorIds: [string, string];
+      families: [string, string];
+      count: number;
+      worstSeverity: FindingSeverity;
+    }
+  >();
+
+  for (const report of reports) {
+    if (opts.splitByTargetLabel?.get(report.target?.label) === 'held-out-blind') {
+      continue;
+    }
+    if (!report.findings || report.findings.length < 2) continue;
+
+    // Pairs already covered by semantic (non-hotspot) chains are excluded.
+    const { compoundChains } = correlateCompoundChains(report.findings);
+    const coveredAuditorPairs = new Set<string>();
+    for (const chain of compoundChains) {
+      if (chain.chainType === 'hotspot-convergence-fusion') continue;
+      const aids = [...chain.auditorIds].sort();
+      for (let i = 0; i < aids.length; i += 1) {
+        for (let j = i + 1; j < aids.length; j += 1) {
+          coveredAuditorPairs.add(`${aids[i]}::${aids[j]}`);
+        }
+      }
+    }
+
+    const seenInReport = new Set<string>();
+    const items = report.findings.map((f) => ({
+      auditorId: f.auditorId,
+      family: resolveBugFamily(f),
+      severity: f.severity
+    }));
+
+    for (let i = 0; i < items.length; i += 1) {
+      for (let j = i + 1; j < items.length; j += 1) {
+        const a = items[i]!;
+        const b = items[j]!;
+        if (a.auditorId === b.auditorId) continue;
+
+        const [first, second] =
+          a.auditorId.localeCompare(b.auditorId) <= 0 ? [a, b] : [b, a];
+        const auditorPairKey = `${first.auditorId}::${second.auditorId}`;
+        if (coveredAuditorPairs.has(auditorPairKey)) continue;
+
+        const fullKey = `${auditorPairKey}||${first.family}::${second.family}`;
+        if (seenInReport.has(fullKey)) continue;
+        seenInReport.add(fullKey);
+
+        const worst: FindingSeverity =
+          SEVERITY_RANK[first.severity] <= SEVERITY_RANK[second.severity]
+            ? first.severity
+            : second.severity;
+
+        const existing = buckets.get(fullKey);
+        if (existing) {
+          existing.count += 1;
+          if (SEVERITY_RANK[worst] < SEVERITY_RANK[existing.worstSeverity]) {
+            existing.worstSeverity = worst;
+          }
+        } else {
+          buckets.set(fullKey, {
+            auditorIds: [first.auditorId, second.auditorId],
+            families: [first.family, second.family],
+            count: 1,
+            worstSeverity: worst
+          });
+        }
+      }
+    }
+  }
+
+  const proposals: FusionChainProposal[] = [];
+  for (const bucket of buckets.values()) {
+    if (bucket.count < minCount) continue;
+    const names = [
+      mapAuditorIdToProprietaryName(bucket.auditorIds[0]),
+      mapAuditorIdToProprietaryName(bucket.auditorIds[1])
+    ];
+    const identity = resolveMegaAuditorIdentity('candidate-mined-fusion', names);
+    const proposalId = `fusion-${bucket.auditorIds[0]}-${bucket.auditorIds[1]}`
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-');
+    proposals.push({
+      schemaVersion: AUDIT_EXCHANGE_SCHEMA_VERSION,
+      proposalId,
+      suggestedMegaAuditorName: identity.megaAuditorName,
+      suggestedMegaAuditorCode: identity.megaAuditorCode,
+      auditorIds: bucket.auditorIds,
+      families: bucket.families,
+      severity: bucket.worstSeverity,
+      coOccurrenceCount: bucket.count,
+      discoveredAt: nowIso,
+      rationale: `${names[0]} (${bucket.families[0]}) and ${names[1]} (${bucket.families[1]}) co-occurred in ${bucket.count} report(s) without a dedicated semantic Forge* chain rule.`,
+      status: 'proposed'
+    });
+  }
+
+  return proposals.sort(
+    (a, b) =>
+      b.coOccurrenceCount - a.coOccurrenceCount ||
+      a.proposalId.localeCompare(b.proposalId)
+  );
+}
+
+/**
+ * Loads AuditReport JSON artifacts recursively from a directory (e.g. out/ or
+ * WeldCorpus output) and mines candidate Forge* fusion proposals.
+ */
+export function mineFusionProposalsFromDir(
+  dirPath: string,
+  opts: MineFusionOptions = {}
+): { reportsScanned: number; proposals: FusionChainProposal[] } {
+  const files = collectJsonFilesRecursive(dirPath);
+  const reports: AuditReport[] = [];
+  for (const file of files) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+      if (isAuditReportShape(parsed)) {
+        reports.push(parsed);
+      }
+    } catch {
+      // Skip non-JSON or unrelated metadata files cleanly.
+    }
+  }
+  return {
+    reportsScanned: reports.length,
+    proposals: mineFusionProposalsFromReports(reports, opts)
+  };
+}
+
+/**
+ * FusionMiner v2 Precision Gate: evaluates mined candidate fusion rules strictly on
+ * dev-tune cases and promotes ONLY proposals achieving ΔYouden J >= 0 and ΔChain F1 >= 0
+ * with Wilson 95% CIs disclosed.
+ */
+export function evaluateAndPromoteFusionProposals(opts: {
+  proposals: readonly FusionChainProposal[];
+  devTuneCases: readonly FusionDevTuneCase[];
+  split?: 'dev-tune' | 'held-out-blind';
+}): FusionProposalGateResult[] {
+  if (opts.split === 'held-out-blind') {
+    throw new Error(
+      'FUSION_MINER_SPLIT_ISOLATION_VIOLATION: precision gate must evaluate dev-tune only, never held-out-blind.'
+    );
+  }
+
+  let baseTp = 0;
+  let baseFn = 0;
+  let baseFp = 0;
+  let baseTn = 0;
+  let baseChainTp = 0;
+  let baseChainFn = 0;
+  let baseChainFp = 0;
+
+  const caseBaseline = opts.devTuneCases.map((c) => {
+    const existingChains = c.report.compoundChains ?? correlateCompoundChains(c.report.findings).compoundChains;
+    const activeChain = existingChains.some((ch) => ch.chainType !== 'hotspot-convergence-fusion');
+    const highFindings = c.report.findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
+    const basePredPos = highFindings || activeChain;
+    const expectChain = c.expectedChainPositive ?? c.expectedPositive;
+
+    if (c.expectedPositive) {
+      if (basePredPos) baseTp++;
+      else baseFn++;
+    } else {
+      if (basePredPos) baseFp++;
+      else baseTn++;
+    }
+
+    if (expectChain) {
+      if (activeChain) baseChainTp++;
+      else baseChainFn++;
+    } else if (activeChain) {
+      baseChainFp++;
+    }
+
+    const auditorSet = new Set(c.report.findings.map((f) => f.auditorId));
+    return { c, activeChain, basePredPos, expectChain, auditorSet };
+  });
+
+  const baseBin = computeBinaryBenchmarkMetrics({ tp: baseTp, fn: baseFn, fp: baseFp, tn: baseTn });
+  const baseChain = computeAttackChainMetrics({
+    tpChains: baseChainTp,
+    fnChains: baseChainFn,
+    fpChains: baseChainFp,
+    exactStageMatches: baseChainTp,
+    totalMatchedChains: Math.max(1, baseChainTp),
+    liveEscalationCorrect: 0,
+    totalLiveEscalations: 0,
+    predictions: []
+  });
+
+  return opts.proposals.map((proposal) => {
+    let tp = 0;
+    let fn = 0;
+    let fp = 0;
+    let tn = 0;
+    let cTp = 0;
+    let cFn = 0;
+    let cFp = 0;
+
+    for (const item of caseBaseline) {
+      const triggered = proposal.auditorIds.every((aid) => item.auditorSet.has(aid));
+      const candChain = item.activeChain || triggered;
+      const candPredPos = item.basePredPos || triggered;
+
+      if (item.c.expectedPositive) {
+        if (candPredPos) tp++;
+        else fn++;
+      } else {
+        if (candPredPos) fp++;
+        else tn++;
+      }
+
+      if (item.expectChain) {
+        if (candChain) cTp++;
+        else cFn++;
+      } else if (candChain) {
+        cFp++;
+      }
+    }
+
+    const candBin = computeBinaryBenchmarkMetrics({ tp, fn, fp, tn });
+    const candChainM = computeAttackChainMetrics({
+      tpChains: cTp,
+      fnChains: cFn,
+      fpChains: cFp,
+      exactStageMatches: cTp,
+      totalMatchedChains: Math.max(1, cTp),
+      liveEscalationCorrect: 0,
+      totalLiveEscalations: 0,
+      predictions: []
+    });
+
+    const deltaYoudenJ =
+      baseBin.youdenJ !== null && candBin.youdenJ !== null
+        ? Number((candBin.youdenJ - baseBin.youdenJ).toFixed(6))
+        : null;
+    const deltaChainF1 =
+      baseChain.chainF1 !== null && candChainM.chainF1 !== null
+        ? Number((candChainM.chainF1 - baseChain.chainF1).toFixed(6))
+        : candChainM.chainF1 !== null && baseChain.chainF1 === null
+          ? candChainM.chainF1
+          : null;
+
+    let rejectionReason: string | undefined;
+    if (deltaYoudenJ === null || deltaYoudenJ < 0) {
+      rejectionReason = `ΔYouden J (${String(deltaYoudenJ)}) < 0 precision regression on dev-tune.`;
+    } else if (deltaChainF1 !== null && deltaChainF1 < 0) {
+      rejectionReason = `ΔChain F1 (${deltaChainF1}) < 0 chain regression on dev-tune.`;
+    } else if (fp > baseFp) {
+      rejectionReason = `Candidate introduced ${fp - baseFp} additional false positive(s) on dev-tune controls.`;
+    }
+
+    const promoted = !rejectionReason;
+    return {
+      proposal: {
+        ...proposal,
+        status: promoted ? 'accepted' : 'wont-fix'
+      },
+      promoted,
+      baselineYoudenJ: baseBin.youdenJ,
+      candidateYoudenJ: candBin.youdenJ,
+      deltaYoudenJ,
+      baselineChainF1: baseChain.chainF1,
+      candidateChainF1: candChainM.chainF1,
+      deltaChainF1,
+      candidateMetrics: candBin,
+      ...(rejectionReason ? { rejectionReason } : {})
+    };
+  });
+}
