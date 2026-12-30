@@ -67,7 +67,7 @@ export async function buildCli(options: BuildCliOptions = {}): Promise<BuildCliR
   const auditorFiles = discoverAuditorFiles(auditorsRoot);
   const relAuditors = auditorFiles.map((absPath) => toPosix(path.relative(auditorsRoot, absPath)));
   const cliPkgPath = path.join(repoRoot, 'packages', 'cli', 'package.json');
-  let cliVersion = '2.2.0';
+  let cliVersion = '2.2.1';
   if (fs.existsSync(cliPkgPath)) {
     try {
       const parsedPkg = JSON.parse(fs.readFileSync(cliPkgPath, 'utf8')) as { version?: unknown };
