@@ -11,8 +11,8 @@
 import {
   extractDelimitedWindow,
   findLineNumber,
-  splitTopLevelArgs,
-  stripJsCommentsPreserveLines
+  getStrippedCode,
+  splitTopLevelArgs
 } from '../auditors/repo/lexingHelpers.js';
 import type {
   AppContextRouteV2,
@@ -221,33 +221,33 @@ function isExcludedByLinearPatterns(excludePatterns: readonly string[], routePat
   return false;
 }
 
+const MIDDLEWARE_GUARD_NAME_REGEXES: ReadonlyArray<readonly [string, RegExp]> = [
+  'requireAuth',
+  'requireAccessAuth',
+  'requireSession',
+  'requireAdmin',
+  'requireUser',
+  'getServerSession',
+  'verifyJwt',
+  'verifyIdToken',
+  'authenticateRequest',
+  'withAuth',
+  'ensureAuthenticated',
+  'ensureAuth',
+  'checkAuth',
+  'supabase.auth.getUser',
+  'auth.api.getSession',
+  'clerkMiddleware',
+  'bearerAuth',
+  'basicAuth',
+  'createMiddleware',
+  'defineMiddleware'
+].map((name) => [name, new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`)] as const);
+
 function extractGuardNames(text: string): string[] {
   const names = new Set<string>();
-  const candidates = [
-    'requireAuth',
-    'requireAccessAuth',
-    'requireSession',
-    'requireAdmin',
-    'requireUser',
-    'getServerSession',
-    'verifyJwt',
-    'verifyIdToken',
-    'authenticateRequest',
-    'withAuth',
-    'ensureAuthenticated',
-    'ensureAuth',
-    'checkAuth',
-    'supabase.auth.getUser',
-    'auth.api.getSession',
-    'clerkMiddleware',
-    'bearerAuth',
-    'basicAuth',
-    'createMiddleware',
-    'defineMiddleware'
-  ];
-  for (const name of candidates) {
-    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    if (new RegExp(`\\b${escaped}\\b`).test(text)) names.add(name);
+  for (const [name, re] of MIDDLEWARE_GUARD_NAME_REGEXES) {
+    if (re.test(text)) names.add(name);
   }
   for (const m of text.matchAll(/\b((?:require|ensure|verify|assert|check)[A-Z][A-Za-z0-9_]*)\b/g)) {
     if (m[1] && !TELEMETRY_OR_UTILITY_MW_RE.test(m[1])) {
@@ -277,11 +277,26 @@ function extractNextConfigMatchers(stripped: string): string[] {
   return [];
 }
 
-function hasEarlyNextBeforeAuth(stripped: string): boolean {
-  const nextCall = /\b(?:await\s+)?(?:context\.)?next\s*\(\s*\)/.exec(stripped);
-  if (!nextCall) return false;
+function hasEarlyNextBeforeAuth(stripped: string, isNextJsMiddleware = false): boolean {
   const authMatch = AUTH_MIDDLEWARE_HINT_RE.exec(stripped);
   if (!authMatch) return false;
+  if (isNextJsMiddleware) {
+    // In Next.js middleware/proxy, `const res = NextResponse.next()` only constructs a response object
+    // (canonical pattern for @supabase/ssr & @supabase/auth-helpers-nextjs cookie refresh before `return res`).
+    // Only an unconditional `return NextResponse.next(...)` before auth is an early-exit bypass.
+    const nextReturnRe = /\breturn\s+NextResponse\.next\s*\(/g;
+    let nr: RegExpExecArray | null;
+    while ((nr = nextReturnRe.exec(stripped)) !== null) {
+      if (nr.index >= authMatch.index) break;
+      const prefixWindow = stripped.slice(Math.max(0, nr.index - 140), nr.index);
+      if (!/\bif\s*\([^)]*\)\s*(?:\{\s*)?$/.test(prefixWindow.trimEnd())) {
+        return true;
+      }
+    }
+    return false;
+  }
+  const nextCall = /\b(?:await\s+)?(?:context\.|ctx\.)?next\s*\(\s*\)/.exec(stripped);
+  if (!nextCall) return false;
   return nextCall.index < authMatch.index;
 }
 
@@ -355,6 +370,7 @@ export function extractMiddlewareAndBypasses(
   opts?: {
     stubKeys?: ReadonlySet<string>;
     symbolEdges?: readonly SymbolBindingEdge[];
+    preclassifiedFiles?: ReadonlyArray<{ rel: string; text: string; stripped: string; isPy: boolean }>;
   }
 ): MiddlewareExtractionResult {
   const mounts: MiddlewareMountSpec[] = [];
@@ -370,14 +386,24 @@ export function extractMiddlewareAndBypasses(
 
   let counter = 0;
 
-  for (const file of files) {
-    const rel = normalizePosixPath(file.relPath);
-    if (TEST_OR_AUDITOR_RE.test(rel)) continue;
-    if (!CODE_OR_PY_EXT_RE.test(rel)) continue;
-    const text = file.readText();
-    if (!text) continue;
-    const isPy = /\.py$/i.test(rel);
-    const stripped = isPy ? text : stripJsCommentsPreserveLines(text);
+  const scanEntries: ReadonlyArray<{ rel: string; text: string; stripped: string; isPy: boolean }> =
+    opts?.preclassifiedFiles ??
+    (() => {
+      const out: Array<{ rel: string; text: string; stripped: string; isPy: boolean }> = [];
+      for (const file of files) {
+        const rel = normalizePosixPath(file.relPath);
+        if (TEST_OR_AUDITOR_RE.test(rel)) continue;
+        if (!CODE_OR_PY_EXT_RE.test(rel)) continue;
+        const text = file.readText();
+        if (!text) continue;
+        const isPy = /\.py$/i.test(rel);
+        const stripped = isPy ? text : getStrippedCode(file);
+        out.push({ rel, text, stripped, isPy });
+      }
+      return out;
+    })();
+
+  for (const { rel, text, stripped, isPy } of scanEntries) {
 
     // 1. Next.js middleware.ts / proxy.ts
     if (/(?:^|\/)(?:src\/)?(middleware|proxy)\.[jt]sx?$/i.test(rel)) {
@@ -414,7 +440,7 @@ export function extractMiddlewareAndBypasses(
           : { includePatterns: ['/*'], excludePatterns: [], status: 'PARSED_PREFIX' as MatcherParseStatus };
         if (parsed.status === 'UNPARSEABLE_UNKNOWN') unparseableMatchers += 1;
         const guards = extractGuardNames(stripped);
-        const callsNextBeforeAuth = hasEarlyNextBeforeAuth(stripped);
+        const callsNextBeforeAuth = hasEarlyNextBeforeAuth(stripped, true);
         const verdict: AuthGuardVerdict = guards.length > 0
           ? evaluateBlockAuthVerdict(stripped, rel, {
               matchedGuardNames: guards,

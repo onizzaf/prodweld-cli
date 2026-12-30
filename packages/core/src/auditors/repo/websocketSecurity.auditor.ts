@@ -2,10 +2,11 @@ import {
   findEventListeners,
   isTypeScriptAstAvailable,
   parseSourceFile,
-  resolveImportedSymbols
+  resolveImportedSymbols,
+  walkAst
 } from '../../analysis/astHelper.js';
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
-import { stripJsCommentsPreserveLines } from './lexingHelpers.js';
+import { getStrippedCode } from './lexingHelpers.js';
 
 const AUDITOR_ID = 'websocket-security';
 const BUG_WS_ORIGIN = 'websocket-missing-origin-check';
@@ -262,7 +263,7 @@ function findWsServerConstructions(code: string, filePath: string): ParsedFileWs
 
   const declaredHandlers = new Map<string, string>();
   const declaredValues = new Map<string, any>();
-  const collectHandlers = (node: any): void => {
+  walkAst(ts, sourceFile, (node) => {
     if (ts.isFunctionDeclaration(node) && node.name) {
       declaredHandlers.set(node.name.text, node.getText(sourceFile));
       declaredValues.set(node.name.text, node);
@@ -272,9 +273,7 @@ function findWsServerConstructions(code: string, filePath: string): ParsedFileWs
         declaredHandlers.set(node.name.text, node.initializer.getText(sourceFile));
       }
     }
-    ts.forEachChild(node, collectHandlers);
-  };
-  collectHandlers(sourceFile);
+  });
 
   const matches: WsConstruction[] = [];
 
@@ -290,18 +289,22 @@ function findWsServerConstructions(code: string, filePath: string): ParsedFileWs
     return optArg ? { text: optArg.getText(sourceFile), node: optArg } : { text: '' };
   };
 
-  const visit = (node: any, assignedVarName: string | undefined): void => {
+  const stack: Array<{ node: any; assignedVarName: string | undefined }> = [
+    { node: sourceFile, assignedVarName: undefined }
+  ];
+  while (stack.length > 0) {
+    const { node, assignedVarName } = stack.pop()!;
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
-      visit(node.initializer, node.name.text);
-      return;
+      stack.push({ node: node.initializer, assignedVarName: node.name.text });
+      continue;
     }
     if (
       ts.isBinaryExpression(node) &&
       node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
       ts.isIdentifier(node.left)
     ) {
-      visit(node.right, node.left.text);
-      return;
+      stack.push({ node: node.right, assignedVarName: node.left.text });
+      continue;
     }
 
     if (ts.isNewExpression(node)) {
@@ -344,10 +347,14 @@ function findWsServerConstructions(code: string, filePath: string): ParsedFileWs
         }
       }
     }
-    ts.forEachChild(node, (child: any) => visit(child, undefined));
-  };
-
-  visit(sourceFile, undefined);
+    const children: any[] = [];
+    ts.forEachChild(node, (child: any) => {
+      children.push(child);
+    });
+    for (let i = children.length - 1; i >= 0; i--) {
+      stack.push({ node: children[i], assignedVarName: undefined });
+    }
+  }
   if (matches.length === 0) return null;
   return { constructions: matches, ts, sourceFile, declaredHandlers, declaredValues };
 }
@@ -375,8 +382,8 @@ function hasScopedSocketIoUseAuth(
     return false;
   };
 
-  const visit = (node: any): void => {
-    if (found) return;
+  walkAst(ts, sourceFile, (node) => {
+    if (found) return 'stop';
     if (
       ts.isCallExpression(node) &&
       ts.isPropertyAccessExpression(node.expression) &&
@@ -390,13 +397,10 @@ function hasScopedSocketIoUseAuth(
         : arg.getText(sourceFile);
       if (AUTH_SIGNAL_RE.test(argText)) {
         found = true;
-        return;
+        return 'stop';
       }
     }
-    ts.forEachChild(node, visit);
-  };
-
-  visit(sourceFile);
+  });
   return found;
 }
 
@@ -429,7 +433,7 @@ export const auditor: ProdWeldRepoAuditor = {
       if (!raw.trim()) continue;
       if (!/['"](?:ws|socket\.io)(?:\/[^'"]*)?['"]/.test(raw)) continue;
 
-      const stripped = stripJsCommentsPreserveLines(raw);
+      const stripped = getStrippedCode(file);
       const wsInfo = findWsServerConstructions(stripped, normPath);
       if (!wsInfo) continue;
 

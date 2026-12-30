@@ -1,5 +1,6 @@
-import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
-import { findLineNumber, stripJsCommentsPreserveLines } from './lexingHelpers.js';
+import { stripHtmlCommentsPreserveLines } from '../../../analysis/cspPolicyAnalyzer.js';
+import type { AuditFinding, ProdWeldRepoAuditor } from '../../../types.js';
+import { findLineNumber, getStrippedCode } from '../lexingHelpers.js';
 
 const AUDITOR_ID = 'disabled-button-a11y';
 const BUG_CLASS = 'unstyled-disabled-button';
@@ -230,10 +231,6 @@ function buildDisabledCssIndex(files: ReadonlyArray<{ relPath: string; readText:
   return index;
 }
 
-function stripHtmlCommentsPreserveLines(html: string): string {
-  return html.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, ' '));
-}
-
 function skipQuotedLiteral(src: string, startQuoteIdx: number): number {
   const quote = src[startQuoteIdx];
   if (quote === '`') {
@@ -414,7 +411,7 @@ function extractClassTokensFromAttrValue(rawValue: string | null): string[] {
   return [...tokens];
 }
 
-export const auditor: ProdWeldRepoAuditor = {
+export const disabledButtonA11yChecks: ProdWeldRepoAuditor = {
   id: AUDITOR_ID,
   scope: 'repo',
   tier: 'fast',
@@ -440,7 +437,7 @@ export const auditor: ProdWeldRepoAuditor = {
       const isHtml = /\.html?$/i.test(normPath);
       const cleaned = isHtml
         ? stripHtmlCommentsPreserveLines(rawText)
-        : stripJsCommentsPreserveLines(rawText);
+        : getStrippedCode(file);
 
       // Check virtual keypad separator drop or fallback-shadowing early return
       if (!isHtml && VIRTUAL_KEYPAD_FILE_RE.test(cleaned)) {

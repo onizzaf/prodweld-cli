@@ -94,8 +94,9 @@ export function stripHtmlCommentsPreserveLines(html: string): string {
   );
 }
 
-function parseMetaAttribute(attrs: string, attrName: string): string | undefined {
-  const re = new RegExp(`(?:^|[\\s/])${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\\x60]+))`, 'i');
+export function parseHtmlAttr(attrs: string, attrName: string): string | undefined {
+  const escaped = attrName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`(?:^|[\\s/])${escaped}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\\x60]+))`, 'i');
   const m = re.exec(attrs);
   if (!m) return undefined;
   return (m[1] ?? m[2] ?? m[3] ?? '').trim();
@@ -111,7 +112,7 @@ export function extractMetaCspTags(html: string): MetaCspTag[] {
 
   for (const m of stripped.matchAll(/<meta\b([^>]*)>/gi)) {
     const attrs = m[1] ?? '';
-    const httpEquiv = parseMetaAttribute(attrs, 'http-equiv');
+    const httpEquiv = parseHtmlAttr(attrs, 'http-equiv');
     if (!httpEquiv) continue;
     const lowerEquiv = httpEquiv.toLowerCase();
     if (
@@ -120,7 +121,7 @@ export function extractMetaCspTags(html: string): MetaCspTag[] {
     ) {
       continue;
     }
-    const content = parseMetaAttribute(attrs, 'content') ?? '';
+    const content = parseHtmlAttr(attrs, 'content') ?? '';
     if (!content) continue;
     tags.push({
       mode: lowerEquiv === 'content-security-policy-report-only' ? 'report-only' : 'enforce',

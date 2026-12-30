@@ -8,6 +8,7 @@ import {
   type MetaCspTag
 } from '../../analysis/cspPolicyAnalyzer.js';
 import { findDeprecatedPermissionsPolicyTokens } from '../../feeds/deprecatedWebFeatures.js';
+import { parseOriginSafe } from '../../analysis/urlParseSafe.js';
 import type { AuditFinding, ProdWeldUrlAuditor } from '../../types.js';
 
 const HSTS_MIN_MAX_AGE_SECONDS = 15_552_000; // 180 days
@@ -210,16 +211,6 @@ function isHttpsUrl(urlStr: string): boolean {
     return new URL(urlStr).protocol === 'https:';
   } catch {
     return false;
-  }
-}
-
-function parseOriginSafe(urlStr: string): string | null {
-  try {
-    const u = new URL(urlStr);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-    return u.origin.toLowerCase();
-  } catch {
-    return null;
   }
 }
 

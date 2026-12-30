@@ -1,3 +1,5 @@
+import type { RepoFileEntry } from '../../types.js';
+
 export const SQL_SKIP_RE =
   /(?:^|\/)(?:seeds?|tests?|__tests__|fixtures?|rollbacks?)\/|(?:^|\/)(?:reset|seed|rollback|down)\.sql$|[._-](?:down|rollback|seed)\.sql$/i;
 
@@ -64,163 +66,363 @@ const CONTROL_FLOW_PAREN_KEYWORDS = new Set([
   'await'
 ]);
 
+function isIdentStartCode(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+}
+
+function isIdentPartCode(c: number): boolean {
+  return (
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    (c >= 48 && c <= 57) ||
+    c === 95 ||
+    c === 36
+  );
+}
+
+function isAsciiAlphaCode(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+function isNumPartCode(c: number): boolean {
+  return (
+    (c >= 48 && c <= 57) ||
+    (c >= 65 && c <= 70) ||
+    (c >= 97 && c <= 102) ||
+    c === 120 ||
+    c === 88 ||
+    c === 111 ||
+    c === 79 ||
+    c === 98 ||
+    c === 66 ||
+    c === 110 ||
+    c === 46 ||
+    c === 95
+  );
+}
+
+function isWhitespaceAt(source: string, idx: number, c: number): boolean {
+  return c === 32 || (c >= 9 && c <= 13) || (c >= 128 && /\s/.test(source[idx]!));
+}
+
+function pushMaskedSpan(
+  chunks: string[],
+  source: string,
+  start: number,
+  end: number,
+  preserveCr: boolean
+): void {
+  let segStart = start;
+  for (let k = start; k < end; k++) {
+    const code = source.charCodeAt(k);
+    if (code === 10 || (preserveCr && code === 13)) {
+      if (k > segStart) {
+        chunks.push(' '.repeat(k - segStart));
+      }
+      chunks.push(code === 10 ? '\n' : '\r');
+      segStart = k + 1;
+    }
+  }
+  if (end > segStart) {
+    chunks.push(' '.repeat(end - segStart));
+  }
+}
+
 function isIdentStart(ch: string): boolean {
-  return /[A-Za-z_$]/.test(ch);
+  return ch.length > 0 && isIdentStartCode(ch.charCodeAt(0));
 }
 
 function isIdentPart(ch: string): boolean {
-  return /[A-Za-z0-9_$]/.test(ch);
+  return ch.length > 0 && isIdentPartCode(ch.charCodeAt(0));
 }
 
-function tryFindJsRegexEnd(source: string, slashIdx: number): number {
+function tryFindJsRegexEnd(
+  source: string,
+  slashIdx: number,
+  noCloseBracketBefore = -1
+): { end: number; reachedEolInCharClass?: boolean; eolIdx?: number } {
+  const len = source.length;
   let i = slashIdx + 1;
   let inCharClass = false;
-  while (i < source.length) {
-    const ch = source[i]!;
-    if (ch === '\n' || ch === '\r') return -1;
-    if (ch === '\\') {
-      if (i + 1 >= source.length || source[i + 1] === '\n' || source[i + 1] === '\r') return -1;
+  while (i < len) {
+    const c = source.charCodeAt(i);
+    if (c === 10 || c === 13) {
+      return { end: -1, reachedEolInCharClass: inCharClass, eolIdx: i };
+    }
+    if (c === 92) {
+      if (i + 1 >= len) {
+        return { end: -1, reachedEolInCharClass: inCharClass, eolIdx: i + 1 };
+      }
+      const nc = source.charCodeAt(i + 1);
+      if (nc === 10 || nc === 13) {
+        return { end: -1, reachedEolInCharClass: inCharClass, eolIdx: i + 1 };
+      }
       i += 2;
       continue;
     }
-    if (ch === '[') {
+    if (c === 91) {
+      if (i < noCloseBracketBefore) {
+        return { end: -1 };
+      }
       inCharClass = true;
       i++;
       continue;
     }
-    if (ch === ']') {
+    if (c === 93) {
       inCharClass = false;
       i++;
       continue;
     }
-    if (ch === '/' && !inCharClass) {
-      return i;
+    if (c === 47 && !inCharClass) {
+      return { end: i };
     }
     i++;
   }
-  return -1;
+  return { end: -1, reachedEolInCharClass: inCharClass, eolIdx: len };
 }
 
-export function stripJsCommentsPreserveLines(source: string): string {
-  const out: string[] = [];
+interface StrippedCodeCacheEntry {
+  raw: string;
+  v00?: string;
+  v10?: string;
+  v01?: string;
+  v11?: string;
+}
+
+const strippedCodeCache = new WeakMap<RepoFileEntry, StrippedCodeCacheEntry>();
+
+/**
+ * Pure, P7-safe 1-pass comment-strip cache keyed by `RepoFileEntry` via ES2015 WeakMap.
+ * Auto-invalidates if `file.readText()` changes, leaks zero memory across runs, and works
+ * transparently on synthetic `RepoFileEntry` stubs.
+ */
+export function getStrippedCode(
+  file: RepoFileEntry,
+  maskStrings = false,
+  maskRegex = false
+): string {
+  const raw = file.readText();
+  if (!raw) return '';
+  let entry = strippedCodeCache.get(file);
+  if (!entry || entry.raw !== raw) {
+    entry = { raw };
+    strippedCodeCache.set(file, entry);
+  }
+  const key: 'v00' | 'v10' | 'v01' | 'v11' = maskStrings
+    ? (maskRegex ? 'v11' : 'v10')
+    : (maskRegex ? 'v01' : 'v00');
+  let cached = entry[key];
+  if (cached === undefined) {
+    cached = stripJsCommentsPreserveLines(raw, maskStrings, maskRegex);
+    entry[key] = cached;
+  }
+  return cached;
+}
+
+export function stripJsCommentsAndMaskStringsPreserveLines(source: string): string {
+  return stripJsCommentsPreserveLines(source, true);
+}
+
+export function stripJsCommentsPreserveLines(
+  source: string,
+  maskStrings = false,
+  maskRegex = false
+): string {
+  const len = source.length;
+  if (len === 0) return '';
+
+  const chunks: string[] = [];
+  let flushStart = 0;
   let i = 0;
-  let quote: '\'' | '"' | null = null;
   let inTemplateText = false;
   const templateBraceDepths: number[] = [];
   let canStartRegex = true;
+  let noCloseBracketBefore = -1;
+  let noSlashBefore = -1;
 
-  while (i < source.length) {
-    const ch = source[i]!;
-    const next = source[i + 1];
-
-    if (quote) {
-      out.push(ch);
-      if (ch === '\\' && i + 1 < source.length) {
-        out.push(next!);
-        i += 2;
-        continue;
-      }
-      if (ch === quote) {
-        quote = null;
-        canStartRegex = false;
-      }
-      i++;
-      continue;
-    }
-
+  while (i < len) {
     if (inTemplateText) {
-      if (ch === '\\' && i + 1 < source.length) {
-        out.push(ch, next!);
-        i += 2;
-        continue;
-      }
-      if (ch === '`') {
-        out.push(ch);
-        inTemplateText = false;
-        canStartRegex = false;
-        i++;
-        continue;
-      }
-      if (ch === '$' && next === '{') {
-        out.push('$', '{');
-        templateBraceDepths.push(0);
-        inTemplateText = false;
-        canStartRegex = true;
-        i += 2;
-        continue;
-      }
-      out.push(ch);
-      i++;
-      continue;
-    }
-
-    if (ch === '/' && next === '/') {
-      out.push(' ', ' ');
-      i += 2;
-      while (i < source.length && source[i] !== '\n') {
-        out.push(' ');
-        i++;
-      }
-      continue;
-    }
-
-    if (ch === '/' && next === '*') {
-      out.push(' ', ' ');
-      i += 2;
-      while (i < source.length) {
-        if (source[i] === '*' && source[i + 1] === '/') {
-          out.push(' ', ' ');
-          i += 2;
-          break;
-        }
-        out.push(source[i] === '\n' ? '\n' : ' ');
-        i++;
-      }
-      continue;
-    }
-
-    // JS regex literal (skip JSX closing tags like </div> where previous char is '<')
-    if (ch === '/' && canStartRegex && source[i - 1] !== '<') {
-      const regexEnd = tryFindJsRegexEnd(source, i);
-      if (regexEnd > i) {
-        for (let k = i; k <= regexEnd; k++) {
-          out.push(source[k]!);
-        }
-        i = regexEnd + 1;
-        while (i < source.length && /[a-z]/i.test(source[i]!)) {
-          out.push(source[i]!);
+      if (maskStrings) {
+        if (flushStart < i) chunks.push(source.slice(flushStart, i));
+        const maskStart = i;
+        let closed = false;
+        while (i < len) {
+          const tc = source.charCodeAt(i);
+          if (tc === 92 && i + 1 < len) {
+            i += 2;
+            continue;
+          }
+          if (tc === 96) {
+            pushMaskedSpan(chunks, source, maskStart, i, true);
+            flushStart = i;
+            i++;
+            inTemplateText = false;
+            canStartRegex = false;
+            closed = true;
+            break;
+          }
+          if (tc === 36 && i + 1 < len && source.charCodeAt(i + 1) === 123) {
+            pushMaskedSpan(chunks, source, maskStart, i, true);
+            flushStart = i;
+            templateBraceDepths.push(0);
+            inTemplateText = false;
+            canStartRegex = true;
+            i += 2;
+            closed = true;
+            break;
+          }
           i++;
         }
-        canStartRegex = false;
-        continue;
+        if (!closed) {
+          pushMaskedSpan(chunks, source, maskStart, i, true);
+          flushStart = i;
+        }
+      } else {
+        while (i < len) {
+          const tc = source.charCodeAt(i);
+          if (tc === 92 && i + 1 < len) {
+            i += 2;
+            continue;
+          }
+          if (tc === 96) {
+            i++;
+            inTemplateText = false;
+            canStartRegex = false;
+            break;
+          }
+          if (tc === 36 && i + 1 < len && source.charCodeAt(i + 1) === 123) {
+            templateBraceDepths.push(0);
+            inTemplateText = false;
+            canStartRegex = true;
+            i += 2;
+            break;
+          }
+          i++;
+        }
       }
-    }
-
-    if (ch === '\'' || ch === '"') {
-      quote = ch;
-      out.push(ch);
-      i++;
       continue;
     }
 
-    if (ch === '`') {
+    const c = source.charCodeAt(i);
+
+    if (c === 47) {
+      const nc = i + 1 < len ? source.charCodeAt(i + 1) : -1;
+      if (nc === 47) {
+        if (flushStart < i) chunks.push(source.slice(flushStart, i));
+        const start = i;
+        i += 2;
+        while (i < len && source.charCodeAt(i) !== 10) {
+          i++;
+        }
+        chunks.push(' '.repeat(i - start));
+        flushStart = i;
+        continue;
+      }
+
+      if (nc === 42) {
+        if (flushStart < i) chunks.push(source.slice(flushStart, i));
+        const start = i;
+        i += 2;
+        while (i < len) {
+          if (source.charCodeAt(i) === 42 && i + 1 < len && source.charCodeAt(i + 1) === 47) {
+            i += 2;
+            break;
+          }
+          i++;
+        }
+        pushMaskedSpan(chunks, source, start, i, false);
+        flushStart = i;
+        continue;
+      }
+
+      // JS regex literal (skip JSX closing tags like </div> where previous char is '<')
+      if (canStartRegex && (i === 0 || source.charCodeAt(i - 1) !== 60) && i >= noSlashBefore) {
+        const regexRes = tryFindJsRegexEnd(source, i, noCloseBracketBefore);
+        if (regexRes.end > i) {
+          if (maskRegex) {
+            chunks.push(source.slice(flushStart, i + 1));
+            if (regexRes.end > i + 1) {
+              chunks.push(' '.repeat(regexRes.end - i - 1));
+            }
+            flushStart = regexRes.end;
+          }
+          i = regexRes.end + 1;
+          while (i < len && isAsciiAlphaCode(source.charCodeAt(i))) {
+            i++;
+          }
+          canStartRegex = false;
+          continue;
+        }
+        if (regexRes.eolIdx !== undefined) {
+          if (regexRes.reachedEolInCharClass) {
+            noCloseBracketBefore = Math.max(noCloseBracketBefore, regexRes.eolIdx);
+          } else {
+            noSlashBefore = Math.max(noSlashBefore, regexRes.eolIdx);
+          }
+        }
+      }
+    }
+
+    if (c === 39 || c === 34) {
+      const quoteCode = c;
+      i++;
+      if (maskStrings) {
+        if (flushStart < i) chunks.push(source.slice(flushStart, i));
+        const maskStart = i;
+        let closed = false;
+        while (i < len) {
+          const qc = source.charCodeAt(i);
+          if (qc === 92 && i + 1 < len) {
+            i += 2;
+            continue;
+          }
+          if (qc === quoteCode) {
+            pushMaskedSpan(chunks, source, maskStart, i, true);
+            flushStart = i;
+            i++;
+            canStartRegex = false;
+            closed = true;
+            break;
+          }
+          i++;
+        }
+        if (!closed) {
+          pushMaskedSpan(chunks, source, maskStart, i, true);
+          flushStart = i;
+        }
+      } else {
+        while (i < len) {
+          const qc = source.charCodeAt(i);
+          if (qc === 92 && i + 1 < len) {
+            i += 2;
+            continue;
+          }
+          if (qc === quoteCode) {
+            i++;
+            canStartRegex = false;
+            break;
+          }
+          i++;
+        }
+      }
+      continue;
+    }
+
+    if (c === 96) {
       inTemplateText = true;
-      out.push(ch);
       i++;
       continue;
     }
 
     if (templateBraceDepths.length > 0) {
-      if (ch === '{') {
+      if (c === 123) {
         templateBraceDepths[templateBraceDepths.length - 1]!++;
-        out.push(ch);
         canStartRegex = true;
         i++;
         continue;
       }
-      if (ch === '}') {
+      if (c === 125) {
         const top = templateBraceDepths[templateBraceDepths.length - 1]!;
-        out.push(ch);
         i++;
         if (top === 0) {
           templateBraceDepths.pop();
@@ -233,10 +435,10 @@ export function stripJsCommentsPreserveLines(source: string): string {
       }
     }
 
-    if (isIdentStart(ch)) {
+    if (isIdentStartCode(c)) {
       const start = i;
-      while (i < source.length && isIdentPart(source[i]!)) {
-        out.push(source[i]!);
+      i++;
+      while (i < len && isIdentPartCode(source.charCodeAt(i))) {
         i++;
       }
       const word = source.slice(start, i);
@@ -244,29 +446,35 @@ export function stripJsCommentsPreserveLines(source: string): string {
       continue;
     }
 
-    if (ch >= '0' && ch <= '9') {
-      while (i < source.length && /[0-9a-fA-FxXoObBn._]/.test(source[i]!)) {
-        out.push(source[i]!);
+    if (c >= 48 && c <= 57) {
+      i++;
+      while (i < len && isNumPartCode(source.charCodeAt(i))) {
         i++;
       }
       canStartRegex = false;
       continue;
     }
 
-    if (!/\s/.test(ch)) {
-      if (ch === ')' || ch === ']' || ch === '}') {
+    if (!isWhitespaceAt(source, i, c)) {
+      if (c === 41 || c === 93 || c === 125) {
         canStartRegex = false;
-      } else if (REGEX_PRECEDING_CHARS.has(ch)) {
+      } else if (REGEX_PRECEDING_CHARS.has(source[i]!)) {
         canStartRegex = true;
       } else {
         canStartRegex = false;
       }
     }
 
-    out.push(ch);
     i++;
   }
-  return out.join('');
+
+  if (chunks.length === 0) {
+    return flushStart === 0 ? source : source.slice(flushStart);
+  }
+  if (flushStart < len) {
+    chunks.push(source.slice(flushStart));
+  }
+  return chunks.join('');
 }
 
 export function extractDelimitedWindow(
@@ -324,7 +532,7 @@ export function extractDelimitedWindow(
     }
 
     if (ch === '/' && canStartRegex && next !== '/' && next !== '*' && source[i - 1] !== '<') {
-      const regexEnd = tryFindJsRegexEnd(source, i);
+      const regexEnd = tryFindJsRegexEnd(source, i).end;
       if (regexEnd > i && regexEnd < limit) {
         i = regexEnd + 1;
         while (i < limit && /[a-z]/i.test(source[i]!)) i++;
@@ -566,7 +774,7 @@ export function extractEnclosingScope(
     }
 
     if (ch === '/' && canStartRegex && next !== '/' && next !== '*' && source[i - 1] !== '<') {
-      const regexEnd = tryFindJsRegexEnd(source, i);
+      const regexEnd = tryFindJsRegexEnd(source, i).end;
       if (regexEnd > i && regexEnd < index) {
         i = regexEnd;
         while (i + 1 < index && /[a-z]/i.test(source[i + 1]!)) i++;
@@ -738,7 +946,7 @@ export function splitTopLevelArgs(callWindow: string): string[] {
       continue;
     }
     if (ch === '/' && canStartRegex && next !== '/' && next !== '*' && inner[i - 1] !== '<') {
-      const regexEnd = tryFindJsRegexEnd(inner, i);
+      const regexEnd = tryFindJsRegexEnd(inner, i).end;
       if (regexEnd > i) {
         i = regexEnd;
         while (i + 1 < inner.length && /[a-z]/i.test(inner[i + 1]!)) i++;

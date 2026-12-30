@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { AuditFinding, AuditReport } from '../types.js';
 import { formatComplianceTags } from './complianceMap.js';
+import { getPlainAuditorLabel } from './sanitization.js';
 
 function mapLevel(severity: AuditFinding['severity']): 'error' | 'warning' | 'note' {
   if (severity === 'P0') return 'error';
@@ -44,13 +45,14 @@ export function renderSarif(report: AuditReport): string {
       name: string;
       shortDescription: { text: string };
       help: { text: string };
-      properties: { tags: string[]; 'security-severity': string };
+      properties: { category: string; tags: string[]; 'security-severity': string };
     }
   >();
 
   for (const f of report.findings) {
     const existing = ruleMap.get(f.bugClass);
     const sevScore = mapSecuritySeverity(f.severity);
+    const plainCategory = getPlainAuditorLabel(f.auditorId);
     if (!existing) {
       ruleMap.set(f.bugClass, {
         id: f.bugClass,
@@ -58,7 +60,8 @@ export function renderSarif(report: AuditReport): string {
         shortDescription: { text: f.title },
         help: { text: f.recommendation },
         properties: {
-          tags: ['prodweld', f.auditorId, f.severity, ...formatComplianceTags(f.bugClass)],
+          category: plainCategory,
+          tags: ['prodweld', plainCategory, f.auditorId, f.severity, ...formatComplianceTags(f.bugClass)],
           'security-severity': sevScore
         }
       });

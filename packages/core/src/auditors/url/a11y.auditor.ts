@@ -49,9 +49,16 @@ let cachedAxeSource: string | null = null;
 function loadAxeSource(): string {
   if (cachedAxeSource !== null) return cachedAxeSource;
   const req = createRequire(import.meta.url);
-  const axeMinPath = req.resolve('axe-core/axe.min.js');
-  cachedAxeSource = fs.readFileSync(axeMinPath, 'utf8');
-  return cachedAxeSource;
+  try {
+    const axeMinPath = req.resolve('axe-core/axe.min.js');
+    cachedAxeSource = fs.readFileSync(axeMinPath, 'utf8');
+    return cachedAxeSource;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Optional browser accessibility engine is not installed (${detail}). Install browser dependencies for --url audits with: npm i -D playwright axe-core && npx playwright install chromium`
+    );
+  }
 }
 
 function formatAxeEvidence(violation: AxeViolationEntry): string {

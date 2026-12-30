@@ -1,10 +1,10 @@
-import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
+import type { AuditFinding, ProdWeldRepoAuditor } from '../../../types.js';
 import {
   extractDelimitedWindow,
   extractEnclosingScope,
   findLineNumber,
-  stripJsCommentsPreserveLines
-} from './lexingHelpers.js';
+  getStrippedCode
+} from '../lexingHelpers.js';
 
 const AUDITOR_ID = 'hash-router-query';
 const BUG_CLASS = 'hash-router-root-query-drop';
@@ -62,7 +62,7 @@ function maskBrowserEvalCallsPreserveLines(code: string): string {
   return out;
 }
 
-export const auditor: ProdWeldRepoAuditor = {
+export const hashRouterQueryChecks: ProdWeldRepoAuditor = {
   id: AUDITOR_ID,
   scope: 'repo',
   tier: 'fast',
@@ -81,8 +81,9 @@ export const auditor: ProdWeldRepoAuditor = {
 
       const rawText = file.readText();
       if (!rawText) continue;
+      if (!rawText.includes('hash') && !rawText.includes('#') && !rawText.includes('URLSearchParams')) continue;
 
-      const commentFree = stripJsCommentsPreserveLines(rawText);
+      const commentFree = getStrippedCode(file);
       if (BROWSER_AUTOMATION_IMPORT_RE.test(commentFree)) continue;
 
       const stripped = maskBrowserEvalCallsPreserveLines(commentFree);

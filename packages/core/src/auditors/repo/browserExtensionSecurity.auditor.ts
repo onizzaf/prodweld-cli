@@ -1,5 +1,5 @@
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
-import { findLineNumber, stripJsCommentsPreserveLines } from './lexingHelpers.js';
+import { findLineNumber, getStrippedCode } from './lexingHelpers.js';
 
 const AUDITOR_ID = 'browser-extension-security';
 const BUG_HOST_PERMS = 'mv3-overbroad-host-permissions';
@@ -153,7 +153,7 @@ export const auditor: ProdWeldRepoAuditor = {
       if (!isContentScript) continue;
       checksEvaluated++;
       const raw = file.readText();
-      const code = stripJsCommentsPreserveLines(raw);
+      const code = getStrippedCode(file);
       const sinkHit = UNSAFE_DOM_RE.exec(code);
       if (sinkHit && MSG_SOURCE_RE.test(code) && !SANITIZER_RE.test(code)) {
         const line = findLineNumber(raw, sinkHit.index);

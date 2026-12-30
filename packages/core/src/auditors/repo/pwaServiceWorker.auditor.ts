@@ -2,14 +2,16 @@ import {
   findCallExpressions,
   findEventListeners,
   isTypeScriptAstAvailable,
-  parseSourceFile
+  parseSourceFile,
+  walkAst
 } from '../../analysis/astHelper.js';
+import { stripHtmlCommentsPreserveLines } from '../../analysis/cspPolicyAnalyzer.js';
 import type { AuditFinding, ProdWeldRepoAuditor, RepoFileEntry } from '../../types.js';
 import {
   extractDelimitedWindow,
   findLineNumber,
   splitTopLevelArgs,
-  stripJsCommentsPreserveLines
+  getStrippedCode
 } from './lexingHelpers.js';
 
 const AUDITOR_ID = 'pwa-service-worker';
@@ -37,10 +39,6 @@ const MANIFEST_PATH_LITERAL_RE = /(?:manifest\.webmanifest|site\.webmanifest|man
 const FETCH_CALL_RE = /\bfetch\s*\(/g;
 const FETCH_CREDENTIALS_OPT_RE = /\bcredentials\s*:\s*['"](?:same-origin|include)['"]/i;
 const JS_LIKE_EXT_RE = /\.[cm]?[jt]sx?$/i;
-
-function stripHtmlCommentsPreserveLines(html: string): string {
-  return html.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, ' '));
-}
 
 const SENSITIVE_ROUTE_LITERAL_RE = /['"`][^'"`]*(?:\/api\/|\/auth\/|[?&](?:token|pair)=|authorization)[^'"`]*['"`]/i;
 const SENSITIVE_ROUTE_OR_PARAM_RE =
@@ -75,7 +73,7 @@ function collectDeclaredFunctionBodies(stripped: string, normPath: string, astAv
     const parsed = parseSourceFile(normPath, stripped);
     if (parsed) {
       const { ts, sourceFile } = parsed;
-      const visit = (node: any): void => {
+      walkAst(ts, sourceFile, (node) => {
         if (ts.isFunctionDeclaration(node) && node.name && node.body) {
           map.set(node.name.text, node.body.getText(sourceFile));
         } else if (
@@ -86,9 +84,7 @@ function collectDeclaredFunctionBodies(stripped: string, normPath: string, astAv
         ) {
           map.set(node.name.text, node.initializer.body.getText(sourceFile));
         }
-        ts.forEachChild(node, visit);
-      };
-      visit(sourceFile);
+      });
       return map;
     }
   }
@@ -314,7 +310,7 @@ function collectIfBranchesAst(stripped: string, normPath: string): IfBranchInfo[
   const { ts, sourceFile } = parsed;
   const branches: IfBranchInfo[] = [];
 
-  const visit = (node: any): void => {
+  walkAst(ts, sourceFile, (node) => {
     if (ts.isIfStatement(node)) {
       const condText = node.expression.getText(sourceFile);
       const pos = node.getStart(sourceFile);
@@ -332,10 +328,7 @@ function collectIfBranchesAst(stripped: string, normPath: string): IfBranchInfo[
         hasStaticAllowlistCond: STRICT_STATIC_ALLOWLIST_RE.test(condText)
       });
     }
-    ts.forEachChild(node, visit);
-  };
-
-  visit(sourceFile);
+  });
   return branches;
 }
 
@@ -469,7 +462,7 @@ function checkServiceWorker(
   const raw = file.readText();
   if (!raw.trim()) return { checks: 0, astUnavailableSkip: false };
 
-  const stripped = stripJsCommentsPreserveLines(raw);
+  const stripped = getStrippedCode(file);
   const astAvailable = isTypeScriptAstAvailable();
   let checks = 1;
 
@@ -747,7 +740,7 @@ function checkManifestCredentialsInSw(
 ): number {
   const raw = swFile.readText();
   if (!raw.trim()) return 0;
-  const stripped = stripJsCommentsPreserveLines(raw);
+  const stripped = getStrippedCode(swFile);
   let checks = 0;
 
   // Pattern A: direct fetch('/manifest.webmanifest', ...) without credentials
@@ -909,7 +902,7 @@ export const auditor: ProdWeldRepoAuditor = {
         const text = file.readText();
         if (text) {
           const codeForAuthCheck = JS_LIKE_EXT_RE.test(normPath)
-            ? stripJsCommentsPreserveLines(text)
+            ? getStrippedCode(file)
             : text;
           if (REPO_COOKIE_OR_ZT_AUTH_RE.test(codeForAuthCheck)) {
             repoUsesCookieOrZeroTrustAuth = true;

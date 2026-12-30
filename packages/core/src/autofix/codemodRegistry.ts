@@ -920,7 +920,7 @@ export function planDeterministicCodemods(opts: {
     if (fileBugs?.has('cors-wildcard') && /Access-Control-Allow-Origin['"]\s*,\s*['"]\*['"]/.test(current)) {
       const updated = current.replace(
         /(Access-Control-Allow-Origin['"]\s*,\s*)['"]\*['"]/g,
-        "$1(process.env.ALLOWED_ORIGIN ?? 'https://app.example.com')"
+        "$1(process.env.ALLOWED_ORIGIN ?? '')"
       );
       recordTransform(
         'cors-env-allowlist',
@@ -1082,6 +1082,25 @@ export function planDeterministicCodemods(opts: {
         'Pin official actions/*@v4 tags to immutable 40-char commit SHAs',
         pinned
       );
+
+      // 3n2. Deploy/release GitHub Actions timeout-minutes hardening (only when workflow is deploy/publish/release or write-scoped and lacks timeout-minutes)
+      if (
+        (/(?:deploy|publish|release|cd)/i.test(path.posix.basename(rel)) ||
+          /^\s*(?:contents|packages|id-token)\s*:\s*write\b/m.test(current)) &&
+        !/^\s*timeout-minutes\s*:\s*\d+/m.test(current) &&
+        /^([ \t]+)(runs-on\s*:[^\r\n]+)$/m.test(current)
+      ) {
+        const withTimeout = current.replace(
+          /^([ \t]+)(runs-on\s*:[^\r\n]+)$/m,
+          '$1$2\n$1timeout-minutes: 30'
+        );
+        recordTransform(
+          'github-actions-timeout-minutes',
+          'ci-checkout-timeout-and-dockerfile-digest',
+          'Add explicit timeout-minutes: 30 to deploy/release GitHub Actions job',
+          withTimeout
+        );
+      }
     }
 
     // --- Wave E3: 14 New Strictly Deterministic, Zero-New-Dependency Codemods (20 -> 34) ---
@@ -1091,7 +1110,7 @@ export function planDeterministicCodemods(opts: {
       if (/\bcors\s*\(\s*\{[\s\S]{0,160}\borigin\s*:\s*['"]\*['"]/.test(current)) {
         const updated = current.replace(
           /(\bcors\s*\(\s*\{[\s\S]{0,160}\borigin\s*:\s*)['"]\*['"]/g,
-          "$1(process.env.ALLOWED_ORIGIN ?? 'https://app.example.com')"
+          "$1(process.env.ALLOWED_ORIGIN ?? '')"
         );
         recordTransform(
           'hono-cors-allowlist',
@@ -1336,7 +1355,7 @@ export function planDeterministicCodemods(opts: {
     if (lower.endsWith('.py') && /allow_origins\s*=\s*\[\s*(['"])\*\1\s*\]/.test(current)) {
       let updated = current.replace(
         /allow_origins\s*=\s*\[\s*(['"])\*\1\s*\]/g,
-        'allow_origins=[os.environ.get("ALLOWED_ORIGIN", "https://app.example.com")]'
+        'allow_origins=[o.strip() for o in os.environ.get("ALLOWED_ORIGIN", "").split(",") if o.strip()]'
       );
       updated = insertPythonImportOs(updated);
       recordTransform(
@@ -1396,6 +1415,24 @@ export function planDeterministicCodemods(opts: {
         'electron-insecure-webpreferences',
         'Harden Electron webPreferences (nodeIntegration: false, contextIsolation: true, webSecurity: true)',
         updated
+      );
+    }
+
+    // 3z. Programmatic smooth scroll reduced-motion guard
+    if (
+      /\.(?:ts|tsx|js|jsx)$/.test(lower) &&
+      /\.(?:scrollIntoView|scrollTo)\s*\(\s*\{[^}]*\bbehavior\s*:\s*['"]smooth['"]/.test(current) &&
+      !/prefers-reduced-motion/i.test(current)
+    ) {
+      const guarded = current.replace(
+        /(\.(?:scrollIntoView|scrollTo)\s*\(\s*\{[^}]*\bbehavior\s*:\s*)(['"])smooth\2/g,
+        "$1(typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth')"
+      );
+      recordTransform(
+        'js-smooth-scroll-reduced-motion-guard',
+        'js-smooth-scroll-reduced-motion',
+        'Guard programmatic smooth scroll calls with prefers-reduced-motion matchMedia check',
+        guarded
       );
     }
   }

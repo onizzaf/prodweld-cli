@@ -5,7 +5,7 @@ import {
   hasTopLevelSqlKeyword,
   lexSqlStatements,
   SQL_SKIP_RE,
-  stripJsCommentsPreserveLines,
+  getStrippedCode,
   stripLeadingSqlCte
 } from './lexingHelpers.js';
 
@@ -229,6 +229,11 @@ export const auditor: ProdWeldRepoAuditor = {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
+    const repoHasD1Wrangler = ctx.files.some((f) => {
+      const p = f.relPath.replace(/\\/g, '/').toLowerCase();
+      return /(?:^|\/)wrangler\.(?:toml|jsonc|json)$/.test(p) && /\bd1_databases\b/i.test(f.readText());
+    });
+
     for (const file of ctx.files) {
       const normPath = file.relPath.replace(/\\/g, '/');
       if (SKIP_DIR_RE.test(normPath)) continue;
@@ -295,10 +300,17 @@ export const auditor: ProdWeldRepoAuditor = {
         }
 
         if (!SQL_APPROVED_LOCK_RE.test(text)) {
+          // SQLite / Cloudflare D1 does not support `CREATE INDEX CONCURRENTLY`.
+          const isSqliteD1Migration =
+            (repoHasD1Wrangler || /-->\s*statement-breakpoint/.test(text)) &&
+            !/\b(?:CONCURRENTLY|SERIAL|TIMESTAMPTZ|JSONB|UUID|ENABLE\s+ROW\s+LEVEL\s+SECURITY|CREATE\s+POLICY)\b/i.test(
+              text
+            ) &&
+            (/`[^`]+`/.test(text) || /\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b/i.test(text));
           for (const stmt of statements) {
             let lockHit: string | null = null;
             const idxMatch = SQL_CREATE_INDEX_RE.exec(stmt.codeOnly);
-            if (idxMatch?.[1] && !createdTables.has(normalizeTableName(idxMatch[1]))) {
+            if (!isSqliteD1Migration && idxMatch?.[1] && !createdTables.has(normalizeTableName(idxMatch[1]))) {
               lockHit = idxMatch[0];
             } else {
               const alterHead = SQL_ALTER_TABLE_HEAD_RE.exec(stmt.codeOnly);
@@ -478,7 +490,7 @@ export const auditor: ProdWeldRepoAuditor = {
 
       // 4B/C/D. Backup export to public dir, sslmode=disable on remote DB, or destructive ORM auto-sync
       let dbSafetyHit: { index: number; evidence: string; detail: string } | null = null;
-      const scanText = JS_TS_FILE_RE.test(normPath) ? stripJsCommentsPreserveLines(text) : text;
+      const scanText = JS_TS_FILE_RE.test(normPath) ? getStrippedCode(file) : text;
 
       const dumpHit = findFirstNonCommentMatch(scanText, [DUMP_TO_PUBLIC_RE]);
       if (dumpHit) {

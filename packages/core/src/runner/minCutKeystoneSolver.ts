@@ -597,8 +597,14 @@ function computeDinicVertexMinCut(
  * + bounded Dinic Vertex Min-Cut over SecurityGraphV4.
  */
 export function solveMinCutKeystones(input: MinCutKeystoneInput): MinCutKeystoneResult {
+  if (input.maxItems !== undefined && input.maxItems <= 0) {
+    return { keystones: [], solverMode: input.graph?.stats.solverMode ?? 'dominator-min-cut' };
+  }
   const maxItems = Math.max(1, Math.min(10, Math.floor(input.maxItems ?? 5)));
   const hasAnyFindings = input.findings.length > 0;
+  if (!hasAnyFindings) {
+    return { keystones: [], solverMode: input.graph?.stats.solverMode ?? 'dominator-min-cut' };
+  }
   const hasAnyChains = input.chains.some((c) => c.fusionKind !== 'corroborated-root-cause');
 
   let graph: SecurityGraphV4Result;
@@ -792,7 +798,7 @@ export function solveMinCutKeystones(input: MinCutKeystoneInput): MinCutKeystone
   for (let i = 0; i < n; i++) {
     const node = graph.nodes[i]!;
     if (node.kind === 'EntrySurface') continue;
-    const isDom = exactDominators.has(i);
+    const isDom = exactDominators.has(i) && Boolean(isCuttable[i]);
     const isCut = minCutVertices.has(i);
     if (node.kind === 'ImpactSink' && node.findingIds.length === 0 && !isDom && !isCut) continue;
 
@@ -985,7 +991,7 @@ export function solveMinCutKeystones(input: MinCutKeystoneInput): MinCutKeystone
         if (!resolvedFindings.has(fid)) newFindings++;
       }
 
-      if (newChains === 0 && newCorroborated === 0 && newFindings === 0 && !cand.isUpstreamChokepoint) {
+      if (newChains === 0 && newCorroborated === 0 && newFindings === 0) {
         continue;
       }
 
@@ -1079,8 +1085,11 @@ export function solveMinCutKeystones(input: MinCutKeystoneInput): MinCutKeystone
         : [...best.corroboratedMap.keys()].sort();
     for (const cid of effectiveCorroboratedIds) resolvedCorroborated.add(cid);
 
+    // Count only findings that actually belong to this target file/route for "resolves N findings" honesty,
+    // while keeping downstream closure ids separately for graph chokepoint scoring.
     const coveredFidsSet = best.isUpstreamChokepoint ? best.downstreamFindingIds : best.directFindingIds;
     for (const fid of coveredFidsSet) resolvedFindings.add(fid);
+    const directFindingCount = best.directFindingIds.size;
 
     const brokenChainObjects = effectiveChainIds
       .map((cid) => best!.chainMap.get(cid))
@@ -1161,9 +1170,9 @@ export function solveMinCutKeystones(input: MinCutKeystoneInput): MinCutKeystone
 
     const agentPrompt =
       exploitCount > 0 && corroboratedCount > 0
-        ? `Fix ${best.target} to break ${exploitCount} compound chain(s) (${chainTitles.join('; ')} — ${chainNames.join(', ')}), resolve ${corroboratedCount} corroborated root cause(s) (${corroboratedTitles.join('; ')}), and clear ${sortedFindingIds.length} finding(s) [${uniqueBugClasses.join(', ')}]. Required steps: ${uniqueSteps.join(' ')} Keep edits minimal, add a regression test proving the attack path is blocked, and re-run ProdWeld verification.`
+        ? `Fix ${best.target} to break ${exploitCount} compound chain(s) (${chainTitles.join('; ')}), resolve ${corroboratedCount} corroborated root cause(s) (${corroboratedTitles.join('; ')}), and clear ${sortedFindingIds.length} finding(s) [${uniqueBugClasses.join(', ')}]. Required steps: ${uniqueSteps.join(' ')} Keep edits minimal, add a regression test proving the attack path is blocked, and re-run ProdWeld verification.`
         : exploitCount > 0
-          ? `Fix ${best.target} to break ${exploitCount} compound chain(s) (${chainTitles.join('; ')} — ${chainNames.join(', ')}) and resolve ${sortedFindingIds.length} finding(s) [${uniqueBugClasses.join(', ')}]. Required steps: ${uniqueSteps.join(' ')} Keep edits minimal, add a regression test proving the attack path is blocked, and re-run ProdWeld verification.`
+          ? `Fix ${best.target} to break ${exploitCount} compound chain(s) (${chainTitles.join('; ')}) and resolve ${sortedFindingIds.length} finding(s) [${uniqueBugClasses.join(', ')}]. Required steps: ${uniqueSteps.join(' ')} Keep edits minimal, add a regression test proving the attack path is blocked, and re-run ProdWeld verification.`
           : corroboratedCount > 0
             ? `Fix ${corroboratedCount} corroborated root cause(s) in ${best.target} (${corroboratedTitles.join('; ')}) to resolve ${sortedFindingIds.length} corroborated finding(s) [${uniqueBugClasses.join(', ')}] in 1 coordinated edit. Required steps: ${uniqueSteps.join(' ')} Keep edits minimal, add a regression test, and re-run ProdWeld verification.`
             : `Fix ${best.target} (${best.cutRole}) to protect downstream routes and resolve ${sortedFindingIds.length} finding(s) [${uniqueBugClasses.join(', ')}]. Required steps: ${uniqueSteps.join(' ')} Keep edits minimal and re-run ProdWeld verification.`;
@@ -1184,11 +1193,13 @@ export function solveMinCutKeystones(input: MinCutKeystoneInput): MinCutKeystone
 
     const summary =
       exploitCount > 0 && corroboratedCount > 0
-        ? `Fixing ${best.target} breaks ${exploitCount} Forge chain${exploitCount === 1 ? '' : 's'} (${chainNames.join(', ')}), resolves ${corroboratedCount} corroborated root cause${corroboratedCount === 1 ? '' : 's'}, and clears ${sortedFindingIds.length} finding${sortedFindingIds.length === 1 ? '' : 's'}.`
+        ? `Fixing ${best.target} breaks ${exploitCount} exploit chain${exploitCount === 1 ? '' : 's'} (${chainTitles.join('; ')}), resolves ${corroboratedCount} co-located/corroborated group${corroboratedCount === 1 ? '' : 's'}, and covers ${sortedFindingIds.length} finding${sortedFindingIds.length === 1 ? '' : 's'}${best.isUpstreamChokepoint && directFindingCount < sortedFindingIds.length ? ` (${directFindingCount} direct, ${sortedFindingIds.length - directFindingCount} downstream)` : ''}.`
         : exploitCount > 0
-          ? `Fixing ${best.target} breaks ${exploitCount} Forge chain${exploitCount === 1 ? '' : 's'} (${chainNames.join(', ')}) and resolves ${sortedFindingIds.length} finding${sortedFindingIds.length === 1 ? '' : 's'}.`
+          ? `Fixing ${best.target} breaks ${exploitCount} exploit chain${exploitCount === 1 ? '' : 's'} (${chainTitles.join('; ')}) and covers ${sortedFindingIds.length} finding${sortedFindingIds.length === 1 ? '' : 's'}${best.isUpstreamChokepoint && directFindingCount < sortedFindingIds.length ? ` (${directFindingCount} direct, ${sortedFindingIds.length - directFindingCount} downstream)` : ''}.`
           : corroboratedCount > 0
-            ? `Fixing ${best.target} resolves ${corroboratedCount} corroborated root cause${corroboratedCount === 1 ? '' : 's'} (1 coordinated fix clears ${sortedFindingIds.length} finding${sortedFindingIds.length === 1 ? '' : 's'}).`
+            ? best.isUpstreamChokepoint && directFindingCount < sortedFindingIds.length
+              ? `Fixing upstream entrypoint ${best.target} covers ${corroboratedCount} co-located/corroborated group${corroboratedCount === 1 ? '' : 's'} across ${sortedFindingIds.length} finding${sortedFindingIds.length === 1 ? '' : 's'} (${directFindingCount} direct, ${sortedFindingIds.length - directFindingCount} downstream).`
+              : `Fixing ${best.target} resolves ${corroboratedCount} corroborated root cause${corroboratedCount === 1 ? '' : 's'} (1 coordinated fix clears ${sortedFindingIds.length} finding${sortedFindingIds.length === 1 ? '' : 's'}).`
             : best.isUpstreamChokepoint
               ? `Fixing upstream chokepoint ${best.target} (${best.cutRole}) severs downstream paths across ${sortedFindingIds.length} finding${sortedFindingIds.length === 1 ? '' : 's'}.`
               : `Fixing ${best.target} resolves ${sortedFindingIds.length} finding${sortedFindingIds.length === 1 ? '' : 's'} (highest severity ${best.highestSeverity}).`;

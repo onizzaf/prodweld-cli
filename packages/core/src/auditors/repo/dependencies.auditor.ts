@@ -3,6 +3,26 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AuditFinding, FindingSeverity, ProdWeldRepoAuditor } from '../../types.js';
 import {
+  checkHallucinatedDependenciesOnline,
+  checkHallucinatedPypiDependenciesOnline,
+  checkLockfileTransitiveInstallScripts,
+  checkPackageJsonSupplyChainOffline,
+  createSupplyChainHygieneChecks,
+  supplyChainHygieneChecks,
+  type PackageJsonLike,
+  type SupplyChainCheckOptions
+} from './checks/supplyChainHygieneChecks.js';
+import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
+
+export {
+  checkHallucinatedDependenciesOnline,
+  checkHallucinatedPypiDependenciesOnline,
+  checkLockfileTransitiveInstallScripts,
+  checkPackageJsonSupplyChainOffline,
+  type PackageJsonLike,
+  type SupplyChainCheckOptions
+};
+import {
   applyCisaKevEscalation,
   fetchCisaKevCatalog,
   type CisaKevCatalogResult
@@ -342,10 +362,14 @@ export function createDependenciesAuditor(deps?: {
   runNpmAudit?: NpmAuditRunner;
   queryOsv?: OsvQueryRunner;
   fetchKev?: CisaKevRunner;
+  supplyChainFetchFn?: SupplyChainCheckOptions['fetchFn'];
 }): ProdWeldRepoAuditor {
   const runNpmAudit = deps?.runNpmAudit ?? defaultRunNpmAudit;
   const queryOsv = deps?.queryOsv ?? queryOsvBatch;
   const fetchKev = deps?.fetchKev ?? (() => fetchCisaKevCatalog());
+  const supplyChecks = deps?.supplyChainFetchFn
+    ? createSupplyChainHygieneChecks({ fetchFn: deps.supplyChainFetchFn })
+    : supplyChainHygieneChecks;
 
   return {
     id: 'dependencies',
@@ -354,7 +378,13 @@ export function createDependenciesAuditor(deps?: {
     displayName: 'WeldSupply — Dependencies, Lockfile, CVE & CI Gate Auditor',
     description:
       'Verifies deterministic lockfiles, pinned dependency ranges, an automated GitHub Actions CI gate, and optional live npm + OSV.dev CVE audits.',
-    bugClasses: ['missing-lockfile', 'unpinned-dependency', 'missing-ci-gate', 'known-dependency-cve'],
+    bugClasses: [
+      'missing-lockfile',
+      'unpinned-dependency',
+      'missing-ci-gate',
+      'known-dependency-cve',
+      ...supplyChainHygieneChecks.bugClasses
+    ],
     async run(ctx) {
       const findings: AuditFinding[] = [];
       let checksEvaluated = 0;
@@ -379,11 +409,22 @@ export function createDependenciesAuditor(deps?: {
 
         checksEvaluated++;
         try {
-          const pkg = JSON.parse(pkgFile.readText()) as {
+          const pkgText = pkgFile.readText();
+          const pkg = JSON.parse(pkgText) as {
             dependencies?: Record<string, string>;
             devDependencies?: Record<string, string>;
           };
           const allDeps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+          const findDepLine = (depName: string): number => {
+            const escaped = depName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const m = new RegExp(`"${escaped}"\\s*:`).exec(pkgText);
+            if (!m) return 1;
+            let line = 1;
+            for (let i = 0; i < m.index; i++) {
+              if (pkgText.charCodeAt(i) === 10) line++;
+            }
+            return line;
+          };
           for (const [name, version] of Object.entries(allDeps)) {
             if (version === '*' || version === 'latest' || version.trim() === '') {
               findings.push({
@@ -395,6 +436,7 @@ export function createDependenciesAuditor(deps?: {
                 detail: 'Using "*" or "latest" pulls breaking updates unpredictably during deploys.',
                 evidence: `"${name}": "${version}"`,
                 filePath: 'package.json',
+                line: findDepLine(name),
                 recommendation: `Pin "${name}" to an explicit semver version range.`
               });
             }
@@ -596,12 +638,20 @@ export function createDependenciesAuditor(deps?: {
       if (ctx.online !== true) {
         skippedBugClasses.push('known-dependency-cve');
       }
-      return {
-        status: hasFail ? 'FAIL' : 'PASS',
+      const hostOut = {
+        status: (hasFail ? 'FAIL' : 'PASS') as 'FAIL' | 'PASS',
         checksEvaluated: Math.max(checksEvaluated, 1),
         ...(skippedBugClasses.length > 0 ? { skippedBugClasses } : {}),
         findings
       };
+      const supplyOut = await supplyChecks.run(ctx);
+      return mergeRepoAuditorOutputs('dependencies', [
+        {
+          output: hostOut,
+          bugClasses: ['missing-lockfile', 'unpinned-dependency', 'missing-ci-gate', 'known-dependency-cve']
+        },
+        { output: supplyOut, bugClasses: supplyChainHygieneChecks.bugClasses }
+      ]);
     }
   };
 }

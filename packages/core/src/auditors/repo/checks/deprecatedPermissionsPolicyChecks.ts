@@ -1,11 +1,12 @@
 import path from 'node:path';
-import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
-import { findDeprecatedPermissionsPolicyTokens } from '../../feeds/deprecatedWebFeatures.js';
+import { parseHtmlAttr } from '../../../analysis/cspPolicyAnalyzer.js';
+import type { AuditFinding, ProdWeldRepoAuditor } from '../../../types.js';
+import { findDeprecatedPermissionsPolicyTokens } from '../../../feeds/deprecatedWebFeatures.js';
 import {
   extractDelimitedWindow,
   findLineNumber,
-  stripJsCommentsPreserveLines
-} from './lexingHelpers.js';
+  getStrippedCode
+} from '../lexingHelpers.js';
 
 const AUDITOR_ID = 'deprecated-permissions-policy';
 
@@ -184,13 +185,6 @@ function extractFromNginxConf(text: string): ExtractedPolicyValue[] {
   return results;
 }
 
-function parseHtmlAttr(attrs: string, attrName: string): string | undefined {
-  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
-  const m = re.exec(attrs);
-  if (!m) return undefined;
-  return (m[1] ?? m[2] ?? m[3] ?? '').trim();
-}
-
 function extractFromHtml(text: string): ExtractedPolicyValue[] {
   const results: ExtractedPolicyValue[] = [];
   for (const m of text.matchAll(/<meta\b([^>]*)>/gi)) {
@@ -243,7 +237,7 @@ function extractFromJsTs(strippedCode: string, originalText: string): ExtractedP
   return results;
 }
 
-export const auditor: ProdWeldRepoAuditor = {
+export const deprecatedPermissionsPolicyChecks: ProdWeldRepoAuditor = {
   id: AUDITOR_ID,
   scope: 'repo',
   tier: 'fast',
@@ -284,8 +278,10 @@ export const auditor: ProdWeldRepoAuditor = {
       } else if (isHtml) {
         policies = extractFromHtml(text);
       } else if (isJsTs) {
-        const stripped = stripJsCommentsPreserveLines(text);
-        policies = extractFromJsTs(stripped, text);
+        if (/permissions-policy/i.test(text)) {
+          const stripped = getStrippedCode(file);
+          policies = extractFromJsTs(stripped, text);
+        }
       }
 
       const seenTokensInFile = new Set<string>();
@@ -311,8 +307,8 @@ export const auditor: ProdWeldRepoAuditor = {
       }
 
       // Check live edge header canary route coverage (/robots.txt or /sitemap.xml AND /404.html or /404)
-      if (isJsTs) {
-        const stripped = stripJsCommentsPreserveLines(text);
+      if (isJsTs && EDGE_CANARY_SIGNAL_RE.test(normPath + '\n' + text)) {
+        const stripped = getStrippedCode(file);
         if (
           EDGE_CANARY_SIGNAL_RE.test(normPath + '\n' + stripped) &&
           EDGE_HTTP_PROBE_RE.test(stripped) &&

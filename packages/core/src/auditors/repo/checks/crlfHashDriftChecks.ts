@@ -1,11 +1,11 @@
-import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
+import type { AuditFinding, ProdWeldRepoAuditor } from '../../../types.js';
 import {
   extractDelimitedWindow,
   extractEnclosingScope,
   findLineNumber,
   splitTopLevelArgs,
-  stripJsCommentsPreserveLines
-} from './lexingHelpers.js';
+  getStrippedCode
+} from '../lexingHelpers.js';
 
 const AUDITOR_ID = 'crlf-hash-drift';
 
@@ -13,6 +13,16 @@ const SKIP_PATH_RE =
   /(?:^|\/)(?:node_modules|\.git|dist|out|coverage|fixtures|\.next|playwright-report|test-results)\//i;
 const EXCLUDE_FILE_RE = /\.auditor\.[a-z]+$|\.md$/i;
 const CODE_FILE_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
+
+const NON_MANIFEST_DEV_HELPER_PATH_RE =
+  /(?:^|\/)(?:scripts\/(?:testing|test|coverage)\/|testing\/|test-?utils\/)|(?:^|\/)[^/]*coverage[^/]*\.[cm]?[jt]sx?$/i;
+const MANIFEST_OR_RELEASE_HASHER_PATH_RE =
+  /(?:manifest|lock|sync|cache|release|gate|publish|checksum|integrity|sri|audit|verify)/i;
+
+function isNonManifestDevHelperPath(normPath: string): boolean {
+  if (MANIFEST_OR_RELEASE_HASHER_PATH_RE.test(normPath)) return false;
+  return NON_MANIFEST_DEV_HELPER_PATH_RE.test(normPath);
+}
 
 const CREATE_HASH_RE = /\bcreateHash\s*\(/g;
 const UTF8_READ_CALL_RE = /\b(?:(?:fs|fsPromises|promises|fsp)\s*\.\s*)?(readFileSync|readFile|readUtf8)\s*\(/g;
@@ -396,7 +406,7 @@ function expressionUsesNormalizedTransform(expr: string, rawVars: ReadonlyMap<st
   return false;
 }
 
-export const auditor: ProdWeldRepoAuditor = {
+export const crlfHashDriftChecks: ProdWeldRepoAuditor = {
   id: AUDITOR_ID,
   scope: 'repo',
   tier: 'fast',
@@ -417,7 +427,7 @@ export const auditor: ProdWeldRepoAuditor = {
       const text = file.readText();
       if (!text || !text.includes('createHash')) continue;
 
-      const stripped = stripJsCommentsPreserveLines(text);
+      const stripped = getStrippedCode(file);
       const spans = computeStringSpans(stripped);
 
       const createHashIndices: number[] = [];
@@ -445,11 +455,12 @@ export const auditor: ProdWeldRepoAuditor = {
         const line = findLineNumber(text, idx);
         if (seenLines.has(line)) return;
         seenLines.add(line);
+        const isDevHelper = isNonManifestDevHelperPath(normPath);
         findings.push({
           id: `crlf-hash-drift-${normPath}-${line}`,
           auditorId: AUDITOR_ID,
           bugClass: 'crlf-lf-manifest-hash-drift',
-          severity: 'P1',
+          severity: isDevHelper ? 'P2' : 'P1',
           title: `Unnormalized UTF-8 file read hashed in ${normPath} (CRLF/LF drift risk)`,
           detail:
             'Passing raw UTF-8 readFileSync/readFile text into createHash(...).update(...) without normalizing \\r\\n to \\n produces different SHA digests on Windows CRLF vs Linux LF checkouts.',

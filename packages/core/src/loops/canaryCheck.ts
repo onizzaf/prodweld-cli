@@ -1,3 +1,4 @@
+import { parseOriginSafe } from '../analysis/urlParseSafe.js';
 import { extractHtmlAssetRefs } from '../auditors/url/launchExposure.auditor.js';
 import { verifySriIntegrityBytes } from '../auditors/url/securityAndPerf.auditor.js';
 
@@ -39,16 +40,6 @@ function withTimeout(timeoutMs: number): { signal?: AbortSignal } {
   return typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
     ? { signal: AbortSignal.timeout(timeoutMs) }
     : {};
-}
-
-function parseOriginSafe(raw: string): string | null {
-  try {
-    const u = new URL(raw);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-    return u.origin.toLowerCase();
-  } catch {
-    return null;
-  }
 }
 
 function extractExternalSubresourcesFromHtml(
@@ -114,6 +105,7 @@ export async function runCanaryCheck(opts: CanaryCheckOptions): Promise<CanaryCh
   };
 
   let rootHtml = '';
+  let rootFetchOk = false;
 
   // 1. GET / security headers
   await runCheck('GET / security headers', async () => {
@@ -122,6 +114,7 @@ export async function runCanaryCheck(opts: CanaryCheckOptions): Promise<CanaryCh
       return { ok: false, detail: `Expected HTTP 200, got ${res.status}` };
     }
     rootHtml = await res.text();
+    rootFetchOk = true;
     const missing: string[] = [];
     const csp = res.headers.get('content-security-policy');
     if (!csp) missing.push('Content-Security-Policy');
@@ -146,6 +139,12 @@ export async function runCanaryCheck(opts: CanaryCheckOptions): Promise<CanaryCh
 
   // 2. Live SRI & zero unexpected third-party subresources on /
   await runCheck('Live SRI & third-party subresource integrity', async () => {
+    if (!rootFetchOk) {
+      return {
+        ok: false,
+        detail: 'Cannot verify subresource integrity because GET / did not return HTTP 200'
+      };
+    }
     const allowedSet = new Set(
       (opts.allowedOrigins ?? [])
         .map((o) => parseOriginSafe(o) ?? o.trim().toLowerCase().replace(/\/+$/, ''))

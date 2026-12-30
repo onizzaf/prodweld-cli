@@ -97,6 +97,7 @@ const BUG_CLASS_CATEGORY_MAP: Readonly<Record<string, ExchangeRuleCategory>> = {
   'false-green-test': 'ci-hygiene',
   'skipped-test-suite': 'ci-hygiene',
   'masked-ci-failure': 'ci-hygiene',
+  'vacuous-source-substring-test': 'ci-hygiene',
   'ai-scaffold-leftover': 'ci-hygiene',
   'missing-gitignore': 'ci-hygiene',
   'missing-lockfile': 'ci-hygiene',
@@ -141,7 +142,8 @@ const BUG_CLASS_CATEGORY_MAP: Readonly<Record<string, ExchangeRuleCategory>> = {
   'reserved-healthz-path': 'reliability',
   'api-html-404-fallback': 'reliability',
   'live-api-html-404-fallback': 'reliability',
-  'web-audio-autoplay-and-concurrency-safety': 'reliability'
+  'web-audio-autoplay-and-concurrency-safety': 'reliability',
+  'ci-checkout-timeout-and-dockerfile-digest': 'reliability'
 };
 
 const BUG_CLASS_STATIC_ALIASES: Readonly<Record<string, readonly string[]>> = {

@@ -1,12 +1,14 @@
 import path from 'node:path';
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
+import { iacCloudExposureChecks } from './checks/iacCloudExposureChecks.js';
+import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
 import {
   extractDelimitedWindow,
   findLineNumber,
   hasTopLevelSqlKeyword,
   lexSqlStatements,
   SQL_SKIP_RE,
-  stripJsCommentsPreserveLines,
+  getStrippedCode,
   stripLeadingSqlCte
 } from './lexingHelpers.js';
 
@@ -129,7 +131,7 @@ function hasHardUnboundCliff(code: string, bucketName: string): boolean {
 }
 
 const VITE_RAW_PROCESS_ENV_RE =
-  /\b(?:process\.env\??\.(?:VITE_[A-Z0-9_]+)|process\.env\[['"]VITE_[A-Z0-9_]+['"]\]|env\??\.VITE_[A-Z0-9_]+)/;
+  /(?<!['"])\b(?:process\.env\??\.(?:VITE_[A-Z0-9_]+)|process\.env\[['"]VITE_[A-Z0-9_]+['"]\]|(?<!import\.meta\.)env\??\.VITE_[A-Z0-9_]+)/;
 const VITE_SAFE_ENV_API_RE = /\bloadEnv\s*\(|\bconfigResolved\s*\(|\bconfig\.env\b/;
 
 const DOCKER_SECRET_ARG_ENV_RE =
@@ -170,9 +172,10 @@ export const auditor: ProdWeldRepoAuditor = {
     'destructive-db-migration-unprotected',
     'iac-placeholder-binding-id',
     'edge-optional-binding-no-fallback',
-    'reserved-healthz-path'
+    'reserved-healthz-path',
+    ...iacCloudExposureChecks.bugClasses
   ],
-  run(ctx) {
+  async run(ctx) {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
@@ -219,20 +222,24 @@ export const auditor: ProdWeldRepoAuditor = {
       }
 
       if (isWorkerCode) {
-        const strippedCode = stripJsCommentsPreserveLines(text);
-        if (/\benv\s*\.\s*[A-Z][A-Z0-9_]{2,}/.test(text)) {
-          workerCodeFiles.push({
-            normPath,
-            text,
-            code: strippedCode
-          });
-        }
-        if (/\/healthz/.test(strippedCode)) {
-          routeCodeFiles.push({
-            normPath,
-            text,
-            code: strippedCode
-          });
+        const hasWorkerEnv = /\benv\s*\.\s*[A-Z][A-Z0-9_]{2,}/.test(text);
+        const hasHealthz = text.includes('/healthz');
+        if (hasWorkerEnv || hasHealthz) {
+          const strippedCode = getStrippedCode(file);
+          if (hasWorkerEnv) {
+            workerCodeFiles.push({
+              normPath,
+              text,
+              code: strippedCode
+            });
+          }
+          if (hasHealthz && /\/healthz/.test(strippedCode)) {
+            routeCodeFiles.push({
+              normPath,
+              text,
+              code: strippedCode
+            });
+          }
         }
       }
 
@@ -242,7 +249,7 @@ export const auditor: ProdWeldRepoAuditor = {
       if (isEdgeConfig) {
         const cleaned = normPath.endsWith('.toml')
           ? stripTomlCommentsPreserveLines(text)
-          : stripJsCommentsPreserveLines(text);
+          : getStrippedCode(file);
         for (const pat of PLACEHOLDER_BINDING_PATTERNS) {
           const hit = pat.regex.exec(cleaned);
           if (hit) {
@@ -307,7 +314,7 @@ export const auditor: ProdWeldRepoAuditor = {
       }
 
       if (isNextConfig) {
-        const nextCode = stripJsCommentsPreserveLines(text);
+        const nextCode = getStrippedCode(file);
         const issues: string[] = [];
         let firstLine = 1;
 
@@ -347,7 +354,7 @@ export const auditor: ProdWeldRepoAuditor = {
       }
 
       if (isViteConfig) {
-        const viteCode = stripJsCommentsPreserveLines(text);
+        const viteCode = getStrippedCode(file);
         const rawEnvMatch = VITE_RAW_PROCESS_ENV_RE.exec(viteCode);
         const usesProcessEnv = /\bprocess\??\.env\b/.test(viteCode);
         if (rawEnvMatch && usesProcessEnv && !VITE_SAFE_ENV_API_RE.test(viteCode)) {
@@ -483,20 +490,36 @@ export const auditor: ProdWeldRepoAuditor = {
       }
     }
 
-    if (checksEvaluated === 0) {
-      return {
-        status: 'SKIP_WITH_REASON',
-        checksEvaluated: 0,
-        skipReason: 'No Dockerfile, Next.js/Vite/Edge config, Worker binding handler, or SQL migration files detected in repository',
-        findings: []
-      };
-    }
-
     const hasFail = findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
-    return {
-      status: hasFail ? 'FAIL' : 'PASS',
-      checksEvaluated,
-      findings
-    };
+    const hostOut =
+      checksEvaluated === 0
+        ? {
+            status: 'SKIP_WITH_REASON' as const,
+            checksEvaluated: 0,
+            skipReason:
+              'No Dockerfile, Next.js/Vite/Edge config, Worker binding handler, or SQL migration files detected in repository',
+            findings: [] as AuditFinding[]
+          }
+        : {
+            status: (hasFail ? 'FAIL' : 'PASS') as 'FAIL' | 'PASS',
+            checksEvaluated,
+            findings
+          };
+    const iacOut = await iacCloudExposureChecks.run(ctx);
+    return mergeRepoAuditorOutputs(AUDITOR_ID, [
+      {
+        output: hostOut,
+        bugClasses: [
+          'docker-root-or-secret-arg',
+          'nextjs-unsafe-config',
+          'vite-config-raw-process-env',
+          'destructive-db-migration-unprotected',
+          'iac-placeholder-binding-id',
+          'edge-optional-binding-no-fallback',
+          'reserved-healthz-path'
+        ]
+      },
+      { output: iacOut, bugClasses: iacCloudExposureChecks.bugClasses }
+    ]);
   }
 };

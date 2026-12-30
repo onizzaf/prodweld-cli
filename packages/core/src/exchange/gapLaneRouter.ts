@@ -8,6 +8,7 @@
  * P7 Browser / Cloudflare Worker safe: zero `node:*`, `playwright`, `typescript`,
  * or Node-only `astHelper.ts` imports.
  */
+import { AUDITOR_PROPRIETARY_REGISTRY } from '../report/sanitization.js';
 import type { ExchangeRuleCatalogEntry, RuleGapProposal } from './schema.js';
 
 export type GapLaneVerdict =
@@ -128,6 +129,40 @@ const OUT_OF_LANE_NICHE_RULES: readonly NicheRule[] = [
       'Specialized inline SVG QR renderer verification; ProdWeld already tests its own QR matrix deterministically.'
   },
   {
+    id: 'dual-axis-adversarial-methodology',
+    test: (c) =>
+      /\bgap-seed-dual-axis-adversarial-audit\b/.test(c) ||
+      /\bdual-axis-adversarial-audit\b/.test(c) ||
+      /\bdual-axis-audit-methodology\b/.test(c),
+    rationale:
+      'Non-code audit process / multi-agent methodology note; not an executable repository or URL static/runtime rule.'
+  },
+  {
+    id: 'tts-residual-symbol-sweep',
+    test: (c) =>
+      /\bgap-seed-tts-residual-symbol-sweep\b/.test(c) ||
+      /\btts-residual-symbol\b/.test(c) ||
+      /\btts-symbol-normalization\b/.test(c),
+    rationale:
+      'Domain-specific speech-synthesis / math-notation formatter sweep; too niche for general web/AI-app audits.'
+  },
+  {
+    id: 'mcq-equity-widget',
+    test: (c) =>
+      /\bmcq-equity\b/.test(c) ||
+      /\bmcq-slot-equity\b/.test(c),
+    rationale:
+      'Educational multiple-choice quiz distribution heuristic; inapplicable to general modern web/AI apps.'
+  },
+  {
+    id: 'caret-keypad-widget',
+    test: (c) =>
+      /\bcaret-keypad\b/.test(c) ||
+      /\bkeypad-caret\b/.test(c),
+    rationale:
+      'Specialized on-screen math keypad caret/selection widget check; outside general ProdWeld web-app lane.'
+  },
+  {
     id: 'non-web-native-runtime',
     test: (c) =>
       /\b(?:ios\s+swiftui|android\s+apk|kernel\s+driver|embedded\s+firmware|unreal\s+engine|unity\s+shader|fpga\s+verilog|bluetooth\s+ble\s+gatt)\b/.test(
@@ -139,6 +174,47 @@ const OUT_OF_LANE_NICHE_RULES: readonly NicheRule[] = [
 ];
 
 const UPGRADE_ROUTE_RULES: readonly UpgradeRouteRule[] = [
+  // ArcPlumb (false-green) — Vacuous source substring tests, fake-pass / circular mocks, skipped tests, masked CI
+  {
+    auditorId: 'false-green',
+    proprietaryName: 'ArcPlumb',
+    test: (c) =>
+      /\bvacuous[- ]?(?:source[- ]?)?substring\b/.test(c) ||
+      /\bvacuous[- ]?audit\b/.test(c) ||
+      /\bnode-scoped-a11y-audit\b/.test(c) ||
+      /\bcross-tab-error-bleed-and-vacuous-audit-regex\b/.test(c) ||
+      /\bfalse-green\b/.test(c) ||
+      /\bcircular\s+mock\b/.test(c),
+    rationale:
+      'Fold into ArcPlumb (false-green): fake-pass, vacuous whole-file substring, or circular-mock test integrity rule.'
+  },
+  // ArcPipeline (github-actions-security) — GitHub Actions CI/CD workflows, checkout persist-credentials, job timeout-minutes
+  {
+    auditorId: 'github-actions-security',
+    proprietaryName: 'ArcPipeline',
+    test: (c) =>
+      /\bci-checkout-timeout\b/.test(c) ||
+      /\bsupply-chain-ci-hardening\b/.test(c) ||
+      /\bpersist-credentials\b/.test(c) ||
+      /\btimeout-minutes\b/.test(c) ||
+      /\b(?:github\s+actions|workflow\s+permissions|unpinned\s+action|ci\s+script\s+injection)\b/.test(
+        c
+      ),
+    rationale:
+      'Fold into ArcPipeline (github-actions-security): GitHub Actions CI/CD workflow hardening rule.'
+  },
+  // ArcThrottle (api-abuse-cors) — Dual-Map rate-limit eviction, IPv6 /64 rate-limit bypass, CORS, IDOR
+  {
+    auditorId: 'api-abuse-cors',
+    proprietaryName: 'ArcThrottle',
+    test: (c) =>
+      /\bdual-map\b.*\brate[- ]?limit/.test(c) ||
+      /\brate[- ]?limit.*\beviction\b/.test(c) ||
+      /\blru\s+eviction\b.*\b429\b/.test(c) ||
+      /\b(?:cors\s+wildcard|missing\s+rate\s+limit|idor)\b/.test(c),
+    rationale:
+      'Fold into ArcThrottle (api-abuse-cors): rate-limiter eviction resilience, abuse protection, or CORS/IDOR guardrail.'
+  },
   // ArcFrame (vibe-code-structural) — React/TS lifecycle, Suspense route policy, browser feature detect, static JSX a11y/motion/clipboard
   {
     auditorId: 'vibe-code-structural',
@@ -154,6 +230,9 @@ const UPGRADE_ROUTE_RULES: readonly UpgradeRouteRule[] = [
       /\bconditional-aria-live-mount\b/.test(c) ||
       /\bjs-smooth-scroll-reduced-motion\b/.test(c) ||
       /\bunchecked-clipboard-copy\b/.test(c) ||
+      /\bprint-portal-afterprint\b/.test(c) ||
+      /\blazy-locale-static-import\b/.test(c) ||
+      /\btouch-mousedown-pointerdown-pairing\b/.test(c) ||
       (/\b(?:useeffect|uselayouteffect|suspense|react\.lazy|hydration|orm\s+n\+1|idempotency)\b/.test(
         c
       ) &&
@@ -161,7 +240,7 @@ const UPGRADE_ROUTE_RULES: readonly UpgradeRouteRule[] = [
     rationale:
       'Fold into ArcFrame (vibe-code-structural): structural React/TypeScript lifecycle, route policy, or browser API resilience rule.'
   },
-  // ArcBuffer (edge-cache-and-resilience) — API error Cache-Control, download error feedback, fetch().json() hygiene
+  // ArcBuffer (edge-cache-and-resilience) — API error Cache-Control, download error feedback, fetch().json() hygiene, PDF %%EOF trailer
   {
     auditorId: 'edge-cache-and-resilience',
     proprietaryName: 'ArcBuffer',
@@ -172,22 +251,28 @@ const UPGRADE_ROUTE_RULES: readonly UpgradeRouteRule[] = [
       /\bcollapsed-download-error-feedback\b/.test(c) ||
       /\bdownload-429\b/.test(c) ||
       /\bfetch-json-unchecked\b/.test(c) ||
+      /\bfetch-json-shape\b/.test(c) ||
+      /\bapi-json-response-validation\b/.test(c) ||
+      /\bcache-key-metadata-completeness\b/.test(c) ||
+      /\bpdf-eof-trailer\b/.test(c) ||
+      /%%eof\b/.test(c) ||
+      /\bbinary-trailer\b/.test(c) ||
       /\bcache-control\b.*\bno-store\b/.test(c) ||
       /\b(?:outbound\s+fetch|abort\s*signal|csv\s+formula|edge\s+cache)\b/.test(c),
     rationale:
-      'Fold into ArcBuffer (edge-cache-and-resilience): HTTP caching, fetch response resilience, or download error-handling hygiene.'
+      'Fold into ArcBuffer (edge-cache-and-resilience): HTTP caching, fetch response resilience, binary trailer validation, or download error-handling hygiene.'
   },
-  // ArcCompass (hash-router-query) — Hash router URL flags, case sensitivity, root location.search bypass
+  // ArcFrame (vibe-code-structural) — Hash router URL flags, case sensitivity, root location.search bypass
   {
-    auditorId: 'hash-router-query',
-    proprietaryName: 'ArcCompass',
+    auditorId: 'vibe-code-structural',
+    proprietaryName: 'ArcFrame',
     test: (c) =>
       /\burl-policy-enforcement\b/.test(c) ||
       /\burl-restriction-flag\b/.test(c) ||
       /\bhash-router\b/.test(c) ||
       (/\blocation\.search\b/.test(c) && /\bhash\b/.test(c)),
     rationale:
-      'Fold into ArcCompass (hash-router-query): SPA hash-router query parameter normalization and pre-hash search handling.'
+      'Fold into ArcFrame (vibe-code-structural): SPA hash-router query parameter normalization and pre-hash search handling.'
   },
   // WeldA11y (a11y) — Persistent aria-live + print chrome, forced-colors + prefers-reduced-motion, WCAG live rules
   {
@@ -251,6 +336,17 @@ const UPGRADE_ROUTE_RULES: readonly UpgradeRouteRule[] = [
     rationale:
       'Fold into ArcConduit (api-framework-security): server framework routing, API error response, or execution safety check.'
   },
+  // WeldConsent (privacy-consent) — Subprocessor disclosure parity, pre-consent trackers, cookie traps
+  {
+    auditorId: 'privacy-consent',
+    proprietaryName: 'WeldConsent',
+    test: (c) =>
+      /\bsubprocessor-disclosure\b/.test(c) ||
+      /\blive-subprocessor-disclosure\b/.test(c) ||
+      /\bsubprocessor\b/.test(c),
+    rationale:
+      'Fold into WeldConsent (privacy-consent): privacy disclosure, subprocessor truth, or consent enforcement check.'
+  },
   // WeldEdge (security-perf) — Live HTTP headers, CSP, HSTS, SRI, cookies, Core Web Vitals
   {
     auditorId: 'security-perf',
@@ -273,16 +369,19 @@ const UPGRADE_ROUTE_RULES: readonly UpgradeRouteRule[] = [
     rationale:
       'Fold into ArcCrucible (injection-and-upload): untrusted input sink, traversal, or upload validation check.'
   },
-  // ArcParse (file-parsing-prototype) — Numeric parsing, Zip-Slip, prototype pollution, XXE, ReDoS
+  // ArcCrucible (injection-and-upload) — Numeric parsing, Zip-Slip, prototype pollution, XXE, ReDoS, Unicode Tags / \p{Nd}
   {
-    auditorId: 'file-parsing-prototype',
-    proprietaryName: 'ArcParse',
+    auditorId: 'injection-and-upload',
+    proprietaryName: 'ArcCrucible',
     test: (c) =>
-      /\b(?:parseint|comma\s+strip|zip-slip|prototype\s+pollution|xxe|redos|catastrophic\s+backtracking)\b/.test(
+      /\bunicode-tag\b/.test(c) ||
+      /unicode\s+tag/.test(c) ||
+      /\\p\{nd\}|\bp-nd-digits\b|non-ascii\s+decimal\s+digits/.test(c) ||
+      /\b(?:parseint|comma\s+strip|zip-slip|prototype\s+pollution|xxe|redos|catastrophic\s+backtracking|backtracking\s+.*regex)\b/.test(
         c
       ),
     rationale:
-      'Fold into ArcParse (file-parsing-prototype): input parser, archive extraction, object-merge, or regex safety check.'
+      'Fold into ArcCrucible (injection-and-upload): input parser, Unicode obfuscation/digit folding, archive extraction, object-merge, or regex safety check.'
   },
   // ArcGovernor (llm-agent-security) — LLM / MCP / RAG / prompt injection / tool calling
   {
@@ -293,16 +392,31 @@ const UPGRADE_ROUTE_RULES: readonly UpgradeRouteRule[] = [
     rationale:
       'Fold into ArcGovernor (llm-agent-security): AI agent, MCP, or LLM safety guardrail.'
   },
-  // WeldInteract (interaction-resilience) — Dead controls, keyboard focus return, history/double-click
+  // WeldMedia (media-export-pipeline) — PDF generation, Unicode glyph preservation, pagination overflow
+  {
+    auditorId: 'media-export-pipeline',
+    proprietaryName: 'WeldMedia',
+    test: (c) =>
+      /\bpdf-unicode-silent-drop\b/.test(c) ||
+      /\bpdf-unbroken-token-page-cap\b/.test(c) ||
+      /\bpdf-encoding-symbol-preservation\b/.test(c) ||
+      /\bpdf-pagination-overflow\b/.test(c),
+    rationale:
+      'Fold into WeldMedia (media-export-pipeline): PDF/document export pipeline integrity rule.'
+  },
+  // WeldInteract (interaction-resilience) — Dead controls, keyboard focus return, history/double-click, WebKit opener focus, dead SVG visuals
   {
     auditorId: 'interaction-resilience',
     proprietaryName: 'WeldInteract',
     test: (c) =>
+      /\bwebkit-modal-opener-focus\b/.test(c) ||
+      /\bdead-visual-manipulative\b/.test(c) ||
+      /\bdirect-tap-visual\b/.test(c) ||
       /\b(?:dead\s+control|cosmetic\s+control|escape\s+focus|popover\s+focus|double-click|keyboard\s+focus)\b/.test(
         c
       ),
     rationale:
-      'Fold into WeldInteract (interaction-resilience): live interactive control or focus-management check.'
+      'Fold into WeldInteract (interaction-resilience): live interactive control, direct-tap, or focus-management check.'
   },
   // ArcVault (secrets) — Hardcoded credentials, env leaks, log secret leakage
   {
@@ -313,52 +427,26 @@ const UPGRADE_ROUTE_RULES: readonly UpgradeRouteRule[] = [
     rationale:
       'Fold into ArcVault (secrets): secret detection and credential-hygiene check.'
   },
-  // ArcLatch (oauth-session-security) — OAuth, PKCE, session cookies, JWT expiration
+  // ArcCipher (auth-crypto) — OAuth, PKCE, session cookies, JWT expiration
   {
-    auditorId: 'oauth-session-security',
-    proprietaryName: 'ArcLatch',
+    auditorId: 'auth-crypto',
+    proprietaryName: 'ArcCipher',
     test: (c) =>
       /\b(?:oauth|pkce|session\s+fixation|session\s+cookie|jwt\s+expir)\b/.test(c),
     rationale:
-      'Fold into ArcLatch (oauth-session-security): OAuth, session, or token lifecycle guardrail.'
-  },
-  // ArcPipeline (github-actions-security) — GitHub Actions CI/CD workflows
-  {
-    auditorId: 'github-actions-security',
-    proprietaryName: 'ArcPipeline',
-    test: (c) =>
-      /\b(?:github\s+actions|workflow\s+permissions|unpinned\s+action|ci\s+script\s+injection)\b/.test(
-        c
-      ),
-    rationale:
-      'Fold into ArcPipeline (github-actions-security): GitHub Actions CI/CD workflow security rule.'
+      'Fold into ArcCipher (auth-crypto): OAuth, session, or token lifecycle guardrail.'
   }
 ];
 
-const PROPRIETARY_NAME_TO_AUDITOR_ID: Readonly<Record<string, string>> = Object.freeze({
-  ...Object.fromEntries(UPGRADE_ROUTE_RULES.map((r) => [r.proprietaryName, r.auditorId])),
-  ArcAuth: 'auth-and-cors',
-  ArcShield: 'auth-and-cors',
-  ArcVault: 'secrets',
-  ArcMirror: 'test-integrity',
-  ArcBastion: 'iac-cloud-security',
-  ArcCage: 'js-sandbox-ssti',
-  ArcCharter: 'launch-readiness',
-  ArcChrome: 'browser-extension-security',
-  ArcDesktop: 'desktop-electron-tauri',
-  ArcHost: 'host-header-dns-rebinding',
-  ArcLegacy: 'web-deprecation-repo',
-  ArcLinefeed: 'cross-os-determinism',
-  ArcPolicy: 'web-policy-hygiene',
-  ArcSandbox: 'test-isolation',
-  ArcSignal: 'cross-window-messaging',
-  ArcSocket: 'websocket-security',
-  ArcTactile: 'input-device-hygiene',
-  WeldConsent: 'privacy-consent',
-  WeldManifest: 'seo-and-discovery',
-  WeldMedia: 'media-and-pdf',
-  WeldPWA: 'pwa-mobile'
-});
+export const PROPRIETARY_NAME_TO_AUDITOR_ID: Readonly<Record<string, string>> = Object.freeze(
+  Object.fromEntries(
+    Object.entries(AUDITOR_PROPRIETARY_REGISTRY).map(([auditorId, meta]) => [meta.name, auditorId])
+  )
+);
+
+export function getUpgradeRouteTargetAuditorIds(): string[] {
+  return [...new Set(UPGRADE_ROUTE_RULES.map((r) => r.auditorId))];
+}
 
 function extractAuditorFromCatalogDescription(description: string): string | undefined {
   const match = /^((?:Arc|Weld)[A-Z][A-Za-z0-9]*)\s+[—-]/.exec(description.trim());

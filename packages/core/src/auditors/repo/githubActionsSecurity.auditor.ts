@@ -9,6 +9,11 @@ const UNTRUSTED_EXPR_RE =
 
 const WRITE_ALL_PERMS_RE = /^\s*permissions\s*:\s*(?:write-all|\{\s*\}\s*#.*write-all)/m;
 const HAS_PERMISSIONS_RE = /^\s*permissions\s*:/m;
+const DEPLOY_OR_PUBLISH_WORKFLOW_RE = /(?:deploy|publish|release|cd)/i;
+const HAS_TIMEOUT_MINUTES_RE = /^\s*timeout-minutes\s*:\s*\d+/m;
+const CHECKOUT_STEP_RE = /^\s*-\s*(?:name\s*:.*\r?\n\s*)?uses\s*:\s*['"]?actions\/checkout@[^\s'"]+/gm;
+const PERSIST_CREDS_FALSE_RE = /\bpersist-credentials\s*:\s*false\b/i;
+const GIT_PUSH_RE = /\bgit\s+push\b/;
 
 function findLineNumber(content: string, index: number): number {
   let line = 1;
@@ -61,7 +66,8 @@ export const auditor: ProdWeldRepoAuditor = {
   bugClasses: [
     'github-actions-unpinned-sha',
     'github-actions-missing-permissions',
-    'github-actions-script-injection'
+    'github-actions-script-injection',
+    'ci-checkout-timeout-and-dockerfile-digest'
   ],
   run(ctx) {
     const findings: AuditFinding[] = [];
@@ -109,8 +115,10 @@ export const auditor: ProdWeldRepoAuditor = {
         });
       }
 
-      // 2. Unpinned third-party `uses:` references
-      const usesRe = /^\s*(?:-\s*)?uses\s*:\s*['"]?([^\s#'"]+)['"]?/gm;
+      // 2. Unpinned third-party `uses:` references (grouped per unique action per workflow file;
+      //    uses horizontal whitespace `[ \t]*` so CRLF `\r\n` never shifts line numbers off by -1)
+      const usesRe = /^[ \t]*(?:-\s*)?uses\s*:\s*['"]?([^\s#'"]+)['"]?/gm;
+      const unpinnedByRef = new Map<string, { firstLine: number; count: number }>();
       let um: RegExpExecArray | null;
       while ((um = usesRe.exec(text)) !== null) {
         const refRaw = um[1]!.trim();
@@ -118,22 +126,32 @@ export const auditor: ProdWeldRepoAuditor = {
         const atIdx = refRaw.lastIndexOf('@');
         const ref = atIdx >= 0 ? refRaw.slice(atIdx + 1) : '';
         if (!SHA_PIN_RE.test(ref)) {
-          const line = findLineNumber(text, um.index);
-          findings.push({
-            id: `gha-unpinned-${file.relPath}-${line}`,
-            auditorId: 'github-actions-security',
-            bugClass: 'github-actions-unpinned-sha',
-            severity: 'P1',
-            title: `Unpinned GitHub Action "${refRaw}" in ${file.relPath}`,
-            detail:
-              'Referencing a GitHub Action by mutable tag (e.g. @v4 or @main) instead of an immutable 40-character commit SHA exposes CI runners to silent tag-hijack supply-chain attacks.',
-            evidence: `uses: ${refRaw} (line ${line})`,
-            filePath: file.relPath,
-            line,
-            recommendation:
-              'Pin third-party GitHub Actions to a full 40-character commit SHA with an inline version comment (e.g. uses: actions/checkout@<40-char-sha> # v4).'
-          });
+          const usesOffset = um[0].indexOf('uses');
+          const line = findLineNumber(text, um.index + (usesOffset >= 0 ? usesOffset : 0));
+          const existing = unpinnedByRef.get(refRaw);
+          if (existing) {
+            existing.count += 1;
+          } else {
+            unpinnedByRef.set(refRaw, { firstLine: line, count: 1 });
+          }
         }
+      }
+      for (const [refRaw, info] of unpinnedByRef.entries()) {
+        const countSuffix = info.count > 1 ? `; ${info.count} occurrences in workflow` : '';
+        findings.push({
+          id: `gha-unpinned-${file.relPath}-${info.firstLine}`,
+          auditorId: 'github-actions-security',
+          bugClass: 'github-actions-unpinned-sha',
+          severity: 'P1',
+          title: `Unpinned GitHub Action "${refRaw}" in ${file.relPath}`,
+          detail:
+            'Referencing a GitHub Action by mutable tag (e.g. @v4 or @main) instead of an immutable 40-character commit SHA exposes CI runners to silent tag-hijack supply-chain attacks.',
+          evidence: `uses: ${refRaw} (line ${info.firstLine}${countSuffix})`,
+          filePath: file.relPath,
+          line: info.firstLine,
+          recommendation:
+            'Pin third-party GitHub Actions to a full 40-character commit SHA with an inline version comment (e.g. uses: actions/checkout@<40-char-sha> # v4).'
+        });
       }
 
       // 3. Untrusted ${{ github.event.* }} / ${{ github.head_ref }} expression injection in run: blocks
@@ -155,6 +173,41 @@ export const auditor: ProdWeldRepoAuditor = {
             line,
             recommendation:
               'Pass the untrusted expression through an explicit `env:` variable (e.g. `UNTRUSTED_VAL: ${{ github.event.pull_request.title }}`) and reference `"$UNTRUSTED_VAL"` quoted in the shell script.'
+          });
+        }
+      }
+
+      // 4. Deploy / publish / release workflow timeout-minutes & checkout persist-credentials hardening (P2)
+      const workflowBase = file.relPath.replace(/\\/g, '/').split('/').pop() ?? file.relPath;
+      const isDeployOrPublish =
+        DEPLOY_OR_PUBLISH_WORKFLOW_RE.test(workflowBase) ||
+        /^\s*(?:contents|packages|id-token)\s*:\s*write\b/m.test(text);
+      if (isDeployOrPublish) {
+        const missingTimeout = !HAS_TIMEOUT_MINUTES_RE.test(text);
+        CHECKOUT_STEP_RE.lastIndex = 0;
+        const checkoutMatch = CHECKOUT_STEP_RE.exec(text);
+        const missingPersistFalse =
+          Boolean(checkoutMatch) &&
+          !GIT_PUSH_RE.test(text) &&
+          !PERSIST_CREDS_FALSE_RE.test(text);
+        if (missingTimeout || missingPersistFalse) {
+          const line = checkoutMatch ? findLineNumber(text, checkoutMatch.index) : 1;
+          const reasons: string[] = [];
+          if (missingTimeout) reasons.push('job omits timeout-minutes');
+          if (missingPersistFalse) reasons.push('actions/checkout omits persist-credentials: false');
+          findings.push({
+            id: `gha-timeout-persist-${file.relPath}-${line}`,
+            auditorId: 'github-actions-security',
+            bugClass: 'ci-checkout-timeout-and-dockerfile-digest',
+            severity: 'P2',
+            title: `Deploy/release workflow hardening gap (${reasons.join('; ')}) in ${file.relPath}`,
+            detail:
+              'Deploy and publish GitHub Actions jobs without explicit timeout-minutes can hang for up to 6 hours burning runner quota, and actions/checkout persists GITHUB_TOKEN in .git/config unless persist-credentials: false is set.',
+            evidence: reasons.join(', '),
+            filePath: file.relPath,
+            line,
+            recommendation:
+              'Add explicit `timeout-minutes: 15` (or 30) on deploy/publish jobs and `with: { persist-credentials: false }` on `actions/checkout` steps that do not run `git push`.'
           });
         }
       }

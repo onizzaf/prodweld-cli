@@ -1,5 +1,6 @@
 import type { AuditDiffReport, AuditFinding, AuditReport } from '../types.js';
 import { summarizeCompliance } from './complianceMap.js';
+import { getPlainAuditorLabel } from './sanitization.js';
 
 interface SuggestionEntry {
   lang: string;
@@ -213,7 +214,7 @@ export function renderPrCommentMarkdown(report: AuditReport, diff?: AuditDiffRep
   const suppressedCount = summary.suppressedCount ?? report.suppressedFindings?.length ?? 0;
   const governanceNotes: string[] = [];
   if (overturnedCount > 0) {
-    governanceNotes.push(`**WeldArbiter Overturned:** ${overturnedCount} FP${overturnedCount === 1 ? '' : 's'} filtered`);
+    governanceNotes.push(`**Auto-Filtered False Positives:** ${overturnedCount} FP${overturnedCount === 1 ? '' : 's'} filtered`);
   }
   if (suppressedCount > 0) {
     governanceNotes.push(`**Governed Suppressions:** ${suppressedCount}`);
@@ -261,17 +262,17 @@ export function renderPrCommentMarkdown(report: AuditReport, diff?: AuditDiffRep
   if (chains.length > 0) {
     const chainRows = [
       ...exploitChains.map((c) => {
-        const badges: string[] = [`\`${c.megaAuditorName}\``];
+        const badges: string[] = [];
         if (c.liveProof?.verified) badges.push(liveConfirmedTag);
         else if (c.confidence) badges.push(`\`${c.confidence}\``);
-        return `| **${c.severity}** | ${c.title} ${badges.join(' ')} | \`${c.targetScope}\` | ${c.findingIds.length} findings |`;
+        const badgeStr = badges.length > 0 ? ` ${badges.join(' ')}` : '';
+        return `| **${c.severity}** | ${c.title}${badgeStr} | \`${c.targetScope}\` | ${c.findingIds.length} findings |`;
       }),
       ...corroboratedChains.map((c) => {
-        const badges: string[] = [`\`${c.megaAuditorName}\``, '`CORROBORATED`'];
-        return `| **${c.severity}** | ${c.title} ${badges.join(' ')} | \`${c.targetScope}\` | ${c.findingIds.length} findings |`;
+        return `| **${c.severity}** | ${c.title} \`CORROBORATED\` | \`${c.targetScope}\` | ${c.findingIds.length} findings |`;
       })
     ];
-    fusionSection = `\n### Forge Fusion v3 — Compound Exploit Chains (${exploitChains.length} active${corroboratedChains.length > 0 ? `, ${corroboratedChains.length} corroborated` : ''})\n| Sev | Risk & Fusion Engine | Target Scope | Evidence |\n| :--- | :--- | :--- | :--- |\n${chainRows.join('\n')}\n`;
+    fusionSection = `\n### Compound Exploit Chains (${exploitChains.length} active${corroboratedChains.length > 0 ? `, ${corroboratedChains.length} corroborated` : ''})\n| Sev | Compound Risk | Target Scope | Evidence |\n| :--- | :--- | :--- | :--- |\n${chainRows.join('\n')}\n`;
   }
 
   const keystones = report.keystoneFixes ?? [];
@@ -292,11 +293,11 @@ export function renderPrCommentMarkdown(report: AuditReport, diff?: AuditDiffRep
     topFindings.length === 0
       ? 'Zero P0/P1/P2 findings detected.'
       : [
-          '| Sev | Bug Class | Title | Location |',
-          '| :--- | :--- | :--- | :--- |',
+          '| Sev | Category | Bug Class | Title | Location |',
+          '| :--- | :--- | :--- | :--- | :--- |',
           ...topFindings.map((f) => {
             const loc = f.filePath ? (f.line ? `${f.filePath}:${f.line}` : f.filePath) : (f.url ?? '-');
-            return `| **${f.severity}** | \`${f.bugClass}\` | ${f.title} | \`${loc}\` |`;
+            return `| **${f.severity}** | ${getPlainAuditorLabel(f.auditorId)} | \`${f.bugClass}\` | ${f.title} | \`${loc}\` |`;
           })
         ].join('\n');
 

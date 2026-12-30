@@ -11,7 +11,7 @@ inputs:
     required: false
     default: ''
   preview-url:
-    description: 'Optional ephemeral Preview URL (Vercel / Cloudflare Pages / Netlify) for Static<->Live Forge Fusion'
+    description: 'Optional ephemeral Preview URL (Vercel / Cloudflare Pages / Netlify) for static + live verification'
     required: false
     default: ''
   preview-bypass-header-name:
@@ -51,7 +51,7 @@ inputs:
     required: false
     default: ''
   post-pr-comment:
-    description: 'Opt-in: post Forge Fusion v3 summary comment on pull requests (no-op if permissions absent)'
+    description: 'Opt-in: post ProdWeld summary comment on pull requests (no-op if permissions absent)'
     required: false
     default: 'false'
   post-review-suggestions:
@@ -141,6 +141,10 @@ runs:
       shell: bash
       env:
         ACTION_ROOT: ${{ steps.resolve-root.outputs.action_root }}
+        TIER: ${{ inputs.tier }}
+        INPUT_URL: ${{ inputs.url }}
+        INPUT_PREVIEW_URL: ${{ inputs.preview-url }}
+        INPUT_DIR: ${{ inputs.dir }}
       run: |
         set -euo pipefail
 
@@ -159,9 +163,13 @@ runs:
           fi
         fi
 
-        if { [ ! -d "$ACTION_ROOT/node_modules/playwright" ] || [ ! -d "$ACTION_ROOT/node_modules/axe-core" ]; } && [ -f "$ACTION_ROOT/package.json" ]; then
-          echo "Installing ProdWeld runtime dependencies (playwright, axe-core)..."
-          (cd "$ACTION_ROOT" && npm ci)
+        if [ "$TIER" = "release" ] && { [ -n "$INPUT_URL" ] || [ -n "$INPUT_PREVIEW_URL" ] || [ -n "$INPUT_DIR" ]; }; then
+          if { [ ! -d "$ACTION_ROOT/node_modules/playwright" ] || [ ! -d "$ACTION_ROOT/node_modules/axe-core" ]; } && [ -f "$ACTION_ROOT/package.json" ]; then
+            echo "Installing ProdWeld runtime dependencies (playwright, axe-core)..."
+            (cd "$ACTION_ROOT" && npm ci)
+          fi
+        else
+          echo "Skipping Playwright/axe-core npm ci for repo-only tier ($TIER)."
         fi
 
         if [ ! -f "$ACTION_ROOT/dist/prodweld.mjs" ]; then
@@ -423,7 +431,7 @@ runs:
               headers,
               body: JSON.stringify({
                 event: "COMMENT",
-                body: "ProdWeld WeldPatch deterministic 1-click fix suggestions:",
+                body: "ProdWeld deterministic 1-click fix suggestions:",
                 comments
               })
             });

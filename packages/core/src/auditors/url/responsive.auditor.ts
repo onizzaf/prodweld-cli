@@ -25,6 +25,18 @@ interface StatefulControlSnapshot {
   hasIcon: boolean;
 }
 
+interface MobileWorkspaceStarvation {
+  stackedChromePx: number;
+  workspaceTopPx: number;
+  workspaceTag: string;
+}
+
+interface MobileDesktopHintHit {
+  text: string;
+  matchedPhrase: string;
+  tag: string;
+}
+
 interface ViewportProbePayload {
   scrollWidth: number;
   innerWidth: number;
@@ -36,6 +48,8 @@ interface ViewportProbePayload {
   initialScrollY?: number;
   hasUrlHash?: boolean;
   statefulControls?: StatefulControlSnapshot[];
+  workspaceFoldStarvation?: MobileWorkspaceStarvation | null;
+  desktopInteractionHints?: MobileDesktopHintHit[];
 }
 
 interface SecondaryTabTouchIssue {
@@ -427,7 +441,161 @@ function buildViewportProbeScript(checkTapTargets: boolean, vpName: string): str
     }
   }
 
-  return { scrollWidth, innerWidth, innerHeight, tinyTargets, svgTinyTargets, collisions, stickyChromeHeight, initialScrollY, hasUrlHash, statefulControls };
+  // 6. Mobile workspace fold starvation & desktop-only interaction hints (390x844 only)
+  let workspaceFoldStarvation = null;
+  const desktopInteractionHints = [];
+  if (vpName === 'mobile') {
+    const mainEl = document.querySelector('main');
+    if (mainEl) {
+      const FOOTER_OR_CONTACT_RE = /\\b(?:contact|newsletter|subscribe|footer|feedback|intake|waitlist|lead|support|inquiry|faq|pricing)\\b/i;
+      const isExcludedSection = (el) => {
+        if (el.closest('footer, [role="contentinfo"], dialog, [role="dialog"], [aria-modal="true"]')) return true;
+        const sec = el.closest('section, article');
+        if (!sec) return false;
+        const attrs = ((sec.id || '') + ' ' + (sec.className || '') + ' ' + (sec.getAttribute('aria-label') || '')).slice(0, 160);
+        if (FOOTER_OR_CONTACT_RE.test(attrs)) return true;
+        const heading = sec.querySelector('h1, h2, h3');
+        if (heading && FOOTER_OR_CONTACT_RE.test((heading.textContent || '').slice(0, 120))) return true;
+        return false;
+      };
+
+      let workspaceEl = null;
+      const CHROME_ANCESTOR_SEL =
+        'header, nav, [role="banner"], [role="navigation"], [role="toolbar"], [role="tablist"], .toolbar, .controls, [data-toolbar]';
+      const wsCandidates = [
+        ...mainEl.querySelectorAll(
+          'canvas, form, textarea, [contenteditable="true"], [role="application"], input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"])'
+        )
+      ];
+      for (const cand of wsCandidates) {
+        if (isExcludedSection(cand)) continue;
+        if (cand.closest(CHROME_ANCESTOR_SEL)) continue;
+        const st = window.getComputedStyle(cand);
+        const r = cand.getBoundingClientRect();
+        if (!isVisible(cand, st, r)) continue;
+        if (cand.tagName === 'CANVAS' && (r.width < 120 || r.height < 80)) continue;
+        if (
+          (cand.getAttribute('contenteditable') === 'true' || cand.getAttribute('role') === 'application') &&
+          (r.width < 120 || r.height < 60)
+        ) {
+          continue;
+        }
+        workspaceEl = cand;
+        break;
+      }
+
+      if (workspaceEl) {
+        const wsRect = workspaceEl.getBoundingClientRect();
+        const wsTop = Math.round(wsRect.top + (window.scrollY || 0));
+        if (wsTop >= 844) {
+          const chromeBands = [];
+          const chromeCandidates = [
+            ...document.querySelectorAll('header, nav, [role="banner"], [role="navigation"], [role="toolbar"], [role="tablist"], .toolbar, .controls, [data-toolbar]'),
+            ...mainEl.querySelectorAll('div, section, fieldset')
+          ];
+          const seenChrome = new Set();
+          for (const el of chromeCandidates) {
+            if (seenChrome.has(el) || el === workspaceEl || el.contains(workspaceEl) || workspaceEl.contains(el)) continue;
+            if (el.closest('footer, dialog, [role="dialog"], [aria-modal="true"]')) continue;
+            const st = window.getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            if (!isVisible(el, st, r)) continue;
+            const absTop = r.top + (window.scrollY || 0);
+            const absBottom = r.bottom + (window.scrollY || 0);
+            if (absBottom > wsTop + 8 || r.height < 16) continue;
+            const isExplicitChrome = el.matches('header, nav, [role="banner"], [role="navigation"], [role="toolbar"], [role="tablist"], .toolbar, .controls, [data-toolbar]');
+            if (!isExplicitChrome) {
+              const interactiveCount = el.querySelectorAll('button, select, [role="tab"], input[type="radio"], input[type="checkbox"]').length;
+              if (interactiveCount < 2) continue;
+              // Skip marketing/editorial hero sections containing long prose paragraphs
+              const proseLen = [...el.querySelectorAll('p')].reduce((acc, p) => acc + (p.textContent || '').trim().length, 0);
+              if (proseLen >= 180) continue;
+              if (el.querySelector('h1')) continue;
+            }
+            seenChrome.add(el);
+            chromeBands.push([Math.max(0, absTop), Math.min(wsTop, absBottom)]);
+          }
+
+          // Merge overlapping vertical chrome intervals so nested header/nav/control wrappers are never double-counted
+          chromeBands.sort((a, b) => a[0] - b[0]);
+          let stackedChromePx = 0;
+          let curStart = -1;
+          let curEnd = -1;
+          for (const band of chromeBands) {
+            if (curStart < 0) {
+              curStart = band[0];
+              curEnd = band[1];
+            } else if (band[0] <= curEnd) {
+              curEnd = Math.max(curEnd, band[1]);
+            } else {
+              stackedChromePx += curEnd - curStart;
+              curStart = band[0];
+              curEnd = band[1];
+            }
+          }
+          if (curStart >= 0) stackedChromePx += curEnd - curStart;
+          stackedChromePx = Math.round(stackedChromePx);
+
+          if (stackedChromePx >= 480) {
+            workspaceFoldStarvation = {
+              stackedChromePx,
+              workspaceTopPx: wsTop,
+              workspaceTag: workspaceEl.tagName.toLowerCase()
+            };
+          }
+        }
+      }
+    }
+
+    const DESKTOP_HINT_RE = /\\b(?:drag\\s+(?:and\\s+drop\\s+)?to\\b|right[- ]click\\b|hover\\s+over\\b|press\\s+(?:ctrl|cmd|⌘)\\s*\\+)/i;
+    const TOUCH_EQUIV_RE = /\\b(?:tap|touch|long[- ]press)\\b/i;
+    const QUOTED_EXCERPT_RE = /(^|[\\s([:])"[^"\\n]{1,120}"|“[^”\\n]{1,120}”|\\x60[^\\x60\\n]{1,120}\\x60/g;
+    const extractTextExcludingCode = (node) => {
+      const clone = node.cloneNode(true);
+      for (const rm of clone.querySelectorAll('code, pre, samp, script, style')) {
+        rm.remove();
+      }
+      return (clone.textContent || '').replace(/\\s+/g, ' ').trim();
+    };
+    const hintCandidates = document.querySelectorAll('p, span, div, small, label, figcaption, button, li, [role="note"], [role="status"]');
+    const seenHintTexts = new Set();
+    for (const el of hintCandidates) {
+      if (desktopInteractionHints.length >= 4) break;
+      if (el.closest('code, pre, kbd, samp, blockquote, q, script, style')) continue;
+      const enclosingArticle = el.closest('article');
+      if (
+        enclosingArticle &&
+        (enclosingArticle.textContent || '').trim().length >= 900 &&
+        enclosingArticle.querySelectorAll('p').length >= 3
+      ) {
+        continue;
+      }
+      const st = window.getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      if (!isVisible(el, st, r)) continue;
+      const hasDirectText = [...el.childNodes].some((n) => n.nodeType === 3 && (n.textContent || '').trim().length > 0);
+      if (!hasDirectText && el.children.length > 0) continue;
+      const text = extractTextExcludingCode(el);
+      if (!text || text.length > 260) continue;
+      const unquotedText = text.replace(QUOTED_EXCERPT_RE, '$1 ');
+      const m = DESKTOP_HINT_RE.exec(unquotedText);
+      if (!m) continue;
+      const block = el.closest('p, label, li, figcaption, [role="note"], [role="status"]') || el;
+      const blockText = extractTextExcludingCode(block);
+      if (blockText.length > 280) continue;
+      if (TOUCH_EQUIV_RE.test(blockText)) continue;
+      const normKey = blockText.toLowerCase();
+      if (seenHintTexts.has(normKey)) continue;
+      seenHintTexts.add(normKey);
+      desktopInteractionHints.push({
+        text: blockText.slice(0, 140),
+        matchedPhrase: m[0],
+        tag: el.tagName.toLowerCase()
+      });
+    }
+  }
+
+  return { scrollWidth, innerWidth, innerHeight, tinyTargets, svgTinyTargets, collisions, stickyChromeHeight, initialScrollY, hasUrlHash, statefulControls, workspaceFoldStarvation, desktopInteractionHints };
 })(${checkTapTargets ? 'true' : 'false'}, ${JSON.stringify(vpName)})`;
 }
 
@@ -627,7 +795,9 @@ export const auditor: ProdWeldUrlAuditor = {
     'initial-load-scroll-hijack',
     'mobile-stateful-control-label-hidden',
     'mobile-keyboard-occludes-primary-cta',
-    'secondary-tab-and-svg-touch-target-floor'
+    'secondary-tab-and-svg-touch-target-floor',
+    'mobile-workspace-fold-starvation',
+    'mobile-desktop-interaction-hint'
   ],
   async run(ctx) {
     const findings: AuditFinding[] = [];
@@ -771,6 +941,45 @@ export const auditor: ProdWeldUrlAuditor = {
               viewport: `${vp.width}x${vp.height}`,
               recommendation:
                 'Collapse or hide secondary sticky/fixed bars on mobile viewports so at least 78% of the screen remains readable content.'
+            });
+          }
+        }
+
+        if (probe.workspaceFoldStarvation) {
+          checksEvaluated++;
+          const ws = probe.workspaceFoldStarvation;
+          findings.push({
+            id: 'responsive-mobile-workspace-fold-starvation',
+            auditorId: 'responsive',
+            bugClass: 'mobile-workspace-fold-starvation',
+            severity: 'P2',
+            title: `Mobile chrome/toolbars (${ws.stackedChromePx}px) push primary <${ws.workspaceTag}> workspace below fold (y=${ws.workspaceTopPx}px)`,
+            detail:
+              `Stacked header/navigation/toolbar/control height (${ws.stackedChromePx}px >= 480px) pushes <main>'s primary interactive <${ws.workspaceTag}> workspace completely below the 390×844 mobile fold (top=${ws.workspaceTopPx}px).`,
+            evidence: `stackedChromePx=${ws.stackedChromePx}px, workspace=<${ws.workspaceTag}> top=${ws.workspaceTopPx}px (>= 844px)`,
+            url: ctx.url,
+            viewport: `${vp.width}x${vp.height}`,
+            recommendation:
+              'Collapse secondary toolbars/settings into a compact drawer or accordion on mobile so the primary interactive workspace appears above the 844px fold.'
+          });
+        }
+
+        if (Array.isArray(probe.desktopInteractionHints) && probe.desktopInteractionHints.length > 0) {
+          checksEvaluated++;
+          for (const [idx, hint] of probe.desktopInteractionHints.entries()) {
+            findings.push({
+              id: `responsive-mobile-desktop-hint-${idx}`,
+              auditorId: 'responsive',
+              bugClass: 'mobile-desktop-interaction-hint',
+              severity: 'P2',
+              title: `Mobile UI helper copy instructs desktop-only action ("${hint.matchedPhrase}")`,
+              detail:
+                'Visible UI hint copy on the 390×844 mobile viewport instructs a desktop-only pointer/keyboard interaction without mentioning a touch equivalent (tap, touch, or long-press).',
+              evidence: `<${hint.tag}> "${hint.text}"`,
+              url: ctx.url,
+              viewport: `${vp.width}x${vp.height}`,
+              recommendation:
+                'Adapt mobile hint copy to include touch interactions (e.g., "Tap or drag to...") or detect coarse pointers via `(pointer: coarse)`.'
             });
           }
         }

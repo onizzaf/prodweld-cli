@@ -38,8 +38,6 @@ export interface AdjudicationOutput {
 
 const TEST_OR_FIXTURE_AUDITORS = new Set([
   'false-green',
-  'test-env-isolation',
-  'auditor-mutation-guard',
   'artifact-sync'
 ]);
 

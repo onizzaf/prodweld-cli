@@ -2,8 +2,8 @@
 
 **Open-core, anti-false-green pre-deploy security, reliability, and compound exploit-chain auditing for modern web and AI-built applications.**
 
-- **Engine:** `53` deterministic auditors (`40` repo + `13` URL) covering `268` bug classes
-- **Auto-Fix & MCP:** `34` deterministic codemods, `6` multi-file `WeldPatch v2` chain-breaker recipes, and a **17-tool local stdio MCP server**
+- **Engine:** `38` deterministic auditors (`25` repo + `13` URL) covering `276` bug classes
+- **Auto-Fix & MCP:** `36` deterministic codemods, `6` multi-file chain-breaker recipes, and an **18-tool local stdio MCP server** (plus slim `3`-tool `--profile agent`)
 - **License:** **MIT** for the full local CLI, core auditors, and local MCP server
 
 ---
@@ -23,7 +23,7 @@ npx prodweld check:release --repo . --url https://your-app.example.com --out out
 
 ---
 
-## 17-Tool Local MCP Server Configuration
+## 18-Tool Local MCP Server Configuration
 
 Connect ProdWeld directly to Claude Code, Cursor, Windsurf, or any stdio MCP client so AI agents run pre-ship security checks before committing:
 
@@ -50,8 +50,8 @@ npx prodweld init-hooks --ide <claude|cursor|windsurf|git> --write
 
 Every published benchmark metric on [prodweld.com](https://prodweld.com) ships with two-sided **95% Wilson confidence intervals**, SPDX-allowlisted manifests, and offline SHA-256 verification:
 
-- **`WeldBench External v2`:** `100` matched pairs (`70` dev-tune / `30` held-out blind) — **100.0% TPR** (95% CI `96.3%–100.0%`), **0.0% FPR** (95% CI `0.0%–3.7%`), **Youden J 1.00**, `0` skipped repos
-- **`WeldCorpus v2`:** `120` SPDX-allowlisted OSS repos (`80` dev-tune / `40` blind holdout)
+- **Synthetic unit regression suite (`WeldBench`):** `132` paired vulnerable/clean synthetic fixture snippets (`91` dev-tune / `41` held-out blind) — **100.0% TPR** (95% CI `97.2%–100.0%`), **0.0% FPR** (95% CI `0.0%–2.8%`), **Youden J 1.00**. This is a deterministic unit regression suite, **not** an external wild-repo accuracy guarantee.
+- **Configured corpus catalog (`WeldCorpus v2` manifest):** `120` SPDX-allowlisted OSS repos (`80` dev-tune / `40` blind holdout), tracked separately from the synthetic unit regression suite above.
 
 Verify the published benchmark scorecard and manifest digest offline:
 
@@ -65,8 +65,8 @@ npx prodweld bench:verify
 
 | Capability | License / Tier |
 | :--- | :--- |
-| Full `prodweld` CLI (`53` auditors, `268` bug classes, SARIF 2.1.0, CycloneDX SBOM, Forge Fusion v4 chains) | **Free & MIT** (`npx prodweld`) |
-| 17-tool local stdio `WeldMCP` server + pre-ship hooks + `WeldBench v2` offline verifier | **Free & MIT** (`npx prodweld mcp`) |
+| Full `prodweld` CLI (`38` auditors, `276` bug classes, SARIF 2.1.0, CycloneDX SBOM, compound exploit chains) | **Free & MIT** (`npx prodweld`) |
+| 18-tool local stdio MCP server (plus `3`-tool `--profile agent`) + pre-ship hooks + `WeldBench v2` offline verifier | **Free & MIT** (`npx prodweld mcp`) |
 | Hosted Cloud Console, GitHub App automated PR loops, continuous Drift Watch & done-for-you hardening sprints | **Proprietary / Paid** ([prodweld.com](https://prodweld.com)) |
 
 ---

@@ -1,4 +1,4 @@
-import { stripJsCommentsPreserveLines } from '../auditors/repo/lexingHelpers.js';
+import { getStrippedCode } from '../auditors/repo/lexingHelpers.js';
 import type {
   DbColumnSchema,
   DbDialect,
@@ -68,7 +68,7 @@ function findLineNumber(text: string, index: number): number {
   return line;
 }
 
-function stripSqlCommentsPreserveLines(sql: string): string {
+export function stripSqlCommentsPreserveLines(sql: string): string {
   let out = '';
   let i = 0;
   const len = sql.length;
@@ -522,7 +522,7 @@ function parseDrizzleTables(
 ): 'postgres' | 'sqlite-d1' | 'mysql' | null {
   const raw = file.readText();
   if (!/(?:pgTable|sqliteTable|mysqlTable|pgSchema)\s*\(/.test(raw)) return null;
-  const text = stripJsCommentsPreserveLines(raw);
+  const text = getStrippedCode(file);
   let detectedDialect: 'postgres' | 'sqlite-d1' | 'mysql' | null = null;
 
   const schemaVarMap = new Map<string, string>();
@@ -620,6 +620,7 @@ function getOrCreateSqlTable(
 
 export function extractDbSchemaGraph(files: readonly RepoFileEntry[]): DbSchemaGraph {
   const tables: Record<string, DbTableSchema> = {};
+  const droppedTables = new Set<string>();
   const securityDefinerFunctions: DbSchemaGraph['securityDefinerFunctions'] = [];
   const viewsWithoutSecurityInvoker: DbSchemaGraph['viewsWithoutSecurityInvoker'] = [];
 
@@ -702,6 +703,8 @@ export function extractDbSchemaGraph(files: readonly RepoFileEntry[]): DbSchemaG
         );
       if (createTableMatch?.[1]) {
         const { schemaName, name } = parseQualifiedSqlName(createTableMatch[1]);
+        const key = makeTableKey(schemaName, name);
+        droppedTables.delete(key);
         const openIdx = createTableMatch[0].length - 1;
         const balanced = extractBalancedParens(s, openIdx);
         const cols = balanced ? parseSqlColumns(balanced.content) : [];
@@ -715,6 +718,17 @@ export function extractDbSchemaGraph(files: readonly RepoFileEntry[]): DbSchemaG
             if (!existingNames.has(col.name)) table.columns.push(col);
           }
         }
+        continue;
+      }
+
+      // 1b. DROP TABLE (chronological schema replay removes obsolete tables)
+      const dropTableMatch =
+        /^DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([A-Za-z0-9_."`[\]]+)/i.exec(s);
+      if (dropTableMatch?.[1]) {
+        const { schemaName, name } = parseQualifiedSqlName(dropTableMatch[1]);
+        const key = makeTableKey(schemaName, name);
+        delete tables[key];
+        droppedTables.add(key);
         continue;
       }
 
@@ -862,8 +876,9 @@ export function extractDbSchemaGraph(files: readonly RepoFileEntry[]): DbSchemaG
         const fullName = schemaName === 'public' ? name : `${schemaName}.${name}`;
         const existingIdx = securityDefinerFunctions.findIndex((fn) => fn.name === fullName);
         if (/\bSECURITY\s+DEFINER\b/i.test(s)) {
+          // PostgreSQL requires empty search_path or pg_temp strictly LAST (pg_temp first is vulnerable to search_path hijacking).
           const hasSafeSearchPath =
-            /\bSET\s+search_path\s*(?:=|\bTO\b)\s*(?:''|""|pg_temp\b|['"]\s*['"]|['"]?(?:pg_catalog\s*,\s*)?pg_temp['"]?)/i.test(
+            /\bSET\s+search_path\s*(?:=|\bTO\b)\s*(?:''|""|['"]\s*['"]|(?:['"]?[a-zA-Z0-9_$]+['"]?\s*,\s*)*['"]?pg_temp['"]?(?!\s*,))/i.test(
               s
             );
           const entry = {
@@ -913,6 +928,35 @@ export function extractDbSchemaGraph(files: readonly RepoFileEntry[]): DbSchemaG
             viewsWithoutSecurityInvoker.splice(existingIdx, 1);
           }
         }
+        continue;
+      }
+
+      // 8. Chronological ALTER VIEW ... SET/RESET (security_invoker = ...)
+      const alterViewSetMatch =
+        /^ALTER\s+VIEW\s+(?:IF\s+EXISTS\s+)?([A-Za-z0-9_."`[\]]+)\s+(SET|RESET)\s*\(([^)]*)\)/i.exec(s);
+      if (alterViewSetMatch?.[1] && alterViewSetMatch[2] && alterViewSetMatch[3]) {
+        const { schemaName, name } = parseQualifiedSqlName(alterViewSetMatch[1]);
+        if (schemaName !== 'private' && !schemaName.startsWith('pg_')) {
+          const verb = alterViewSetMatch[2].toUpperCase();
+          const opts = alterViewSetMatch[3];
+          const fullName = schemaName === 'public' ? name : `${schemaName}.${name}`;
+          const existingIdx = viewsWithoutSecurityInvoker.findIndex((v) => v.name === fullName);
+          if (verb === 'SET' && /\bsecurity_invoker\s*=\s*(?:true|on|1)\b/i.test(opts)) {
+            if (existingIdx >= 0) {
+              viewsWithoutSecurityInvoker.splice(existingIdx, 1);
+            }
+          } else if (
+            (verb === 'SET' && /\bsecurity_invoker\s*=\s*(?:false|off|0)\b/i.test(opts)) ||
+            (verb === 'RESET' && /\bsecurity_invoker\b/i.test(opts))
+          ) {
+            const entry = { name: fullName, filePath: rel, line: stmt.line };
+            if (existingIdx >= 0) {
+              viewsWithoutSecurityInvoker[existingIdx] = entry;
+            } else {
+              viewsWithoutSecurityInvoker.push(entry);
+            }
+          }
+        }
       }
     }
   }
@@ -920,7 +964,7 @@ export function extractDbSchemaGraph(files: readonly RepoFileEntry[]): DbSchemaG
   // Attach Supabase & ORM client usage refs to discovered tables
   for (const file of codeFiles) {
     const rel = file.relPath.replace(/\\/g, '/');
-    const text = stripJsCommentsPreserveLines(file.readText());
+    const text = getStrippedCode(file);
     const usesServiceRoleClient =
       /\bSUPABASE_SERVICE_ROLE_KEY\b|\bcreate(?:ServiceRole|Admin|Service)Client\s*\(/i.test(text);
 
@@ -989,6 +1033,7 @@ export function extractDbSchemaGraph(files: readonly RepoFileEntry[]): DbSchemaG
     tables,
     securityDefinerFunctions,
     viewsWithoutSecurityInvoker: effectiveViews,
+    ...(droppedTables.size > 0 ? { droppedTables: [...droppedTables].sort() } : {}),
     migrationCount: sqlFiles.length
   };
 }

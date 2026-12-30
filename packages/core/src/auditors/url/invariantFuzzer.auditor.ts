@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { parseUrlSafe } from '../../analysis/urlParseSafe.js';
 import {
   buildSameOriginDiffHeaders,
   DIFF_AUTH_LEAK_BUG_CLASS,
@@ -240,14 +241,6 @@ export function buildSeededChaosPlan(seed: string, maxSteps = DEFAULT_MAX_STEPS)
   }
 
   return pool.slice(0, limit);
-}
-
-function parseUrlSafe(raw: string, base?: string): URL | null {
-  try {
-    return base ? new URL(raw, base) : new URL(raw);
-  } catch {
-    return null;
-  }
 }
 
 function normalizeAllowedOrigins(rawList: readonly string[] | undefined): Set<string> {

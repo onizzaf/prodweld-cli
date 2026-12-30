@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import path from 'node:path';
 import { parseRepoDependencies } from '../feeds/osvAdvisoryClient.js';
 import type { RepoFileEntry } from '../types.js';
+import { resolveCliVersion } from '../version.js';
 
 export interface CycloneDxComponent {
   type: 'library';
@@ -49,6 +49,7 @@ export function renderCycloneDxSbom(
     appName?: string;
     appVersion?: string;
     timestamp?: string;
+    toolVersion?: string;
   } = {}
 ): CycloneDxBom {
   const deps = parseRepoDependencies(files);
@@ -90,7 +91,7 @@ export function renderCycloneDxSbom(
     version: 1,
     metadata: {
       timestamp: opts.timestamp ?? new Date().toISOString(),
-      tools: [{ vendor: 'ProdWeld', name: 'ProdWeld WeldSupply SBOM', version: '2.1.0' }],
+      tools: [{ vendor: 'ProdWeld', name: 'ProdWeld WeldSupply SBOM', version: opts.toolVersion ?? resolveCliVersion() }],
       component: {
         type: 'application',
         name: appName,

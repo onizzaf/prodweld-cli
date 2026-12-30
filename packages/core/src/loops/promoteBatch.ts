@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { analyzeAuditorTestCoverage } from '../auditors/repo/falseGreen.auditor.js';
 import { buildRuleCatalog } from '../exchange/catalog.js';
 import {
   classifyGapLane,
@@ -18,6 +19,10 @@ import {
   AUDIT_EXCHANGE_SCHEMA_VERSION,
   type RuleGapProposal
 } from '../exchange/schema.js';
+import {
+  ruleGapProposalToResearchSignal,
+  runResearchSynthesisPipeline
+} from './researchSynthesizer.js';
 import { discoverAuditorEntries } from '../registry/auditorLoader.js';
 import type { ProdWeldAuditor } from '../types.js';
 
@@ -33,6 +38,19 @@ export interface GapPromotionAuditorGroup {
   targetProprietaryName?: string;
   fileTouchList: string[];
   gaps: GapPromotionItemPlan[];
+}
+
+export interface GapPromotionScaffoldArtifact {
+  gapId: string;
+  targetAuditorId: string;
+  targetProprietaryName: string;
+  bugClass: string;
+  promotionReady: boolean;
+  ruleSnippet: string;
+  pairedTestStub: string;
+  ruleSnippetPath?: string;
+  testStubPath?: string;
+  registrationPath?: string;
 }
 
 export interface GapPromotionBatchPlan {
@@ -51,6 +69,7 @@ export interface GapPromotionBatchPlan {
     gap: RuleGapProposal;
     classification: GapLaneClassification;
   }>;
+  scaffolds?: GapPromotionScaffoldArtifact[];
   executionBrief: string;
   planJsonPath?: string;
   planMarkdownPath?: string;
@@ -61,6 +80,8 @@ export interface BuildGapPromotionBatchPlanOptions {
   rootDir?: string;
   outDir?: string;
   includeInLane?: boolean;
+  /** Emit deterministic upgrade-first rule snippets + paired TP/TN test stubs for in-lane-upgrade items (never mints duplicate auditors or touches main). */
+  scaffold?: boolean;
   writeFiles?: boolean;
   auditors?: readonly ProdWeldAuditor[];
   now?: () => string;
@@ -70,6 +91,10 @@ export interface VerifyCloseBatchOptions {
   exchangeDir?: string;
   gapIds?: readonly string[];
   auditors?: readonly ProdWeldAuditor[];
+  /** Require live buildRuleCatalog() registration AND paired negative-fixture (FAIL) + clean-control (PASS) test coverage before closing as implemented. */
+  precisionGate?: boolean;
+  /** Optional test-file overrides keyed by auditorId (primarily for unit testing precisionGate). */
+  testFileContentByAuditorId?: Readonly<Record<string, string>>;
   now?: () => string;
 }
 
@@ -289,6 +314,13 @@ export async function buildGapPromotionBatchPlan(
   const auditorEntries = await discoverAuditorEntries();
   const auditors = options.auditors ?? auditorEntries.map((e) => e.auditor);
   const catalog = await buildRuleCatalog({ exchangeDir, auditors });
+  const auditorTestPathById = new Map<string, string>();
+  for (const entry of auditorEntries) {
+    auditorTestPathById.set(
+      entry.auditor.id,
+      entry.filePath.replace(/\.auditor\.(ts|tsx|js|jsx|mts|mjs)$/i, '.auditor.test.$1')
+    );
+  }
 
   const auditorFileById = new Map<string, string>();
   for (const entry of auditorEntries) {
@@ -399,6 +431,54 @@ export async function buildGapPromotionBatchPlan(
     executionBrief
   };
 
+  if (options.scaffold) {
+    const scaffolds: GapPromotionScaffoldArtifact[] = [];
+    for (const group of groups) {
+      if (group.mode !== 'upgrade' || !group.targetAuditorId) continue;
+      const scaffoldOutDir = path.join(outDir, 'scaffolds', group.targetAuditorId);
+      for (const item of group.gaps) {
+        const signal = ruleGapProposalToResearchSignal(item.gap, {
+          targetAuditorId: group.targetAuditorId,
+          ...(group.targetProprietaryName
+            ? { targetProprietaryName: group.targetProprietaryName }
+            : {})
+        });
+        const bundles = await runResearchSynthesisPipeline({
+          signals: [signal],
+          mode: 'upgrade-first',
+          targetAuditorId: group.targetAuditorId,
+          ...(group.targetProprietaryName
+            ? { targetProprietaryName: group.targetProprietaryName }
+            : {}),
+          writeFiles,
+          outDir: scaffoldOutDir
+        });
+        const bundle = bundles[0];
+        if (!bundle) continue;
+        const baseAuditor = group.targetAuditorId.replace(/-([a-z0-9])/g, (_m, c: string) => c.toUpperCase());
+        const baseBug = bundle.bugClass.replace(/-([a-z0-9])/g, (_m, c: string) => c.toUpperCase());
+        const snippetBase = `${baseAuditor}--${baseBug}`;
+        scaffolds.push({
+          gapId: item.gap.gapId,
+          targetAuditorId: group.targetAuditorId,
+          targetProprietaryName: bundle.proprietaryBrandName,
+          bugClass: bundle.bugClass,
+          promotionReady: bundle.gateResult.promotionReady,
+          ruleSnippet: bundle.ruleSnippet ?? bundle.auditorSource,
+          pairedTestStub: bundle.pairedTestStub ?? bundle.testSource,
+          ...(writeFiles && bundle.gateResult.promotionReady
+            ? {
+                ruleSnippetPath: path.join(scaffoldOutDir, `${snippetBase}.rule-snippet.ts`),
+                testStubPath: path.join(scaffoldOutDir, `${snippetBase}.test-stub.ts`),
+                registrationPath: path.join(scaffoldOutDir, `${snippetBase}.registration.json`)
+              }
+            : {})
+        });
+      }
+    }
+    fullPlan.scaffolds = scaffolds;
+  }
+
   if (writeFiles) {
     const planJsonPath = path.join(outDir, 'batch-plan.json');
     const planMarkdownPath = path.join(outDir, 'BATCH_PROMOTION_PLAN.md');
@@ -428,6 +508,13 @@ export async function verifyAndCloseImplementedGaps(
   const auditorEntries = await discoverAuditorEntries();
   const auditors = options.auditors ?? auditorEntries.map((e) => e.auditor);
   const catalog = await buildRuleCatalog({ exchangeDir, auditors });
+  const auditorTestPathById = new Map<string, string>();
+  for (const entry of auditorEntries) {
+    auditorTestPathById.set(
+      entry.auditor.id,
+      entry.filePath.replace(/\.auditor\.(ts|tsx|js|jsx|mts|mjs)$/i, '.auditor.test.$1')
+    );
+  }
 
   const requestedIds = options.gapIds
     ? [...new Set(options.gapIds.map((id) => id.trim()).filter(Boolean))]
@@ -517,6 +604,44 @@ export async function verifyAndCloseImplementedGaps(
         reason: `No live ArcCore rule catalog entry matches suggestedRuleId="${gap.suggestedRuleId}" or ruleFamily="${gap.ruleFamily}" (nor any alias in rule-aliases.json).`
       });
       continue;
+    }
+
+    if (options.precisionGate) {
+      const targetAuditorId = verified.auditorId;
+      const overrideContent =
+        targetAuditorId && options.testFileContentByAuditorId
+          ? options.testFileContentByAuditorId[targetAuditorId]
+          : undefined;
+      const testPath = targetAuditorId ? auditorTestPathById.get(targetAuditorId) : undefined;
+      const testContent =
+        overrideContent ??
+        (testPath && fs.existsSync(testPath) ? fs.readFileSync(testPath, 'utf8') : undefined);
+
+      if (!testContent) {
+        unverified.push({
+          gapId: gap.gapId,
+          suggestedRuleId: gap.suggestedRuleId,
+          ruleFamily: gap.ruleFamily,
+          reason: `Precision gate failed: paired auditor test file not found for auditor "${targetAuditorId ?? 'unknown'}" (bugClass "${verified.matchedRuleId}").`
+        });
+        continue;
+      }
+
+      const cov = analyzeAuditorTestCoverage(testContent);
+      const referencesRule = testContent.includes(verified.matchedRuleId);
+      if (!cov.hasNegativeDefectAssertion || !cov.hasCleanControlAssertion || !referencesRule) {
+        const missingParts: string[] = [];
+        if (!cov.hasNegativeDefectAssertion) missingParts.push('planted-defect FAIL assertion');
+        if (!cov.hasCleanControlAssertion) missingParts.push('clean-control PASS assertion');
+        if (!referencesRule) missingParts.push(`explicit test reference to "${verified.matchedRuleId}"`);
+        unverified.push({
+          gapId: gap.gapId,
+          suggestedRuleId: gap.suggestedRuleId,
+          ruleFamily: gap.ruleFamily,
+          reason: `Precision gate failed for "${verified.matchedRuleId}": missing ${missingParts.join(', ')} in paired auditor test suite.`
+        });
+        continue;
+      }
     }
 
     gap.status = 'implemented';

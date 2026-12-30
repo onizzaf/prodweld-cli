@@ -1,4 +1,11 @@
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
+import { oauthSessionSecurityChecks } from './checks/oauthSessionSecurityChecks.js';
+import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
+import {
+  findLineNumber,
+  getStrippedCode,
+  stripJsCommentsPreserveLines
+} from './lexingHelpers.js';
 
 const AUDITOR_ID = 'auth-crypto';
 const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
@@ -22,20 +29,98 @@ const STORAGE_TOKEN_RE =
   /\b(?:localStorage|sessionStorage)\.setItem\s*\(\s*['"`]([^'"`]+)['"`]/g;
 const SENSITIVE_STORAGE_KEY_RE =
   /(?:^|[_.\-/])(?:token|jwt|auth|session|access_token|refresh_token|bearer|id_token)(?:$|[_.\-/])|(?:access|refresh|auth|id)Token/i;
+const NON_AUTH_TELEMETRY_STORAGE_KEY_RE =
+  /(?:^|[_.\-/])(?:ab|analytics|telemetry|tracking|visitor|experiment|utm|funnel|perf|metrics)[_.\-/]|[_.\-/](?:timestamp|ts|count|started_at|expires_at|duration)$/i;
+const EXPLICIT_AUTH_TOKEN_KEY_RE = /(?:token|jwt|bearer|auth|credential)/i;
 
 const TIMING_SAFE_RE = /\btimingSafeEqual\b/;
-const SECRET_CMP_LINE_RE = /([^\n;]+?)\s*(?:===|!==)\s*([^\n;]+)/g;
+const SECRET_CMP_OP_RE = /===|!==/g;
 const SECRET_IDENT_RE =
   /\b(?:signature|hmac|digest|webhookSecret|apiKey|secretKey|expectedSig|computedSig|cronSecret|portalToken|sessionToken|csrfToken|authToken|adminToken|accessToken|resetToken|inviteToken|verifyToken|bearerToken|webhookToken|(?:expected|computed|provided|received|actual|stored|valid)(?:Digest|Hmac|Signature|Sig|Secret|Token))\b|process\.env\.[A-Z0-9_]*(?:SECRET|API_KEY|WEBHOOK_SECRET|CRON_SECRET|_TOKEN)\b/;
 const TRIVIAL_LITERAL_RE =
   /^\s*(?:['"`]{2}|null|undefined|true|false|0|'string'|"string"|'object'|"object"|'undefined'|"undefined"|'boolean'|"boolean"|'number'|"number")\s*$/;
 
-function findLineNumber(content: string, index: number): number {
-  let line = 1;
-  for (let i = 0; i < index; i++) {
-    if (content.charCodeAt(i) === 10) line++;
+function extractBoundedEqualityOperands(
+  codeLine: string,
+  opStart: number,
+  opLen: number
+): { lhs: string; rhs: string } {
+  // Walk left from opStart stopping at logical/statement/delimiter boundaries outside balanced parens/brackets
+  let leftIdx = opStart - 1;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let quote: string | null = null;
+  while (leftIdx >= 0) {
+    const ch = codeLine[leftIdx]!;
+    if (quote) {
+      if (ch === quote && codeLine[leftIdx - 1] !== '\\') quote = null;
+      leftIdx--;
+      continue;
+    }
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      quote = ch;
+      leftIdx--;
+      continue;
+    }
+    if (ch === ')') parenDepth++;
+    else if (ch === '(') {
+      if (parenDepth === 0) break;
+      parenDepth--;
+    } else if (ch === ']') bracketDepth++;
+    else if (ch === '[') {
+      if (bracketDepth === 0) break;
+      bracketDepth--;
+    } else if (parenDepth === 0 && bracketDepth === 0) {
+      if (ch === ';' || ch === ',' || ch === '{' || ch === '}' || ch === ':' || (ch === '?' && codeLine[leftIdx + 1] !== '.')) break;
+      if ((ch === '&' && codeLine[leftIdx - 1] === '&') || (ch === '|' && codeLine[leftIdx - 1] === '|')) break;
+      if (ch === '=' && codeLine[leftIdx - 1] !== '=' && codeLine[leftIdx - 1] !== '!' && codeLine[leftIdx - 1] !== '>' && codeLine[leftIdx - 1] !== '<') {
+        break;
+      }
+      if (ch === ' ' && /\b(?:return|if|while|case|const|let|var)\s*$/.test(codeLine.slice(0, leftIdx + 1))) {
+        break;
+      }
+    }
+    leftIdx--;
   }
-  return line;
+  const lhs = codeLine.slice(leftIdx + 1, opStart).trim();
+
+  // Walk right from opStart + opLen stopping at logical/statement/delimiter boundaries outside balanced parens/brackets
+  let rightIdx = opStart + opLen;
+  parenDepth = 0;
+  bracketDepth = 0;
+  quote = null;
+  while (rightIdx < codeLine.length) {
+    const ch = codeLine[rightIdx]!;
+    if (quote) {
+      if (ch === '\\') {
+        rightIdx += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      rightIdx++;
+      continue;
+    }
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      quote = ch;
+      rightIdx++;
+      continue;
+    }
+    if (ch === '(') parenDepth++;
+    else if (ch === ')') {
+      if (parenDepth === 0) break;
+      parenDepth--;
+    } else if (ch === '[') bracketDepth++;
+    else if (ch === ']') {
+      if (bracketDepth === 0) break;
+      bracketDepth--;
+    } else if (parenDepth === 0 && bracketDepth === 0) {
+      if (ch === ';' || ch === ',' || ch === '{' || ch === '}' || ch === ':' || (ch === '?' && codeLine[rightIdx + 1] !== '.')) break;
+      if ((ch === '&' && codeLine[rightIdx + 1] === '&') || (ch === '|' && codeLine[rightIdx + 1] === '|')) break;
+    }
+    rightIdx++;
+  }
+  const rhs = codeLine.slice(opStart + opLen, rightIdx).trim();
+  return { lhs, rhs };
 }
 
 function isCommentLine(content: string, index: number): boolean {
@@ -46,184 +131,6 @@ function isCommentLine(content: string, index: number): boolean {
 
 function hasTypeofPrefix(lhs: string): boolean {
   return /\btypeof\s+/.test(lhs);
-}
-
-function skipQuotedString(expr: string, startIndex: number): number {
-  const quote = expr[startIndex]!;
-  let i = startIndex + 1;
-  while (i < expr.length) {
-    if (expr[i] === '\\' && i + 1 < expr.length) {
-      i += 2;
-      continue;
-    }
-    if (expr[i] === quote) {
-      return i + 1;
-    }
-    i++;
-  }
-  return expr.length;
-}
-
-function findTemplateLiteralEnd(expr: string, startIndex: number): number {
-  let i = startIndex + 1;
-  while (i < expr.length) {
-    const ch = expr[i]!;
-    if (ch === '\\' && i + 1 < expr.length) {
-      i += 2;
-      continue;
-    }
-    if (ch === '`') {
-      return i + 1;
-    }
-    if (ch === '$' && expr[i + 1] === '{') {
-      i += 2;
-      let depth = 1;
-      while (i < expr.length && depth > 0) {
-        const ech = expr[i]!;
-        if (ech === "'" || ech === '"') {
-          i = skipQuotedString(expr, i);
-          continue;
-        }
-        if (ech === '`') {
-          i = findTemplateLiteralEnd(expr, i);
-          continue;
-        }
-        if (ech === '\\' && i + 1 < expr.length) {
-          i += 2;
-          continue;
-        }
-        if (ech === '{') depth++;
-        else if (ech === '}') depth--;
-        i++;
-      }
-      continue;
-    }
-    i++;
-  }
-  return expr.length;
-}
-
-function stripInlineComments(
-  line: string,
-  startInBlockComment: boolean
-): { code: string; inBlockComment: boolean } {
-  let out = '';
-  let i = 0;
-  let inBlock = startInBlockComment;
-
-  while (i < line.length) {
-    if (inBlock) {
-      const end = line.indexOf('*/', i);
-      if (end === -1) {
-        return { code: out, inBlockComment: true };
-      }
-      out += ' ';
-      i = end + 2;
-      inBlock = false;
-      continue;
-    }
-
-    const ch = line[i]!;
-    const next = line[i + 1];
-
-    if (ch === "'" || ch === '"') {
-      const end = skipQuotedString(line, i);
-      out += line.slice(i, end);
-      i = end;
-      continue;
-    }
-
-    if (ch === '`') {
-      const end = findTemplateLiteralEnd(line, i);
-      out += line.slice(i, end);
-      i = end;
-      continue;
-    }
-
-    if (ch === '/' && next === '/') {
-      break;
-    }
-
-    if (ch === '/' && next === '*') {
-      const end = line.indexOf('*/', i + 2);
-      if (end === -1) {
-        return { code: out, inBlockComment: true };
-      }
-      out += ' ';
-      i = end + 2;
-      continue;
-    }
-
-    out += ch;
-    i++;
-  }
-
-  return { code: out, inBlockComment: false };
-}
-
-function stripQuotedStringLiterals(expr: string): string {
-  // Single-pass lexer: blank single/double-quoted literals, and in template literals
-  // blank only static text while preserving ${...} expressions so apostrophes inside
-  // static template text never swallow subsequent interpolations.
-  let out = '';
-  let i = 0;
-
-  while (i < expr.length) {
-    const ch = expr[i]!;
-    if (ch === "'" || ch === '"') {
-      out += ' ';
-      i = skipQuotedString(expr, i);
-      continue;
-    }
-    if (ch === '`') {
-      i++;
-      const exprs: string[] = [];
-      while (i < expr.length) {
-        const tch = expr[i]!;
-        if (tch === '\\' && i + 1 < expr.length) {
-          i += 2;
-          continue;
-        }
-        if (tch === '`') {
-          i++;
-          break;
-        }
-        if (tch === '$' && expr[i + 1] === '{') {
-          i += 2;
-          let depth = 1;
-          const exprStart = i;
-          while (i < expr.length && depth > 0) {
-            const ech = expr[i]!;
-            if (ech === "'" || ech === '"') {
-              i = skipQuotedString(expr, i);
-              continue;
-            }
-            if (ech === '`') {
-              i = findTemplateLiteralEnd(expr, i);
-              continue;
-            }
-            if (ech === '\\' && i + 1 < expr.length) {
-              i += 2;
-              continue;
-            }
-            if (ech === '{') depth++;
-            else if (ech === '}') depth--;
-            i++;
-          }
-          const innerExpr = expr.slice(exprStart, Math.max(exprStart, i - (depth === 0 ? 1 : 0)));
-          exprs.push(stripQuotedStringLiterals(innerExpr));
-          continue;
-        }
-        i++;
-      }
-      out += exprs.length > 0 ? ` ${exprs.join(' ')} ` : ' ';
-      continue;
-    }
-    out += ch;
-    i++;
-  }
-
-  return out;
 }
 
 export const auditor: ProdWeldRepoAuditor = {
@@ -237,9 +144,10 @@ export const auditor: ProdWeldRepoAuditor = {
     'jwt-unverified-decode',
     'weak-password-hashing',
     'client-token-localstorage',
-    'non-constant-time-secret-compare'
+    'non-constant-time-secret-compare',
+    ...oauthSessionSecurityChecks.bugClasses
   ],
-  run(ctx) {
+  async run(ctx) {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
@@ -277,14 +185,22 @@ export const auditor: ProdWeldRepoAuditor = {
         });
       }
 
-      // 2. Weak password hashing (only in password context — never checksums) or plaintext comparison
+      // 2. Weak password hashing (only in password context — never token/checksum helpers) or plaintext comparison
       let weakHashHit: { index: number; evidence: string } | null = null;
       WEAK_HASH_RE.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = WEAK_HASH_RE.exec(text)) !== null) {
         if (isCommentLine(text, m.index)) continue;
-        const winStart = Math.max(0, m.index - 160);
-        const winEnd = Math.min(text.length, m.index + m[0].length + 160);
+        // Scope to the local enclosing function/declaration line(s) rather than bleeding into sibling functions
+        const stmtStart = Math.max(0, text.lastIndexOf('\n', Math.max(0, m.index - 1) - 60));
+        const stmtEnd = Math.min(text.length, text.indexOf('\n', m.index + m[0].length) + 1 || text.length);
+        const localStmt = text.slice(stmtStart, stmtEnd);
+        const isExplicitTokenHash =
+          /\b(?:hashToken|tokenHash|hashApiKey|hashSession|digestToken|createTokenHash)\b/i.test(localStmt) &&
+          !/\b(?:password|passwd|pwd)\b/i.test(localStmt);
+        if (isExplicitTokenHash) continue;
+        const winStart = Math.max(0, m.index - 120);
+        const winEnd = Math.min(text.length, m.index + m[0].length + 120);
         const windowText = text.slice(winStart, winEnd);
         if (PASSWORD_CTX_RE.test(windowText) && !STRONG_KDF_RE.test(windowText)) {
           weakHashHit = { index: m.index, evidence: m[0] };
@@ -319,7 +235,10 @@ export const auditor: ProdWeldRepoAuditor = {
       while ((m = STORAGE_TOKEN_RE.exec(text)) !== null) {
         if (isCommentLine(text, m.index)) continue;
         const storageKey = m[1] ?? '';
-        if (SENSITIVE_STORAGE_KEY_RE.test(storageKey)) {
+        if (
+          SENSITIVE_STORAGE_KEY_RE.test(storageKey) &&
+          !(NON_AUTH_TELEMETRY_STORAGE_KEY_RE.test(storageKey) && !EXPLICIT_AUTH_TOKEN_KEY_RE.test(storageKey))
+        ) {
           findings.push({
             id: `client-token-localstorage-${normPath}`,
             auditorId: AUDITOR_ID,
@@ -342,21 +261,17 @@ export const auditor: ProdWeldRepoAuditor = {
       if (!TIMING_SAFE_RE.test(text)) {
         const hasMagicByteArraySig =
           /\b(?:const|let|var)\s+expectedSig\s*=\s*(?:new\s+Uint8Array\s*\(\s*)?\[\s*(?:0x[0-9a-f]+|\d+)/i.test(text);
-        const lines = text.split('\n');
-        let inBlockComment = false;
+        const strippedLines = getStrippedCode(file, false).split('\n');
         let foundSecretCmp = false;
-        for (let lineIdx = 0; lineIdx < lines.length && !foundSecretCmp; lineIdx++) {
-          const rawLine = lines[lineIdx]!;
-          const stripped = stripInlineComments(rawLine, inBlockComment);
-          inBlockComment = stripped.inBlockComment;
-          const codeLine = stripped.code;
+        for (let lineIdx = 0; lineIdx < strippedLines.length && !foundSecretCmp; lineIdx++) {
+          const codeLine = strippedLines[lineIdx]!;
           if (!codeLine.trim()) continue;
           if (codeLine.trimStart().startsWith('*')) continue;
 
-          SECRET_CMP_LINE_RE.lastIndex = 0;
-          while ((m = SECRET_CMP_LINE_RE.exec(codeLine)) !== null) {
-            const lhs = (m[1] ?? '').trim();
-            const rhs = (m[2] ?? '').trim();
+          SECRET_CMP_OP_RE.lastIndex = 0;
+          while ((m = SECRET_CMP_OP_RE.exec(codeLine)) !== null) {
+            const { lhs, rhs } = extractBoundedEqualityOperands(codeLine, m.index, m[0].length);
+            if (!lhs || !rhs) continue;
             if (hasTypeofPrefix(lhs) || hasTypeofPrefix(rhs)) continue;
             if (TRIVIAL_LITERAL_RE.test(lhs) || TRIVIAL_LITERAL_RE.test(rhs)) continue;
             // Exclude PNG/binary file magic-byte array comparisons (e.g. bytes[i] !== expectedSig[i])
@@ -370,8 +285,8 @@ export const auditor: ProdWeldRepoAuditor = {
             // Exclude boolean negations/empty checks like !sig or sig === ''
             if (/^['"`][^'"`]{0,2}['"`]$/.test(rhs)) continue;
 
-            const lhsCode = stripQuotedStringLiterals(lhs);
-            const rhsCode = stripQuotedStringLiterals(rhs);
+            const lhsCode = stripJsCommentsPreserveLines(lhs, true);
+            const rhsCode = stripJsCommentsPreserveLines(rhs, true);
             const hasSecretMatch = SECRET_IDENT_RE.test(lhsCode) || SECRET_IDENT_RE.test(rhsCode);
             const combinedCode = `${lhsCode} ${rhsCode}`;
 
@@ -400,7 +315,7 @@ export const auditor: ProdWeldRepoAuditor = {
                 title: `Non-constant-time secret/signature comparison in ${normPath}`,
                 detail:
                   'Comparing HMAC signatures, webhook secrets, or API keys with === / !== can leak byte-by-byte timing differences.',
-                evidence: m[0].trim().slice(0, 120),
+                evidence: `${lhs} ${m[0]} ${rhs}`.trim().slice(0, 120),
                 filePath: normPath,
                 line: lineIdx + 1,
                 recommendation:
@@ -415,10 +330,23 @@ export const auditor: ProdWeldRepoAuditor = {
     }
 
     const hasFail = findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
-    return {
-      status: hasFail ? 'FAIL' : 'PASS',
+    const hostOut = {
+      status: (hasFail ? 'FAIL' : 'PASS') as 'FAIL' | 'PASS',
       checksEvaluated: Math.max(checksEvaluated, 1),
       findings
     };
+    const oauthOut = await oauthSessionSecurityChecks.run(ctx);
+    return mergeRepoAuditorOutputs(AUDITOR_ID, [
+      {
+        output: hostOut,
+        bugClasses: [
+          'jwt-unverified-decode',
+          'weak-password-hashing',
+          'client-token-localstorage',
+          'non-constant-time-secret-compare'
+        ]
+      },
+      { output: oauthOut, bugClasses: oauthSessionSecurityChecks.bugClasses }
+    ]);
   }
 };

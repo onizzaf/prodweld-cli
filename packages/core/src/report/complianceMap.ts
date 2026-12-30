@@ -47,6 +47,7 @@ export const COMPLIANCE_MAP: Record<string, ComplianceControl> = {
   'false-green-test': { soc2: 'CC8.1 Change Management' },
   'skipped-test-suite': { soc2: 'CC8.1 Change Management' },
   'masked-ci-failure': { soc2: 'CC8.1 Change Management' },
+  'vacuous-source-substring-test': { soc2: 'CC8.1 Change Management' },
 
   // hygiene
   'xss-sink': { owasp: 'A03:2021 Injection', soc2: 'CC6.6 Boundary Protection', pci: 'PCI Req 6.2.4 XSS Prevention', pciScope: 'direct-only' },
@@ -383,6 +384,7 @@ export const COMPLIANCE_MAP: Record<string, ComplianceControl> = {
   'github-actions-unpinned-sha': { owasp: 'A08:2021 Software and Data Integrity Failures', soc2: 'CC8.1 Change Management' },
   'github-actions-missing-permissions': { owasp: 'A01:2021 Broken Access Control', soc2: 'CC6.1 Logical Access' },
   'github-actions-script-injection': { owasp: 'A03:2021 Injection', soc2: 'CC6.6 Boundary Protection' },
+  'ci-checkout-timeout-and-dockerfile-digest': { owasp: 'A08:2021 Software and Data Integrity Failures', soc2: 'CC8.1 Change Management' },
 
   // Wave B: Vibe-Coded Structural & Modern Framework Pack (ArcFrame)
   'orm-n-plus-one-loop': { soc2: 'CC7.1 System Monitoring', launch: 'Launch / Runtime Database Scalability' },
@@ -426,7 +428,15 @@ export const COMPLIANCE_MAP: Record<string, ComplianceControl> = {
   'agent-toxic-dataflow-chain': { owasp: 'A01:2021 Broken Access Control', soc2: 'CC6.1 Logical Access', gdpr: 'Art. 32 Security of Processing' },
   'agent-llm-tenant-id-confusion': { owasp: 'A01:2021 Broken Access Control', soc2: 'CC6.1 Logical Access', gdpr: 'Art. 32 Security of Processing', pci: 'PCI Req 7.2 Access Control', pciScope: 'direct-only' },
   'python-agent-toxic-dataflow': { owasp: 'A01:2021 Broken Access Control', soc2: 'CC6.1 Logical Access', gdpr: 'Art. 32 Security of Processing' },
-  'python-llm-tenant-id-confusion': { owasp: 'A01:2021 Broken Access Control', soc2: 'CC6.1 Logical Access', gdpr: 'Art. 32 Security of Processing', pci: 'PCI Req 7.2 Access Control', pciScope: 'direct-only' }
+  'python-llm-tenant-id-confusion': { owasp: 'A01:2021 Broken Access Control', soc2: 'CC6.1 Logical Access', gdpr: 'Art. 32 Security of Processing', pci: 'PCI Req 7.2 Access Control', pciScope: 'direct-only' },
+
+  // Wave J.2: Reality-Check Graduated Detectors (6 bug classes -> 274 total)
+  'claim-vs-runtime-subprocessor-contradiction': { owasp: 'A05:2021 Security Misconfiguration', gdpr: 'Art. 13/14 Transparency & Subprocessor Disclosure', privacy: 'Privacy / Subprocessor Claim Honesty', launch: 'Launch / Privacy Claim Integrity' },
+  'stealth-subprocessor-claim-contradiction': { owasp: 'A05:2021 Security Misconfiguration', gdpr: 'Art. 13/14 Transparency & Subprocessor Disclosure', privacy: 'Privacy / Subprocessor Claim Honesty', launch: 'Launch / Privacy Claim Integrity' },
+  'mobile-workspace-fold-starvation': { wcag: 'WCAG 2.2 AA 1.4.10 Reflow', launch: 'Launch / Mobile Workspace Usability' },
+  'mobile-desktop-interaction-hint': { wcag: 'WCAG 2.2 AA 2.5.1 Pointer Gestures', launch: 'Launch / Mobile Touch UX' },
+  'locale-toggle-header-desync': { wcag: 'WCAG 2.2 AA 3.1.1 Language of Page', launch: 'Launch / Internationalization Parity' },
+  'primary-cta-aborted-or-failed-post': { soc2: 'CC7.1 System Monitoring', launch: 'Launch / Primary CTA & API Reliability' }
 };
 
 export function getComplianceMapping(bugClass: string): ComplianceControl {

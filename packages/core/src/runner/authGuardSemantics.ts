@@ -6,6 +6,7 @@
 import {
   extractDelimitedWindow,
   findLineNumber,
+  getStrippedCode,
   stripJsCommentsPreserveLines
 } from '../auditors/repo/lexingHelpers.js';
 import type {
@@ -129,17 +130,23 @@ function detectStubInFunction(
   }
 
   // 2. Non-timing-safe HMAC / signature comparison (`===` or `==` on digest/signature/hmac)
+  const codeNoStrings = meaningfulCode
+    .replace(/`(?:\\[\s\S]|[^`\\])*`/g, '""')
+    .replace(/"(?:\\.|[^"\\])*"/g, '""')
+    .replace(/'(?:\\.|[^'\\])*'/g, "''");
   if (
     claimedRole === 'webhook-verifier' ||
-    /\b(?:createHmac|hmac|signature|digest)\b/i.test(meaningfulCode)
+    /\b(?:createHmac|hmac|signature|digest)\b/i.test(codeNoStrings)
   ) {
-    const hasHmac = /\b(?:createHmac|hmac|digest|signature|expectedSig)\b/i.test(meaningfulCode);
-    const hasTimingSafe = /\b(?:timingSafeEqual|crypto\.subtle\.verify|constructEvent|Webhook\.verify)\b/.test(
-      meaningfulCode
+    const hasHmac = /\b(?:createHmac|hmac|digest|signature|expectedSig)\b/i.test(codeNoStrings);
+    const hasTimingSafe = /\b(?:timingSafeEqual|crypto\.subtle\.verify|crypto\.verify|constructEvent|Webhook\.verify)\b/.test(
+      codeNoStrings
     );
-    const usesNaiveEq = /(?<![!=])===?(?!=)/.test(meaningfulCode) &&
-      /\b(?:sig|signature|hmac|digest|expected|computed|header)\b/i.test(meaningfulCode);
-    if (hasHmac && !hasTimingSafe && usesNaiveEq) {
+    const hasDirectSigCompare =
+      /\b(?:sig|signature|hmac|digest|expectedSig|expectedHmac|computedSig|computedHmac|headerSig)\w*\s*(?<![!=])===?(?!=)\s*(?!""|''|null\b|undefined\b|true\b|false\b)[A-Za-z_$]|\b[A-Za-z_$]\w*\s*(?<![!=])===?(?!=)\s*(?:sig|signature|hmac|digest|expectedSig|expectedHmac|computedSig|computedHmac|headerSig)\w*\b|\b(?:expected|computed)\w*\s*(?<![!=])===?(?!=)\s*(?!""|''|null\b|undefined\b|true\b|false\b)[A-Za-z_$]\w*(?:sig|signature|hmac|digest|header)/i.test(
+        codeNoStrings
+      );
+    if (hasHmac && !hasTimingSafe && hasDirectSigCompare) {
       return {
         filePath,
         fnName,
@@ -237,7 +244,8 @@ function detectStubInFunction(
  * `non-timing-safe-hmac`, `todo-unimplemented`).
  */
 export function analyzeAuthGuardsAndStubs(
-  files: readonly RepoFileEntry[]
+  files: readonly RepoFileEntry[],
+  preclassifiedCodeFiles?: ReadonlyArray<{ rel: string; text: string; stripped: string }>
 ): AuthGuardAnalysisResult {
   const stubs: SecurityTheaterStubEntry[] = [];
   const stubKeys = new Set<string>();
@@ -250,14 +258,22 @@ export function analyzeAuthGuardsAndStubs(
     stubs.push(entry);
   };
 
-  for (const file of files) {
-    const rel = normalizePosixPath(file.relPath);
-    if (TEST_OR_AUDITOR_RE.test(rel)) continue;
-    if (!CODE_EXT_RE.test(rel)) continue;
-    const text = file.readText();
-    if (!text) continue;
+  const scanEntries: ReadonlyArray<{ rel: string; text: string; stripped: string }> =
+    preclassifiedCodeFiles ??
+    (() => {
+      const out: Array<{ rel: string; text: string; stripped: string }> = [];
+      for (const file of files) {
+        const rel = normalizePosixPath(file.relPath);
+        if (TEST_OR_AUDITOR_RE.test(rel)) continue;
+        if (!CODE_EXT_RE.test(rel)) continue;
+        const text = file.readText();
+        if (!text) continue;
+        out.push({ rel, text, stripped: getStrippedCode(file) });
+      }
+      return out;
+    })();
 
-    const stripped = stripJsCommentsPreserveLines(text);
+  for (const { rel, text, stripped } of scanEntries) {
 
     // 1. Named function declarations: `[export] [async] function name(params) { ... }`
     const fnDeclRe =

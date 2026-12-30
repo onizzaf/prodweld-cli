@@ -49,6 +49,8 @@ const IGNORED_PATH_RE =
   /(?:^|\/)(?:node_modules|\.git|dist|out|build|coverage|\.next|\.svelte-kit|\.astro|\.nuxt|\.output|\.vercel|\.wrangler|\.turbo|\.cache|fixtures?|__tests__|__mocks__|tests?|e2e|stories|\.storybook|vendor|third_party|__generated__)\/|\.(?:test|spec|stor(?:y|ies)|generated|min|bundle)\.[a-z0-9]+$|\.d\.ts$/i;
 
 const IN_LANE_APP_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|py|svelte|astro|vue|html?)$/i;
+const IN_LANE_EDGE_CONFIG_RE =
+  /(?:^|\/)(?:_headers|_redirects|robots\.txt|llms\.txt|wrangler\.(?:toml|jsonc?)|vercel\.json|netlify\.toml)$/i;
 const UNIVERSAL_SCHEMA_IAC_EXT_RE = /\.(?:sql|tf|tfvars|graphql|gql|prisma)$/i;
 
 const OUT_OF_LANE_EXT_MAP: Readonly<Record<string, string>> = {
@@ -102,6 +104,7 @@ export function classifyScopeCoverage(input: ClassifyScopeCoverageInput): ScopeC
   }
 
   let inLaneAppCount = 0;
+  let inLaneEdgeConfigCount = 0;
   let universalSchemaIacCount = 0;
   let outOfLaneCount = 0;
   const langCounts = new Map<string, number>();
@@ -112,6 +115,10 @@ export function classifyScopeCoverage(input: ClassifyScopeCoverageInput): ScopeC
 
     if (IN_LANE_APP_EXT_RE.test(norm)) {
       inLaneAppCount += 1;
+      continue;
+    }
+    if (IN_LANE_EDGE_CONFIG_RE.test(norm)) {
+      inLaneEdgeConfigCount += 1;
       continue;
     }
     if (UNIVERSAL_SCHEMA_IAC_EXT_RE.test(norm)) {
@@ -127,7 +134,15 @@ export function classifyScopeCoverage(input: ClassifyScopeCoverageInput): ScopeC
     }
   }
 
-  const totalAppFiles = inLaneAppCount + outOfLaneCount;
+  // Web/edge config-only repos (_headers, robots.txt, llms.txt, wrangler/vercel/netlify configs)
+  // count as in-lane ONLY when no out-of-lane app source files are present (so Go/Rust repos stay PARTIAL_STACK_OUT_OF_LANE
+  // and truly empty / README-only directories still fail closed as UNVERIFIED EMPTY SURFACE).
+  const effectiveInLaneCount =
+    outOfLaneCount === 0 && inLaneAppCount === 0 && inLaneEdgeConfigCount > 0
+      ? inLaneEdgeConfigCount
+      : inLaneAppCount;
+
+  const totalAppFiles = effectiveInLaneCount + outOfLaneCount;
   const outOfLaneRatio = totalAppFiles > 0 ? Math.round((outOfLaneCount / totalAppFiles) * 1000) / 1000 : 0;
   const outOfLaneLanguages: ScopeLanguageBreakdown[] = [...langCounts.entries()]
     .map(([language, fileCount]) => ({ language, fileCount }))
@@ -140,13 +155,13 @@ export function classifyScopeCoverage(input: ClassifyScopeCoverageInput): ScopeC
 
   if (
     input.hasRepoPath &&
-    ((outOfLaneCount >= 3 && outOfLaneRatio > 0.6) || (inLaneAppCount === 0 && outOfLaneCount >= 1))
+    ((outOfLaneCount >= 3 && outOfLaneRatio > 0.6) || (effectiveInLaneCount === 0 && outOfLaneCount >= 1))
   ) {
     return {
       tier: 'PARTIAL_STACK_OUT_OF_LANE',
       badgeScopeLabel: 'Partial Stack · Universal Only',
       badgeEligibleByScope: false,
-      inLaneAppFileCount: inLaneAppCount,
+      inLaneAppFileCount: effectiveInLaneCount,
       universalSchemaIacFileCount: universalSchemaIacCount,
       outOfLaneAppFileCount: outOfLaneCount,
       outOfLaneRatio,
@@ -166,13 +181,48 @@ export function classifyScopeCoverage(input: ClassifyScopeCoverageInput): ScopeC
       tier: 'HYBRID_IN_LANE_WITH_NOTE',
       badgeScopeLabel: 'Full-Stack Verified (In-Lane)',
       badgeEligibleByScope: true,
-      inLaneAppFileCount: inLaneAppCount,
+      inLaneAppFileCount: effectiveInLaneCount,
       universalSchemaIacFileCount: universalSchemaIacCount,
       outOfLaneAppFileCount: outOfLaneCount,
       outOfLaneRatio,
       outOfLaneLanguages,
       bannerTitle: 'HYBRID STACK COVERAGE (In-Lane Web/AI Audited in Full + Universal Checks on Companion Code)',
-      disclosureNote: `In-lane web/AI stack audited in full (${inLaneAppCount} source files); ${outOfLaneCount} out-of-lane ${langSummary} files covered by Universal Checks only (Secrets, Supply Chain, IaC, CI).`
+      disclosureNote: `In-lane web/AI stack audited in full (${effectiveInLaneCount} source files); ${outOfLaneCount} out-of-lane ${langSummary} files covered by Universal Checks only (Secrets, Supply Chain, IaC, CI).`
+    };
+  }
+
+  if (
+    input.hasRepoPath &&
+    effectiveInLaneCount === 0 &&
+    universalSchemaIacCount === 0 &&
+    outOfLaneCount === 0
+  ) {
+    if (input.hasUrl || input.hasStaticDir || input.isCloudEdge) {
+      return {
+        tier: 'EDGE_URL_ONLY',
+        badgeScopeLabel: 'Edge Verified',
+        badgeEligibleByScope: true,
+        inLaneAppFileCount: 0,
+        universalSchemaIacFileCount: 0,
+        outOfLaneAppFileCount: 0,
+        outOfLaneRatio: 0,
+        outOfLaneLanguages: [],
+        disclosureNote:
+          'Live Edge / URL or static surface was verified, but the configured repository contained 0 supported source, schema, or IaC files.'
+      };
+    }
+    return {
+      tier: 'PARTIAL_STACK_OUT_OF_LANE',
+      badgeScopeLabel: 'Partial Stack · Universal Only',
+      badgeEligibleByScope: false,
+      inLaneAppFileCount: 0,
+      universalSchemaIacFileCount: 0,
+      outOfLaneAppFileCount: 0,
+      outOfLaneRatio: 0,
+      outOfLaneLanguages: [],
+      bannerTitle: 'UNVERIFIED EMPTY SURFACE (0 Supported Source Files Found)',
+      disclosureNote:
+        'Zero supported application, schema, or IaC files were found in the target repository. Verified Clean badge is withheld.'
     };
   }
 
@@ -180,7 +230,7 @@ export function classifyScopeCoverage(input: ClassifyScopeCoverageInput): ScopeC
     tier: 'FULL_IN_LANE',
     badgeScopeLabel: 'Full-Stack Verified',
     badgeEligibleByScope: true,
-    inLaneAppFileCount: inLaneAppCount,
+    inLaneAppFileCount: effectiveInLaneCount,
     universalSchemaIacFileCount: universalSchemaIacCount,
     outOfLaneAppFileCount: outOfLaneCount,
     outOfLaneRatio,

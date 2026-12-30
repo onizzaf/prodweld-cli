@@ -19,7 +19,7 @@ function resolveTemplatesDir(): string {
 }
 
 const FILE_MAPPINGS: Array<{ template: string; destRel: string }> = [
-  { template: 'prodweld.config.ts', destRel: 'prodweld.config.ts' },
+  { template: 'prodweld.config.json', destRel: 'prodweld.config.json' },
   { template: 'prodweld-ci.yml', destRel: '.github/workflows/prodweld-ci.yml' },
   { template: 'prodweld-watch.yml', destRel: '.github/workflows/prodweld-watch.yml' },
   { template: 'AUDIT_BLIND_SPOT_LEDGER.md', destRel: 'docs/AUDIT_BLIND_SPOT_LEDGER.md' },
@@ -33,6 +33,7 @@ export interface HandoffVars {
   afterGrade?: string;
   p0Fixed?: string | number;
   p1Fixed?: string | number;
+  regressions?: string | number;
   /** Optional: vendor standalone dist/prodweld.mjs into <target>/.prodweld/prodweld.mjs when available. */
   vendorCli?: boolean;
 }
@@ -63,7 +64,8 @@ export function installClientKit(targetRepoPath: string, vars: HandoffVars = {})
     '{{AFTER_SCORE}}': String(vars.afterScore ?? 'Pending finalize'),
     '{{AFTER_GRADE}}': String(vars.afterGrade ?? 'N/A'),
     '{{P0_FIXED}}': String(vars.p0Fixed ?? 0),
-    '{{P1_FIXED}}': String(vars.p1Fixed ?? 0)
+    '{{P1_FIXED}}': String(vars.p1Fixed ?? 0),
+    '{{REGRESSIONS}}': String(vars.regressions ?? 0)
   };
 
   for (const mapping of FILE_MAPPINGS) {

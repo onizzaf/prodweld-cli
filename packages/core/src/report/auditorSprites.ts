@@ -1,6 +1,7 @@
 import {
   getAuditorProprietaryMeta,
-  getSubsystemProprietaryMeta
+  getSubsystemProprietaryMeta,
+  resolveCanonicalAuditorId
 } from './sanitization.js';
 import {
   ALL_WELD_FAULT_KEYS,
@@ -268,31 +269,12 @@ const BESPOKE_AUDITOR_GLYPHS: Record<string, { scope: 'repo' | 'url'; glyphs: re
       sparkDot(15.5, 14, 1)
     ]
   },
-  'billing-webhook-replay': {
-    scope: 'repo',
-    glyphs: [
-      strokePath('M7.5 10a5 5 0 0 1 8.6-2.5L17.5 9'),
-      strokePath('M16.5 14a5 5 0 0 1-8.6 2.5L6.5 15'),
-      strokePoly('polyline', '17.5,6.5 17.5,9 15,9'),
-      strokePoly('polyline', '6.5,17.5 6.5,15 9,15'),
-      sparkDot(12, 12, 1.5)
-    ]
-  },
   'auth-crypto': {
     scope: 'repo',
     glyphs: [
       strokePoly('polygon', '12,5.5 17.5,12 12,18.5 6.5,12'),
       strokeLine(9.5, 12, 14.5, 12, 1.2),
       sparkPoly('12,8.5 14.8,12 12,15.5 9.2,12', 'polygon')
-    ]
-  },
-  'oauth-session-security': {
-    scope: 'repo',
-    glyphs: [
-      strokeCircle(9.5, 12, 3),
-      strokePath('M12.5 12h6v2.8'),
-      strokeLine(16, 12, 16, 14.2),
-      sparkDot(9.5, 12, 1.2)
     ]
   },
   'api-abuse-cors': {
@@ -310,16 +292,6 @@ const BESPOKE_AUDITOR_GLYPHS: Record<string, { scope: 'repo' | 'url'; glyphs: re
       strokePoly('polyline', '6.5,9.5 10,9.5 11.5,12 10,14.5 6.5,14.5'),
       strokePoly('polyline', '17.5,9.5 14,9.5 12.5,12 14,14.5 17.5,14.5'),
       sparkLine(10.2, 12, 13.8, 12, 1.8)
-    ]
-  },
-  'graphql-trpc-security': {
-    scope: 'repo',
-    glyphs: [
-      strokePoly('polygon', '12,5.8 17.4,8.9 17.4,15.1 12,18.2 6.6,15.1 6.6,8.9'),
-      strokePoly('polygon', '12,7.8 16,14.6 8,14.6', 1.2),
-      sparkDot(12, 5.8, 1.2),
-      sparkDot(17.4, 15.1, 1.2),
-      sparkDot(6.6, 15.1, 1.2)
     ]
   },
   'injection-and-upload': {
@@ -375,14 +347,6 @@ const BESPOKE_AUDITOR_GLYPHS: Record<string, { scope: 'repo' | 'url'; glyphs: re
       sparkDot(12, 11.8, 1.5)
     ]
   },
-  'supply-chain-hygiene': {
-    scope: 'repo',
-    glyphs: [
-      strokePath('M10 14l-1.6 1.6a2.3 2.3 0 0 1-3.2-3.2L7.4 10.2a2.3 2.3 0 0 1 3.2 0'),
-      strokePath('M14 10l1.6-1.6a2.3 2.3 0 0 1 3.2 3.2l-2.2 2.2a2.3 2.3 0 0 1-3.2 0'),
-      sparkLine(9.5, 14.5, 14.5, 9.5, 1.6)
-    ]
-  },
   semgrep: {
     scope: 'repo',
     glyphs: [
@@ -420,58 +384,6 @@ const BESPOKE_AUDITOR_GLYPHS: Record<string, { scope: 'repo' | 'url'; glyphs: re
       sparkLine(8.2, 13.8, 15.8, 13.8, 1.5)
     ]
   },
-  'deprecated-permissions-policy': {
-    scope: 'repo',
-    glyphs: [
-      strokePoly('polygon', '12,5.5 17.5,7.8 16.5,14.2 12,18.2 7.5,14.2 6.5,7.8'),
-      strokeLine(9.2, 10.2, 14.8, 10.2, 1.2),
-      strokeLine(9.2, 13.2, 12.8, 13.2, 1.2),
-      sparkDot(14.5, 13.2, 1.2)
-    ]
-  },
-  'crlf-hash-drift': {
-    scope: 'repo',
-    glyphs: [
-      strokeLine(6.5, 8.5, 14.5, 8.5),
-      strokeLine(6.5, 12, 12.5, 12),
-      strokeLine(6.5, 15.5, 14.5, 15.5),
-      sparkPath('M17.2 7.5v7.5l-2-2', 1.5)
-    ]
-  },
-  'test-env-isolation': {
-    scope: 'repo',
-    glyphs: [
-      strokeRect(6.5, 6.5, 11, 11, 1.5),
-      strokeRect(9.5, 9.5, 5, 5, 0.8, 1.2),
-      sparkDot(12, 12, 1.1),
-      sparkLine(12, 6.5, 12, 8.6, 1.2)
-    ]
-  },
-  'hash-router-query': {
-    scope: 'repo',
-    glyphs: [
-      strokeCircle(12, 12, 5.8),
-      strokePoly('polygon', '12,7.8 13.8,12 12,16.2 10.2,12', 1.2),
-      sparkPoly('12,7.8 13.8,12 10.2,12', 'polygon')
-    ]
-  },
-  'disabled-button-a11y': {
-    scope: 'repo',
-    glyphs: [
-      strokeRect(6, 9, 12, 6, 2.5),
-      strokeLine(9, 12, 13.5, 12, 1.3),
-      sparkLine(7.5, 16.5, 16.5, 7.5, 1.5)
-    ]
-  },
-  'auditor-mutation-guard': {
-    scope: 'repo',
-    glyphs: [
-      strokeLine(12, 5.8, 12, 18.2, 1.2),
-      strokePoly('polygon', '6.5,8.5 10.5,12 6.5,15.5'),
-      strokePoly('polygon', '17.5,8.5 13.5,12 17.5,15.5'),
-      sparkDot(12, 12, 1.4)
-    ]
-  },
   'deprecated-web-features': {
     scope: 'repo',
     glyphs: [
@@ -498,15 +410,6 @@ const BESPOKE_AUDITOR_GLYPHS: Record<string, { scope: 'repo' | 'url'; glyphs: re
       sparkPoly('12,8.4 14.2,10.6 12,12.8 9.8,10.6', 'polygon')
     ]
   },
-  'postmessage-origin': {
-    scope: 'repo',
-    glyphs: [
-      strokeRect(5.8, 7, 6.8, 6.4, 1),
-      strokeRect(11.4, 10.6, 6.8, 6.4, 1),
-      sparkLine(8.6, 10.2, 15.2, 13.8, 1.5),
-      sparkDot(15.2, 13.8, 1.2)
-    ]
-  },
   'websocket-security': {
     scope: 'repo',
     glyphs: [
@@ -524,13 +427,6 @@ const BESPOKE_AUDITOR_GLYPHS: Record<string, { scope: 'repo' | 'url'; glyphs: re
       strokeRect(6.2, 10.6, 11.6, 2.8, 0.9, 1.3),
       strokeRect(6.2, 14.8, 8.2, 2.8, 0.9, 1.3),
       sparkDot(16.6, 16.2, 1.6)
-    ]
-  },
-  'iac-cloud-exposure': {
-    scope: 'repo',
-    glyphs: [
-      strokePoly('polyline', '6.5,7 9,7 9,9 11,9 11,7 13,7 13,9 15,9 15,7 17.5,7 17.5,17.5 6.5,17.5 6.5,7'),
-      sparkRect(10.8, 12.2, 2.4, 5.3, 0.6)
     ]
   },
 
@@ -636,14 +532,6 @@ const BESPOKE_AUDITOR_GLYPHS: Record<string, { scope: 'repo' | 'url'; glyphs: re
       strokeLine(6.2, 10, 17.8, 10, 1.0)
     ]
   },
-  'file-parsing-prototype': {
-    scope: 'repo',
-    glyphs: [
-      strokePath('M8 7.5L5.8 12 8 16.5M16 7.5L18.2 12 16 16.5', 1.4),
-      strokeLine(10.5, 16, 13.5, 8, 1.3),
-      sparkDot(12, 12, 1.3)
-    ]
-  },
   'browser-extension-security': {
     scope: 'repo',
     glyphs: [
@@ -665,24 +553,6 @@ const BESPOKE_AUDITOR_GLYPHS: Record<string, { scope: 'repo' | 'url'; glyphs: re
       strokePoly('polygon', '12,6.2 17.4,8.6 16.6,14.6 12,18 7.4,14.6 6.6,8.6'),
       sparkLine(9.5, 12.2, 11.4, 14.1, 1.5),
       sparkLine(11.4, 14.1, 14.8, 10.2, 1.5)
-    ]
-  },
-  'js-sandbox-template': {
-    scope: 'repo',
-    glyphs: [
-      strokeRect(6.6, 6.8, 10.8, 10.4, 1.2, 1.4),
-      strokeLine(9.8, 6.8, 9.8, 17.2, 1.2),
-      strokeLine(14.2, 6.8, 14.2, 17.2, 1.2),
-      sparkDot(12, 12, 1.5)
-    ]
-  },
-  'host-header-rebinding': {
-    scope: 'repo',
-    glyphs: [
-      strokeCircle(12, 12, 5.4, 1.3),
-      strokeLine(6.6, 12, 17.4, 12, 1.1),
-      strokePath('M12 6.6c2.2 1.8 2.2 9 0 10.8', 1.2),
-      sparkPoly('14.2,7.2 17.8,7.2 16,10.2')
     ]
   },
   'github-actions-security': {
@@ -826,8 +696,9 @@ function buildProceduralAuditorSprite(
 }
 
 export function getAuditorSprite(auditorId: string, scope?: 'repo' | 'url'): SpriteSpec {
-  const bespoke = Object.hasOwn(BESPOKE_AUDITOR_GLYPHS, auditorId)
-    ? BESPOKE_AUDITOR_GLYPHS[auditorId]
+  const canonicalId = resolveCanonicalAuditorId(auditorId);
+  const bespoke = Object.hasOwn(BESPOKE_AUDITOR_GLYPHS, canonicalId)
+    ? BESPOKE_AUDITOR_GLYPHS[canonicalId]
     : undefined;
   if (bespoke) {
     const meta = getAuditorProprietaryMeta(auditorId);

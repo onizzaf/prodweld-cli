@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Browser } from 'playwright';
 import { discoverAuditors } from '../registry/auditorLoader.js';
+import { runWithAstCache } from '../analysis/astHelper.js';
 import type { AiCrawlerMatrixReport } from '../analysis/aiCrawlerMatrix.js';
 import {
   buildEdgeAndStackFingerprint,
@@ -25,6 +26,10 @@ import {
   extractInlineSuppressions,
   loadSuppressionsFile
 } from './suppressions.js';
+import {
+  applyRepoLocalAdaptiveCalibration,
+  loadRepoLocalFpFeedback
+} from '../calibration/adaptiveCalibration.js';
 import { adjudicateReportFindings } from './findingAdjudicator.js';
 import { correlateAgenticFlowChains } from './agenticFlowCorrelator.js';
 import { buildAppContextGraphV2, summarizeAppContextV2 } from './appContextGraph.js';
@@ -211,7 +216,11 @@ export const DEFAULT_IGNORE_DIRS = [
   'build',
   'coverage',
   'playwright-report',
-  'test-results'
+  'test-results',
+  'win-unpacked',
+  'mac-arm64',
+  'linux-unpacked',
+  'app.asar.unpacked'
 ] as const;
 
 const BINARY_EXTENSIONS = new Set([
@@ -389,13 +398,224 @@ export function detectLocalDesktopApp(
   }
 }
 
-export async function loadProdWeldConfig(repoPath?: string): Promise<ProdWeldConfig> {
+export interface LoadProdWeldConfigOptions {
+  /** Explicitly opt into executing JS/TS config files (`prodweld.config.{ts,mjs,js}`) and sensitive JSON config fields. Default false. */
+  trustConfig?: boolean;
+  /**
+   * Allow safe declarative keys (`ignoreDirs`, `ignoreFiles`, `smokeFlows`) from a non-symlink
+   * `prodweld.config.json` without executing JS/TS or enabling `storageStatePath`/`semgrep`/`online`.
+   * Default false.
+   */
+  trustDeclarativeJson?: boolean;
+  /** Optional audit tier context; when `trustDeclarativeJson` is enabled, `smokeFlows` is silently ignored outside `release`. */
+  tier?: AuditTier;
+}
+
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const UNTRUSTED_JSON_CONFIG_KEYS = new Set([
+  'storageStatePath',
+  'ignoreDirs',
+  'ignoreFiles',
+  'smokeFlows',
+  'semgrep',
+  'online'
+]);
+const DECLARATIVE_FORBIDDEN_JSON_KEYS = new Set([
+  'storageStatePath',
+  'semgrep',
+  'online'
+]);
+
+function deepSanitizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => deepSanitizeJsonValue(item));
+  }
+  if (value && typeof value === 'object') {
+    const clean: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (FORBIDDEN_PROTO_KEYS.has(key)) continue;
+      clean[key] = deepSanitizeJsonValue(entry);
+    }
+    return clean;
+  }
+  return value;
+}
+
+function isPlainConfigObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isSafeRepoRelativePattern(entry: unknown, absRepo: string): entry is string {
+  if (typeof entry !== 'string') return false;
+  const trimmed = entry.trim();
+  if (!trimmed || trimmed.includes('\0')) return false;
+  if (path.isAbsolute(trimmed) || /^[a-zA-Z]:/.test(trimmed) || /^[/\\]/.test(trimmed)) {
+    return false;
+  }
+  const normalized = trimmed.replace(/\\/g, '/');
+  const segments = normalized.split('/');
+  if (segments.some((seg) => seg === '..')) return false;
+  const resolved = path.resolve(absRepo, normalized);
+  const rel = path.relative(absRepo, resolved);
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return false;
+  }
+  return true;
+}
+
+function isSafeRelativeSmokeUrl(url: unknown): boolean {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.startsWith('/\\')) {
+    return false;
+  }
+  if (trimmed.includes('\\') || /[\r\n\0]/.test(trimmed) || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return false;
+  }
+  return true;
+}
+
+function areDeclarativeSmokeFlowsSafe(raw: unknown): boolean {
+  if (!Array.isArray(raw)) return false;
+  for (const flow of raw) {
+    if (!isPlainConfigObject(flow) || typeof flow.name !== 'string' || !Array.isArray(flow.steps)) {
+      return false;
+    }
+    for (const step of flow.steps) {
+      if (!isPlainConfigObject(step) || typeof step.action !== 'string') {
+        return false;
+      }
+      if (step.action === 'goto') {
+        if (!isSafeRelativeSmokeUrl(step.url)) return false;
+      } else if (step.url !== undefined && !isSafeRelativeSmokeUrl(step.url)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function sanitizeJsonConfigObject(
+  raw: unknown,
+  configPath: string,
+  absRepo: string,
+  options: { trustConfig: boolean; trustDeclarativeJson: boolean; tier?: AuditTier }
+): ProdWeldConfig {
+  if (!isPlainConfigObject(raw)) {
+    throw new Error(`Invalid JSON config object in "${configPath}".`);
+  }
+  const clean: Record<string, unknown> = {};
+  const strippedKeys: string[] = [];
+  for (const [key, value] of Object.entries(raw)) {
+    if (FORBIDDEN_PROTO_KEYS.has(key)) continue;
+    if (options.trustConfig) {
+      clean[key] = deepSanitizeJsonValue(value);
+      continue;
+    }
+    if (!options.trustDeclarativeJson) {
+      if (UNTRUSTED_JSON_CONFIG_KEYS.has(key)) {
+        strippedKeys.push(key);
+        continue;
+      }
+      clean[key] = deepSanitizeJsonValue(value);
+      continue;
+    }
+
+    // Declarative JSON mode: strip always-sensitive keys, validate repo-relative ignore paths and relative-only smokeFlows.
+    if (DECLARATIVE_FORBIDDEN_JSON_KEYS.has(key)) {
+      strippedKeys.push(key);
+      continue;
+    }
+    if (key === 'ignoreDirs' || key === 'ignoreFiles') {
+      if (!Array.isArray(value)) {
+        strippedKeys.push(key);
+        continue;
+      }
+      const validItems = value.filter((item) => isSafeRepoRelativePattern(item, absRepo));
+      if (validItems.length !== value.length) {
+        strippedKeys.push(key);
+      }
+      if (validItems.length > 0 || value.length === 0) {
+        clean[key] = validItems;
+      }
+      continue;
+    }
+    if (key === 'smokeFlows') {
+      if (options.tier !== undefined && options.tier !== 'release') {
+        // Silently ignore smokeFlows outside release tier
+        continue;
+      }
+      if (!areDeclarativeSmokeFlowsSafe(value)) {
+        strippedKeys.push(key);
+        continue;
+      }
+      clean[key] = deepSanitizeJsonValue(value);
+      continue;
+    }
+    clean[key] = deepSanitizeJsonValue(value);
+  }
+  if (strippedKeys.length > 0) {
+    process.stderr.write(
+      `[ProdWeld] Ignoring security-sensitive key(s) (${strippedKeys.join(', ')}) in untrusted "${path.basename(configPath)}"; pass --trust-config / trustConfig: true to enable.\n`
+    );
+  }
+  return clean as ProdWeldConfig;
+}
+
+export async function loadProdWeldConfig(
+  repoPath?: string,
+  options: LoadProdWeldConfigOptions = {}
+): Promise<ProdWeldConfig> {
   if (!repoPath) return {};
   const absRepo = path.resolve(repoPath);
   const tsConfigPath = path.join(absRepo, 'prodweld.config.ts');
   const mjsConfigPath = path.join(absRepo, 'prodweld.config.mjs');
   const jsConfigPath = path.join(absRepo, 'prodweld.config.js');
   const jsonConfigPath = path.join(absRepo, 'prodweld.config.json');
+  const trustConfig = options.trustConfig === true;
+  const trustDeclarativeJson = !trustConfig && options.trustDeclarativeJson === true;
+
+  const loadJsonConfig = (): ProdWeldConfig | undefined => {
+    if (!fs.existsSync(jsonConfigPath)) return undefined;
+    if (!trustConfig) {
+      if (fs.lstatSync(jsonConfigPath).isSymbolicLink()) {
+        process.stderr.write(
+          `[ProdWeld] Refusing to read symlinked "${path.basename(jsonConfigPath)}" without --trust-config / trustConfig: true.\n`
+        );
+        return {};
+      }
+      const realRepo = fs.realpathSync(absRepo);
+      const realCfg = fs.realpathSync(jsonConfigPath);
+      const relCfg = path.relative(realRepo, realCfg);
+      if (relCfg === '..' || relCfg.startsWith(`..${path.sep}`) || path.isAbsolute(relCfg)) {
+        process.stderr.write(
+          `[ProdWeld] Refusing to read out-of-repo "${path.basename(jsonConfigPath)}" without --trust-config / trustConfig: true.\n`
+        );
+        return {};
+      }
+    }
+    const raw = fs.readFileSync(jsonConfigPath, 'utf8');
+    return sanitizeJsonConfigObject(JSON.parse(raw), jsonConfigPath, absRepo, {
+      trustConfig,
+      trustDeclarativeJson,
+      tier: options.tier
+    });
+  };
+
+  if (!trustConfig) {
+    const untrustedExecutable = [tsConfigPath, mjsConfigPath, jsConfigPath].find((p) => fs.existsSync(p));
+    const jsonConfig = loadJsonConfig();
+    if (untrustedExecutable) {
+      process.stderr.write(
+        `[ProdWeld] Refusing to execute untrusted config "${path.basename(untrustedExecutable)}" without explicit trustConfig: true / --trust-config.` +
+          (jsonConfig !== undefined
+            ? ' Using sanitized prodweld.config.json instead.\n'
+            : ' Returning empty config (use prodweld.config.json for declarative config).\n')
+      );
+    }
+    return jsonConfig ?? {};
+  }
 
   const loadJsFallback = async (): Promise<ProdWeldConfig | undefined> => {
     const { pathToFileURL } = await import('node:url');
@@ -404,14 +624,10 @@ export async function loadProdWeldConfig(repoPath?: string): Promise<ProdWeldCon
         const mod = (await import(/* @vite-ignore */ pathToFileURL(candidate).href)) as {
           default?: ProdWeldConfig;
         };
-        return mod.default ?? {};
+        return isPlainConfigObject(mod.default) ? (mod.default as ProdWeldConfig) : {};
       }
     }
-    if (fs.existsSync(jsonConfigPath)) {
-      const raw = fs.readFileSync(jsonConfigPath, 'utf8');
-      return JSON.parse(raw) as ProdWeldConfig;
-    }
-    return undefined;
+    return loadJsonConfig();
   };
 
   if (fs.existsSync(tsConfigPath)) {
@@ -420,7 +636,7 @@ export async function loadProdWeldConfig(repoPath?: string): Promise<ProdWeldCon
       const mod = (await import(/* @vite-ignore */ pathToFileURL(tsConfigPath).href)) as {
         default?: ProdWeldConfig;
       };
-      return mod.default ?? {};
+      return isPlainConfigObject(mod.default) ? (mod.default as ProdWeldConfig) : {};
     } catch (err) {
       const code = (err as { code?: string } | null)?.code;
       const message = err instanceof Error ? err.message : String(err);
@@ -735,7 +951,7 @@ async function loadPlaywright(): Promise<typeof import('playwright')> {
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(
-      `Playwright is required for live URL/browser audits (${detail}). Install with: npm i -D playwright && npx playwright install chromium`
+      `Playwright is required for live URL/browser audits (${detail}). Install with: npm i -D playwright axe-core && npx playwright install chromium`
     );
   }
 }
@@ -993,6 +1209,151 @@ export function resolveChangedFilesScope(
   return scope;
 }
 
+const AST_VERIFIED_AUDITOR_IDS = new Set([
+  'injection-and-upload',
+  'api-framework-security',
+  'supabase-firebase-rules',
+  'vibe-code-structural',
+  'auth-crypto',
+  'false-green',
+  'ai-agent-security',
+  'desktop-companion-security',
+  'hygiene',
+  'websocket-security',
+  'edge-cache-and-resilience',
+  'pwa-service-worker',
+  'stripe-auth',
+  'api-abuse-cors'
+]);
+
+const USER_IMPACT_P1_AUDITOR_IDS = new Set([
+  'runtime-errors',
+  'responsive',
+  'a11y',
+  'interaction-and-resilience',
+  'auth-flows',
+  'secrets',
+  'injection-and-upload',
+  'stripe-auth',
+  'supabase-firebase-rules',
+  'api-framework-security',
+  'auth-crypto',
+  'ai-agent-security',
+  'payment-readiness',
+  'invariant-fuzzer'
+]);
+
+function enrichFindingProofAndSignalMetadata(finding: AuditFinding): AuditFinding {
+  const next: AuditFinding = { ...finding };
+  if (!next.proofTier) {
+    if (Boolean(next.url) || Boolean(next.activelyExploited) || next.adjudicationProof?.includes('LIVE_VERIFIED')) {
+      next.proofTier = 'PROVEN';
+      if (!next.proofBasis) {
+        next.proofBasis = next.url
+          ? 'Live runtime/browser surface observation'
+          : 'Actively exploited / verified runtime advisory';
+      }
+    } else if (AST_VERIFIED_AUDITOR_IDS.has(next.auditorId)) {
+      next.proofTier = 'AST_VERIFIED';
+      if (!next.proofBasis) {
+        next.proofBasis = 'Static AST & control-flow verification';
+      }
+    } else {
+      next.proofTier = 'HEURISTIC';
+      if (!next.proofBasis) {
+        next.proofBasis = 'Deterministic static pattern & config check';
+      }
+    }
+  }
+  if (!next.signalTier) {
+    if (next.severity === 'P0') {
+      next.signalTier = 'user-impact';
+    } else if (next.severity === 'P1') {
+      next.signalTier = USER_IMPACT_P1_AUDITOR_IDS.has(next.auditorId)
+        ? 'user-impact'
+        : 'defense-in-depth';
+    } else {
+      next.signalTier = 'hygiene';
+    }
+  }
+  return next;
+}
+
+function attachZeroCostSiblingClusters(
+  allAuditorFindings: readonly AuditFinding[],
+  changedScope: ReadonlySet<string>,
+  repoRoot: string
+): AuditFinding[] {
+  const matched: AuditFinding[] = [];
+  const untouched: AuditFinding[] = [];
+  for (const f of allAuditorFindings) {
+    if (findingMatchesChangedScope(f, changedScope, repoRoot)) {
+      matched.push(f);
+    } else {
+      untouched.push(f);
+    }
+  }
+  if (matched.length === 0) return matched;
+
+  const untouchedByBugClass = new Map<string, Set<string>>();
+  const allFilesByBugClass = new Map<string, Set<string>>();
+  for (const m of matched) {
+    if (!m.filePath) continue;
+    const rel = normalizeScopeFilePath(repoRoot, m.filePath);
+    if (!rel) continue;
+    let allBucket = allFilesByBugClass.get(m.bugClass);
+    if (!allBucket) {
+      allBucket = new Set<string>();
+      allFilesByBugClass.set(m.bugClass, allBucket);
+    }
+    allBucket.add(sanitizeTextForWeldShield(rel, { redactPaths: [repoRoot] }));
+  }
+  for (const u of untouched) {
+    if (!u.filePath) continue;
+    const rel = normalizeScopeFilePath(repoRoot, u.filePath);
+    if (!rel) continue;
+    const scrubbedRel = sanitizeTextForWeldShield(rel, { redactPaths: [repoRoot] });
+    let bucket = untouchedByBugClass.get(u.bugClass);
+    if (!bucket) {
+      bucket = new Set<string>();
+      untouchedByBugClass.set(u.bugClass, bucket);
+    }
+    bucket.add(scrubbedRel);
+    let allBucket = allFilesByBugClass.get(u.bugClass);
+    if (!allBucket) {
+      allBucket = new Set<string>();
+      allFilesByBugClass.set(u.bugClass, allBucket);
+    }
+    allBucket.add(scrubbedRel);
+  }
+
+  return matched.map((f) => {
+    const untouchedSet = untouchedByBugClass.get(f.bugClass);
+    if (!untouchedSet || untouchedSet.size === 0) return f;
+    const currentNorm = f.filePath
+      ? sanitizeTextForWeldShield(normalizeScopeFilePath(repoRoot, f.filePath), { redactPaths: [repoRoot] })
+      : '';
+    const siblingFiles = [...untouchedSet].filter((p) => p !== currentNorm).sort();
+    if (siblingFiles.length === 0) return f;
+    const rootCauseKey = sanitizeTextForWeldShield(`${f.auditorId}:${f.bugClass}`, {
+      redactPaths: [repoRoot]
+    });
+    const totalAffectedFiles = Math.max(
+      allFilesByBugClass.get(f.bugClass)?.size ?? 0,
+      siblingFiles.length + (currentNorm ? 1 : 0)
+    );
+    return {
+      ...f,
+      siblingCluster: {
+        rootCauseKey,
+        totalFiles: totalAffectedFiles,
+        untouchedSiblingCount: siblingFiles.length,
+        siblingFiles: siblingFiles.slice(0, 12)
+      }
+    };
+  });
+}
+
 function findingMatchesChangedScope(
   finding: AuditFinding,
   changedScope: ReadonlySet<string>,
@@ -1187,125 +1548,130 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
     const files = collectRepoFiles(repoRoot, ignoreDirs, ignoreFiles);
     scannedFilesList = files;
     scannedFilesCount = files.length;
-    const dbSchema = extractDbSchemaGraph(files);
-    const graphV2 = buildAppContextGraphV2(files, { dbSchema });
-    const taintSummaries = extractTaintSummaries(files, graphV2);
-    if (Object.keys(taintSummaries).length > 0) {
-      graphV2.taintSummaries = taintSummaries;
-    }
-    appContext = graphV2;
-    if (options.exportGraph && options.outDir) {
-      fs.writeFileSync(
-        path.join(outDir, 'arccontext-v2.json'),
-        `${JSON.stringify(appContext, null, 2)}\n`,
-        'utf8'
-      );
-    }
-    const radar = runStackRadar({
-      repoRoot,
-      files,
-      auditorIds: allAuditors.map((a) => a.id)
-    });
-    const actionableGaps = radar.gaps.filter(
-      (g) => g.status === 'uncovered' || g.status === 'partial'
-    );
-    if (actionableGaps.length > 0) {
-      coverageGaps = actionableGaps;
-    }
-    const effectiveCapabilities = buildEffectiveCapabilities();
-    const repoCtx: RepoAuditContext = {
-      scope: 'repo',
-      repoRoot,
-      files,
-      ignoreDirs,
-      ignoreFiles,
-      online: Boolean(options.online),
-      semgrep: Boolean(options.semgrep),
-      ...(options.gitHistoryLimit !== undefined ? { gitHistoryLimit: options.gitHistoryLimit } : {}),
-      ...(options.verifySecrets ? { verifySecrets: true } : {}),
-      appContext,
-      ...(effectiveCapabilities ? { capabilities: effectiveCapabilities } : {})
-    };
-    const changedScope = resolveChangedFilesScope(repoRoot, options.changedFiles, options.baseRef);
-
-    for (const auditor of repoAuditors) {
-      throwIfAborted(options.signal, options.onProgress);
-      emitProgress(options.onProgress, {
-        type: 'auditor:start',
-        message: `Running ${auditor.displayName}`,
-        auditorId: auditor.id,
-        displayName: auditor.displayName,
-        completed: completedAuditors,
-        total: totalAuditors
+    await runWithAstCache(async () => {
+      const dbSchema = extractDbSchemaGraph(files);
+      const graphV2 = buildAppContextGraphV2(files, { dbSchema });
+      const taintSummaries = extractTaintSummaries(files, graphV2);
+      if (Object.keys(taintSummaries).length > 0) {
+        graphV2.taintSummaries = taintSummaries;
+      }
+      appContext = graphV2;
+      if (options.exportGraph && options.outDir) {
+        fs.writeFileSync(
+          path.join(outDir, 'arccontext-v2.json'),
+          `${JSON.stringify(appContext, null, 2)}\n`,
+          'utf8'
+        );
+      }
+      const radar = runStackRadar({
+        repoRoot,
+        files,
+        auditorIds: allAuditors.map((a) => a.id)
       });
-      const start = Date.now();
-      let finalResult: AuditorResult;
-      try {
-        const out = await auditor.run(repoCtx as never);
-        const scopedOut = changedScope
-          ? (() => {
-              const filteredFindings = out.findings.filter((f) =>
-                findingMatchesChangedScope(f, changedScope, repoRoot)
-              );
-              const hasFail = filteredFindings.some((f) => f.severity === 'P0' || f.severity === 'P1');
-              const nextStatus: AuditorResult['status'] =
-                out.status === 'ERROR' || out.status === 'SKIP_WITH_REASON'
-                  ? out.status
-                  : hasFail
-                    ? 'FAIL'
-                    : 'PASS';
-              return {
-                ...out,
-                status: nextStatus,
-                findings: filteredFindings
-              };
-            })()
-          : out;
-        finalResult = enforceAntiFalseGreen(auditor, scopedOut, Date.now() - start);
-        results.push(finalResult);
-        allFindings.push(...finalResult.findings);
-      } catch (err) {
-        if (err instanceof AuditCancelledError) throw err;
-        const message = err instanceof Error ? err.message : String(err);
-        finalResult = {
+      const actionableGaps = radar.gaps.filter(
+        (g) => g.status === 'uncovered' || g.status === 'partial'
+      );
+      if (actionableGaps.length > 0) {
+        coverageGaps = actionableGaps;
+      }
+      const effectiveCapabilities = buildEffectiveCapabilities();
+      const repoCtx: RepoAuditContext = {
+        scope: 'repo',
+        repoRoot,
+        files,
+        ignoreDirs,
+        ignoreFiles,
+        online: Boolean(options.online),
+        semgrep: Boolean(options.semgrep),
+        ...(options.gitHistoryLimit !== undefined ? { gitHistoryLimit: options.gitHistoryLimit } : {}),
+        ...(options.skipGitHistory ? { skipGitHistory: true } : {}),
+        ...(options.verifySecrets ? { verifySecrets: true } : {}),
+        appContext,
+        ...(effectiveCapabilities ? { capabilities: effectiveCapabilities } : {})
+      };
+      const changedScope = resolveChangedFilesScope(repoRoot, options.changedFiles, options.baseRef);
+
+      for (const auditor of repoAuditors) {
+        throwIfAborted(options.signal, options.onProgress);
+        emitProgress(options.onProgress, {
+          type: 'auditor:start',
+          message: `Running ${auditor.displayName}`,
           auditorId: auditor.id,
           displayName: auditor.displayName,
-          scope: auditor.scope,
-          tier: auditor.tier,
-          status: 'ERROR',
-          checksEvaluated: 0,
-          bugClassesDeclared: auditor.bugClasses,
-          findings: [
-            {
-              id: `${auditor.id}-runtime-exception`,
-              auditorId: auditor.id,
-              bugClass: 'false-green-auditor-error',
-              severity: 'P0',
-              title: `Auditor "${auditor.id}" threw an exception`,
-              detail: message,
-              evidence: message,
-              recommendation: 'Fix the auditor failure before trusting this run.'
-            }
-          ],
-          durationMs: Date.now() - start
-        };
-        results.push(finalResult);
-        allFindings.push(...finalResult.findings);
+          completed: completedAuditors,
+          total: totalAuditors
+        });
+        const start = Date.now();
+        let finalResult: AuditorResult;
+        try {
+          const out = await auditor.run(repoCtx as never);
+          const scopedOut = changedScope
+            ? (() => {
+                const filteredFindings = attachZeroCostSiblingClusters(
+                  out.findings,
+                  changedScope,
+                  repoRoot
+                );
+                const hasFail = filteredFindings.some((f) => f.severity === 'P0' || f.severity === 'P1');
+                const nextStatus: AuditorResult['status'] =
+                  out.status === 'ERROR' || out.status === 'SKIP_WITH_REASON'
+                    ? out.status
+                    : hasFail
+                      ? 'FAIL'
+                      : 'PASS';
+                return {
+                  ...out,
+                  status: nextStatus,
+                  findings: filteredFindings
+                };
+              })()
+            : out;
+          finalResult = enforceAntiFalseGreen(auditor, scopedOut, Date.now() - start);
+          results.push(finalResult);
+          allFindings.push(...finalResult.findings);
+        } catch (err) {
+          if (err instanceof AuditCancelledError) throw err;
+          const message = err instanceof Error ? err.message : String(err);
+          finalResult = {
+            auditorId: auditor.id,
+            displayName: auditor.displayName,
+            scope: auditor.scope,
+            tier: auditor.tier,
+            status: 'ERROR',
+            checksEvaluated: 0,
+            bugClassesDeclared: auditor.bugClasses,
+            findings: [
+              {
+                id: `${auditor.id}-runtime-exception`,
+                auditorId: auditor.id,
+                bugClass: 'false-green-auditor-error',
+                severity: 'P0',
+                title: `Auditor "${auditor.id}" threw an exception`,
+                detail: message,
+                evidence: message,
+                recommendation: 'Fix the auditor failure before trusting this run.'
+              }
+            ],
+            durationMs: Date.now() - start
+          };
+          results.push(finalResult);
+          allFindings.push(...finalResult.findings);
+        }
+        completedAuditors += 1;
+        const repoProgressStats = summarizeFindingsForProgress(finalResult.findings, repoRoot);
+        emitProgress(options.onProgress, {
+          type: 'auditor:complete',
+          message: `${finalResult.displayName} finished with ${finalResult.status}`,
+          auditorId: auditor.id,
+          displayName: auditor.displayName,
+          status: finalResult.status,
+          completed: completedAuditors,
+          total: totalAuditors,
+          ...repoProgressStats
+        });
+        await new Promise<void>((r) => setImmediate(r));
       }
-      completedAuditors += 1;
-      const repoProgressStats = summarizeFindingsForProgress(finalResult.findings, repoRoot);
-      emitProgress(options.onProgress, {
-        type: 'auditor:complete',
-        message: `${finalResult.displayName} finished with ${finalResult.status}`,
-        auditorId: auditor.id,
-        displayName: auditor.displayName,
-        status: finalResult.status,
-        completed: completedAuditors,
-        total: totalAuditors,
-        ...repoProgressStats
-      });
-      await new Promise<void>((r) => setImmediate(r));
-    }
+    });
   }
 
   // --- URL / LIVE BROWSER AUDITS (PARALLEL MULTI-ROUTE) ---
@@ -1521,6 +1887,7 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
           let currentMainOrigin = initialOrigin;
           const setCookieHeaders: string[] = [];
           const consoleErrors: string[] = [];
+          const consoleErrorLocations: Array<string | undefined> = [];
           const pageErrors: string[] = [];
           const networkRecords: NetworkRecord[] = [];
           const pendingResponses: Promise<void>[] = [];
@@ -1540,6 +1907,13 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
           page.on('console', (msg) => {
             if (msg.type() === 'error') {
               consoleErrors.push(msg.text());
+              let locUrl: string | undefined;
+              try {
+                locUrl = msg.location?.()?.url || undefined;
+              } catch {
+                locUrl = undefined;
+              }
+              consoleErrorLocations.push(locUrl);
             }
           });
           page.on('pageerror', (err) => {
@@ -1653,6 +2027,7 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
             // Freeze initial-load telemetry so downstream auditors (e.g. axe-core injection on WebKit)
             // cannot contaminate runtime-errors or security-perf with synthetic console/network events.
             consoleErrors: [...consoleErrors],
+            ...(consoleErrorLocations.some(Boolean) ? { consoleErrorLocations: [...consoleErrorLocations] } : {}),
             pageErrors: [...pageErrors],
             networkRecords: [...networkRecords]
           };
@@ -2044,6 +2419,41 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
     }
   }
 
+  // Repo-local adaptive calibration from fp-inbox.json with unbypassable P0 safety rail
+  if (options.repoPath && options.adaptiveCalibration !== false && finalFindings.length > 0) {
+    const localFps = loadRepoLocalFpFeedback(
+      path.resolve(options.repoPath),
+      options.adaptiveExchangeDir
+    );
+    if (localFps.length > 0) {
+      const calibrated = applyRepoLocalAdaptiveCalibration(finalFindings, localFps);
+      if (calibrated.suppressedFindings.length > 0 || calibrated.downgradedP1Count > 0) {
+        const suppressedIds = new Set(calibrated.suppressedFindings.map((f) => f.id));
+        const tunedById = new Map(calibrated.findings.map((f) => [f.id, f]));
+        finalFindings = calibrated.findings;
+        activeResults = activeResults.map((r) => {
+          const nextFindings = r.findings
+            .filter((f) => !suppressedIds.has(f.id))
+            .map((f) => tunedById.get(f.id) ?? f);
+          const hasFail = nextFindings.some((f) => f.severity === 'P0' || f.severity === 'P1');
+          return {
+            ...r,
+            status: r.status === 'ERROR' || r.status === 'SKIP_WITH_REASON' ? r.status : hasFail ? 'FAIL' : 'PASS',
+            findings: nextFindings
+          };
+        });
+      }
+    }
+  }
+
+  // Consistently populate proofTier (PROVEN | AST_VERIFIED | HEURISTIC) & signalTier (user-impact | defense-in-depth | hygiene)
+  finalFindings = finalFindings.map(enrichFindingProofAndSignalMetadata);
+  const enrichedById = new Map(finalFindings.map((f) => [f.id, f]));
+  activeResults = activeResults.map((r) => ({
+    ...r,
+    findings: r.findings.map((f) => enrichedById.get(f.id) ?? enrichFindingProofAndSignalMetadata(f))
+  }));
+
   // Cross-auditor WeldChain v4 compound exploit chain, ArcContext attack graph, Taint-Lite, Contract-Drift, Agentic (ForgeOverlord v2), edge calibration & live proof fusion
   const arcV2 =
     appContext && (appContext as Partial<ArcContextGraphV2>).schemaVersion === '2.0.0'
@@ -2189,8 +2599,20 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
     scopeCoverage
   });
   const coverageWarnings = unindictedWarning ? [unindictedWarning] : undefined;
+  const hasZeroCodeSurface =
+    Boolean(options.repoPath) &&
+    !options.url &&
+    !options.staticDir &&
+    scopeCoverage.inLaneAppFileCount === 0 &&
+    scopeCoverage.universalSchemaIacFileCount === 0 &&
+    scopeCoverage.outOfLaneAppFileCount === 0;
   if (unindictedWarning && unindictedWarning.code === 'UNVERIFIED_SURFACE') {
     summary.unverifiedSurface = true;
+    if ((scannedFilesCount <= 0 || hasZeroCodeSurface) && routesProbedCount <= 0) {
+      summary.status = 'FAIL';
+      summary.score = 0;
+      summary.grade = 'F';
+    }
   }
 
   const bugClassCoverage = buildCoverageMatrix(activeResults);

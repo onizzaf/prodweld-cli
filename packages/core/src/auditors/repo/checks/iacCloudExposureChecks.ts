@@ -1,5 +1,5 @@
-import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
-import { findLineNumber } from './lexingHelpers.js';
+import type { AuditFinding, ProdWeldRepoAuditor } from '../../../types.js';
+import { findLineNumber } from '../lexingHelpers.js';
 
 const AUDITOR_ID = 'iac-cloud-exposure';
 const BUG_PUBLIC_EXPOSURE = 'iac-public-ingress-or-bucket';
@@ -607,7 +607,7 @@ function checkCloudFormationOrServerless(
   return checks;
 }
 
-export const auditor: ProdWeldRepoAuditor = {
+export const iacCloudExposureChecks: ProdWeldRepoAuditor = {
   id: AUDITOR_ID,
   scope: 'repo',
   tier: 'fast',

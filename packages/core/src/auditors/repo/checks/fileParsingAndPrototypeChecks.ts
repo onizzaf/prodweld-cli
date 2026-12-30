@@ -1,5 +1,5 @@
-import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
-import { findLineNumber, stripJsCommentsPreserveLines } from './lexingHelpers.js';
+import type { AuditFinding, ProdWeldRepoAuditor } from '../../../types.js';
+import { extractEnclosingScope, findLineNumber, getStrippedCode } from '../lexingHelpers.js';
 
 const AUDITOR_ID = 'file-parsing-prototype';
 const BUG_ZIP_SLIP = 'zip-slip-archive-extraction';
@@ -182,7 +182,7 @@ function commaStripFlowsIntoNumericParse(code: string, matchIndex: number, match
   return false;
 }
 
-export const auditor: ProdWeldRepoAuditor = {
+export const fileParsingAndPrototypeChecks: ProdWeldRepoAuditor = {
   id: AUDITOR_ID,
   scope: 'repo',
   tier: 'fast',
@@ -203,7 +203,7 @@ export const auditor: ProdWeldRepoAuditor = {
       if (!raw.trim()) continue;
       checksEvaluated++;
       const isPy = normPath.endsWith('.py');
-      const code = isPy ? raw : stripJsCommentsPreserveLines(raw);
+      const code = isPy ? raw : getStrippedCode(file);
 
       // 1. Zip-Slip
       if (ARCHIVE_LIB_RE.test(code)) {
@@ -318,20 +318,21 @@ export const auditor: ProdWeldRepoAuditor = {
         }
       }
 
-      // 5. Blind comma stripping in JS/TS numeric parsers
+      // 5. Blind comma stripping in JS/TS numeric parsers (call-scoped guard check; P1 reliability/data-parsing defect)
       if (!isPy) {
         const moduleIntRegexNames = collectModuleIntRegexNames(code);
         BLIND_COMMA_STRIP_RE.lastIndex = 0;
         let cm: RegExpExecArray | null;
         while ((cm = BLIND_COMMA_STRIP_RE.exec(code)) !== null) {
-          if (VALID_THOUSANDS_GUARD_RE.test(code)) break;
+          const localScope = extractEnclosingScope(code, cm.index, 240, 240);
+          if (VALID_THOUSANDS_GUARD_RE.test(localScope)) continue;
           if (!commaStripFlowsIntoNumericParse(code, cm.index, cm[0].length)) continue;
           const line = findLineNumber(raw, cm.index);
           findings.push({
             id: `${BUG_COMMA_STRIP}-${normPath}-${line}`,
             auditorId: AUDITOR_ID,
             bugClass: BUG_COMMA_STRIP,
-            severity: 'P0',
+            severity: 'P1',
             title: `Blind comma stripping in numeric parser in ${normPath}`,
             detail:
               'Removing all commas unconditionally before numeric parsing silently turns decimal-comma inputs (e.g., "1,5") into integers (15), causing 10x/100x wrong calculations without an error.',
@@ -341,7 +342,6 @@ export const auditor: ProdWeldRepoAuditor = {
             recommendation:
               'Validate strict thousands grouping (/^\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?$/) or use a locale-aware parser / stripValidThousandsCommas helper and reject ambiguous comma-decimal strings.'
           });
-          break;
         }
 
         // 6. Unguarded prefix-truncating parseInt(..., 10) on user text input

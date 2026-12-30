@@ -231,7 +231,16 @@ export function checkBadgeEligibility(report: AuditReport): BadgeEligibilityResu
         ? Math.max(1, report.summary.p0ChainCount ?? 0)
         : 0;
 
-  const scopeBlocked = report.scopeCoverage?.tier === 'PARTIAL_STACK_OUT_OF_LANE';
+  const scopeBlocked =
+    report.scopeCoverage?.tier === 'PARTIAL_STACK_OUT_OF_LANE' ||
+    report.scopeCoverage?.badgeEligibleByScope === false;
+  const unverifiedSurface =
+    report.summary.unverifiedSurface === true ||
+    report.summary.totalChecksEvaluated <= 0 ||
+    (report.coverageWarnings ?? []).some((w) => w.code === 'UNVERIFIED_SURFACE') ||
+    (report.telemetrySummary !== undefined &&
+      report.telemetrySummary.scannedFiles <= 0 &&
+      (report.telemetrySummary.routesProbed ?? 0) <= 0);
 
   const eligible =
     score >= VERIFIED_BADGE_MIN_SCORE &&
@@ -239,13 +248,19 @@ export function checkBadgeEligibility(report: AuditReport): BadgeEligibilityResu
     p0Count === 0 &&
     p1Count === 0 &&
     blockingChainCount === 0 &&
-    !scopeBlocked;
+    !scopeBlocked &&
+    !unverifiedSurface;
 
   if (eligible) {
     return { eligible: true, score, status };
   }
 
   const reasons: string[] = [];
+  if (unverifiedSurface) {
+    reasons.push(
+      'scan surface is empty or unverified (0 supported files/routes/checks evaluated; Verified Clean badge withheld)'
+    );
+  }
   if (scopeBlocked) {
     reasons.push(
       'repository is classified as PARTIAL_STACK_OUT_OF_LANE (Universal Checks only; unqualified full-stack Verified Clean badge withheld)'

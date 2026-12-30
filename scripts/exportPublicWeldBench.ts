@@ -15,7 +15,11 @@ import {
   type PublicSplitSummary,
   type WeldBenchPublicScorecard
 } from '../packages/core/src/calibration/publicBenchmarkSchema.js';
-import { WILSON_Z_95, type BinaryBenchmarkMetrics } from '../packages/core/src/calibration/benchmarkMetrics.js';
+import {
+  computeBinaryBenchmarkMetrics,
+  WILSON_Z_95,
+  type BinaryBenchmarkMetrics
+} from '../packages/core/src/calibration/benchmarkMetrics.js';
 import { assertNoPrivateTerms } from '../packages/core/src/report/sanitization.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -27,40 +31,49 @@ function sha256Lf(text: string): string {
 }
 
 function toSplitSummary(m: BinaryBenchmarkMetrics): PublicSplitSummary {
+  const gated = computeBinaryBenchmarkMetrics(
+    { tp: m.tp, fn: m.fn, fp: m.fp, tn: m.tn },
+    { minSampleGate: PUBLIC_BENCHMARK_MIN_SAMPLE_GATE }
+  );
   return {
-    tp: m.tp,
-    fn: m.fn,
-    fp: m.fp,
-    tn: m.tn,
-    totalPositive: m.totalPositive,
-    totalNegative: m.totalNegative,
-    tpr: m.tpr,
-    fpr: m.fpr,
-    precision: m.precision,
-    f1: m.f1,
-    mcc: m.mcc,
-    youdenJ: m.youdenJ,
-    tprCi95: m.tprCi95,
-    fprCi95: m.fprCi95,
-    precisionCi95: m.precisionCi95
+    tp: gated.tp,
+    fn: gated.fn,
+    fp: gated.fp,
+    tn: gated.tn,
+    totalPositive: gated.totalPositive,
+    totalNegative: gated.totalNegative,
+    tpr: gated.tpr,
+    fpr: gated.fpr,
+    precision: gated.precision,
+    f1: gated.f1,
+    mcc: gated.mcc,
+    youdenJ: gated.youdenJ,
+    tprCi95: gated.tprCi95,
+    fprCi95: gated.fprCi95,
+    precisionCi95: gated.precisionCi95
   };
 }
 
 function toPerAuditorSummary(auditorClass: string, m: BinaryBenchmarkMetrics): PublicPerAuditorSummary {
+  const gated = computeBinaryBenchmarkMetrics(
+    { tp: m.tp, fn: m.fn, fp: m.fp, tn: m.tn },
+    { minSampleGate: PUBLIC_BENCHMARK_MIN_SAMPLE_GATE }
+  );
+  const publicAuditorClass = auditorClass === 'semgrep' ? 'weld-sast' : auditorClass;
   return {
-    auditorClass,
-    tp: m.tp,
-    fn: m.fn,
-    fp: m.fp,
-    tn: m.tn,
-    totalPositive: m.totalPositive,
-    totalNegative: m.totalNegative,
-    tpr: m.tpr,
-    fpr: m.fpr,
-    mcc: m.mcc,
-    youdenJ: m.youdenJ,
-    tprCi95: m.tprCi95,
-    fprCi95: m.fprCi95
+    auditorClass: publicAuditorClass,
+    tp: gated.tp,
+    fn: gated.fn,
+    fp: gated.fp,
+    tn: gated.tn,
+    totalPositive: gated.totalPositive,
+    totalNegative: gated.totalNegative,
+    tpr: gated.tpr,
+    fpr: gated.fpr,
+    mcc: gated.mcc,
+    youdenJ: gated.youdenJ,
+    tprCi95: gated.tprCi95,
+    fprCi95: gated.fprCi95
   };
 }
 
@@ -145,7 +158,7 @@ export function buildPublicWeldBenchScorecard(repoRoot: string = REPO_ROOT): {
   }
 
   // Dynamically derive codemod & MCP tool counts from live source files
-  let codemodCount = 34;
+  let codemodCount = 36;
   if (fs.existsSync(autofixCatalogPath)) {
     const src = fs.readFileSync(autofixCatalogPath, 'utf8');
     const matches = src.match(/id:\s*'[a-z0-9-]+',/g);
@@ -153,7 +166,7 @@ export function buildPublicWeldBenchScorecard(repoRoot: string = REPO_ROOT): {
       codemodCount = matches.length;
     }
   }
-  let mcpToolCount = 17;
+  let mcpToolCount = 18;
   if (fs.existsSync(mcpServerPath)) {
     const src = fs.readFileSync(mcpServerPath, 'utf8');
     const toolBlock = /export const MCP_TOOLS[^=]*=\s*\[([\s\S]*?)\n\];/.exec(src);

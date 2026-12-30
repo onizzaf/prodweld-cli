@@ -1,10 +1,13 @@
 import {
   findCallExpressions,
   isTypeScriptAstAvailable,
-  parseSourceFile
+  parseSourceFile,
+  walkAst
 } from '../../analysis/astHelper.js';
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
-import { findLineNumber, stripJsCommentsPreserveLines } from './lexingHelpers.js';
+import { crlfHashDriftChecks } from './checks/crlfHashDriftChecks.js';
+import { findLineNumber, getStrippedCode } from './lexingHelpers.js';
+import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
 
 const AUDITOR_ID = 'edge-cache-and-resilience';
 const BUG_CACHE_AUTH_LEAK = 'edge-cache-auth-leak';
@@ -24,6 +27,72 @@ const CACHE_PUBLIC_RE =
   /['"`]cache-control['"`]\s*[,:]\s*['"`]([^'"`]*\b(?:public|s-maxage\s*=\s*[1-9]\d*)[^'"`]*)['"`]/gi;
 const AUTH_AWARE_RE =
   /headers(?:\.get\(\s*['"](?:authorization|cookie)['"]\s*\)|\.(?:authorization|cookie)\b|\[['"](?:authorization|cookie)['"]\])|\bgetSession\s*\(|\bverifyToken\s*\(|\brequireAuth\s*\(|\bcurrentUser\b|\breq\.user\b|\bctx\.user\b|\blocals\.user\b|\bsession\.user\b/i;
+
+const HTTP_METHOD_HANDLER_RE = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|onRequest\w*)$/;
+const ROUTE_REG_METHOD_RE = /^(?:get|post|put|patch|delete|all|use|route|handle)$/i;
+
+function isRouteHandlerNode(ts: any, node: any): boolean {
+  if (ts.isFunctionDeclaration(node) && node.name && HTTP_METHOD_HANDLER_RE.test(node.name.text)) {
+    return true;
+  }
+  const parent = node.parent;
+  if (
+    parent &&
+    ts.isVariableDeclaration(parent) &&
+    ts.isIdentifier(parent.name) &&
+    HTTP_METHOD_HANDLER_RE.test(parent.name.text)
+  ) {
+    return true;
+  }
+  if (
+    parent &&
+    ts.isCallExpression(parent) &&
+    ts.isPropertyAccessExpression(parent.expression) &&
+    ROUTE_REG_METHOD_RE.test(parent.expression.name.text)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function extractEnclosingHandlerSnippet(
+  stripped: string,
+  normPath: string,
+  matchIndex: number
+): string {
+  const parsed = parseSourceFile(normPath, stripped);
+  if (!parsed) return stripped;
+  const { ts, sourceFile } = parsed;
+  const enclosing: Array<{ node: any; span: number; isHandler: boolean }> = [];
+
+  walkAst(ts, sourceFile, (node) => {
+    if (
+      ts.isFunctionDeclaration(node) ||
+      ts.isFunctionExpression(node) ||
+      ts.isArrowFunction(node) ||
+      ts.isMethodDeclaration(node)
+    ) {
+      const start = node.getStart(sourceFile);
+      const end = node.getEnd();
+      if (matchIndex >= start && matchIndex <= end) {
+        enclosing.push({
+          node,
+          span: end - start,
+          isHandler: isRouteHandlerNode(ts, node)
+        });
+      }
+    }
+  });
+  if (enclosing.length === 0) return stripped;
+
+  const handlers = enclosing.filter((entry) => entry.isHandler);
+  if (handlers.length > 0) {
+    handlers.sort((a, b) => a.span - b.span);
+    return handlers[0]!.node.getText(sourceFile);
+  }
+  enclosing.sort((a, b) => b.span - a.span);
+  return enclosing[0]!.node.getText(sourceFile);
+}
 
 const SERVER_EDGE_PATH_RE =
   /(?:^|\/)(?:functions|api|server|routes?|controllers?|middleware|services?|workers?|edge)\//i;
@@ -103,8 +172,8 @@ function detectUncheckedFetchJsonAst(
   const lineOf = (node: any): number =>
     sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
 
-  const visit = (node: any): void => {
-    if (hit) return;
+  walkAst(ts, sourceFile, (node) => {
+    if (hit) return 'stop';
 
     // Pattern A: (await fetch(...)).json()
     if (
@@ -125,7 +194,7 @@ function detectUncheckedFetchJsonAst(
           recommendation:
             'Check `if (!res.ok)` and verify `res.headers.get("content-type")?.includes("application/json")` before awaiting `res.json()`.'
         };
-        return;
+        return 'stop';
       }
     }
 
@@ -163,7 +232,7 @@ function detectUncheckedFetchJsonAst(
               recommendation:
                 `Check \`if (!${paramName}.ok)\` and verify JSON Content-Type inside the .then() handler before returning \`${paramName}.json()\`.`
             };
-            return;
+            return 'stop';
           }
         }
       }
@@ -200,22 +269,20 @@ function detectUncheckedFetchJsonAst(
               const afterJsonStart = afterText.slice(jsonMatch.index + jsonMatch[0].length);
               const hasCatchOnJson = /^\s*\.catch\s*\(/.test(afterJsonStart);
               let jsonCallNode: any = null;
-              const findJsonNode = (n: any): void => {
-                if (jsonCallNode) return;
-                if (
-                  ts.isCallExpression(n) &&
-                  ts.isPropertyAccessExpression(n.expression) &&
-                  n.expression.name.text === 'json' &&
-                  ts.isIdentifier(n.expression.expression) &&
-                  n.expression.expression.text === varName
-                ) {
-                  jsonCallNode = n;
-                  return;
-                }
-                ts.forEachChild(n, findJsonNode);
-              };
               for (let sIdx = idx + 1; sIdx < container.statements.length; sIdx++) {
-                findJsonNode(container.statements[sIdx]);
+                walkAst(ts, container.statements[sIdx], (n) => {
+                  if (jsonCallNode) return 'stop';
+                  if (
+                    ts.isCallExpression(n) &&
+                    ts.isPropertyAccessExpression(n.expression) &&
+                    n.expression.name.text === 'json' &&
+                    ts.isIdentifier(n.expression.expression) &&
+                    n.expression.expression.text === varName
+                  ) {
+                    jsonCallNode = n;
+                    return 'stop';
+                  }
+                });
                 if (jsonCallNode) break;
               }
               let hasTryCatchAroundJson = false;
@@ -246,18 +313,14 @@ function detectUncheckedFetchJsonAst(
                   recommendation:
                     `Check \`if (!${varName}.ok)\` and verify JSON Content-Type before calling \`await ${varName}.json()\`.`
                 };
-                return;
+                return 'stop';
               }
             }
           }
         }
       }
     }
-
-    ts.forEachChild(node, visit);
-  };
-
-  visit(sourceFile);
+  });
   return hit;
 }
 
@@ -369,16 +432,34 @@ export const auditor: ProdWeldRepoAuditor = {
     BUG_LAZY_RETRY,
     BUG_API_ERROR_NO_STORE,
     BUG_COLLAPSED_DOWNLOAD_ERROR,
-    BUG_FETCH_JSON_UNCHECKED
+    BUG_FETCH_JSON_UNCHECKED,
+    ...crlfHashDriftChecks.bugClasses
   ],
-  run(ctx) {
+  async run(ctx) {
+    const crlfOut = await crlfHashDriftChecks.run(ctx);
+    const hostBugClasses = [
+      BUG_CACHE_AUTH_LEAK,
+      BUG_FETCH_TIMEOUT,
+      BUG_CSV_INJECTION,
+      BUG_BINARY_DOWNLOAD,
+      BUG_LAZY_RETRY,
+      BUG_API_ERROR_NO_STORE,
+      BUG_COLLAPSED_DOWNLOAD_ERROR,
+      BUG_FETCH_JSON_UNCHECKED
+    ];
     if (!isTypeScriptAstAvailable()) {
-      return {
-        status: 'SKIP_WITH_REASON',
-        checksEvaluated: 0,
-        skipReason: 'TypeScript AST parser unavailable in this runtime; skipped AST-backed checks.',
-        findings: []
-      };
+      return mergeRepoAuditorOutputs(AUDITOR_ID, [
+        {
+          output: {
+            status: 'SKIP_WITH_REASON',
+            checksEvaluated: 0,
+            skipReason: 'TypeScript AST parser unavailable in this runtime; skipped AST-backed checks.',
+            findings: []
+          },
+          bugClasses: hostBugClasses
+        },
+        { output: crlfOut, bugClasses: crlfHashDriftChecks.bugClasses }
+      ]);
     }
 
     const findings: AuditFinding[] = [];
@@ -390,9 +471,9 @@ export const auditor: ProdWeldRepoAuditor = {
 
       const raw = file.readText();
       if (!raw.trim()) continue;
-      const stripped = stripJsCommentsPreserveLines(raw);
+      const stripped = getStrippedCode(file);
 
-      // 1. Edge cache auth leak: Cache-Control: public / s-maxage in auth-aware handlers
+      // 1. Edge cache auth leak: Cache-Control: public / s-maxage in auth-aware handlers (scoped to enclosing handler)
       if (/cache-control/i.test(stripped)) {
         CACHE_PUBLIC_RE.lastIndex = 0;
         let match: RegExpExecArray | null;
@@ -400,7 +481,8 @@ export const auditor: ProdWeldRepoAuditor = {
           checksEvaluated++;
           const directive = (match[1] ?? '').toLowerCase();
           if (directive.includes('private') || directive.includes('no-store')) continue;
-          if (AUTH_AWARE_RE.test(stripped)) {
+          const handlerScope = extractEnclosingHandlerSnippet(stripped, normPath, match.index);
+          if (AUTH_AWARE_RE.test(handlerScope)) {
             const line = findLineNumber(raw, match.index);
             findings.push({
               id: `edge-cache-auth-leak-${normPath}-${line}`,
@@ -642,20 +724,23 @@ export const auditor: ProdWeldRepoAuditor = {
       }
     }
 
-    if (checksEvaluated === 0) {
-      return {
-        status: 'SKIP_WITH_REASON',
-        checksEvaluated: 0,
-        skipReason: 'No Cache-Control headers, server/edge outbound fetch() calls, or CSV builders detected in repository.',
-        findings: []
-      };
-    }
-
     const hasFail = findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
-    return {
-      status: hasFail ? 'FAIL' : 'PASS',
-      checksEvaluated,
-      findings
-    };
+    const hostOut =
+      checksEvaluated === 0
+        ? {
+            status: 'SKIP_WITH_REASON' as const,
+            checksEvaluated: 0,
+            skipReason: 'No Cache-Control headers, server/edge outbound fetch() calls, or CSV builders detected in repository.',
+            findings: [] as AuditFinding[]
+          }
+        : {
+            status: (hasFail ? 'FAIL' : 'PASS') as 'FAIL' | 'PASS',
+            checksEvaluated,
+            findings
+          };
+    return mergeRepoAuditorOutputs(AUDITOR_ID, [
+      { output: hostOut, bugClasses: hostBugClasses },
+      { output: crlfOut, bugClasses: crlfHashDriftChecks.bugClasses }
+    ]);
   }
 };

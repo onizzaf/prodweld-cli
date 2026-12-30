@@ -1,10 +1,11 @@
 import path from 'node:path';
-import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
+import type { AuditFinding, ProdWeldRepoAuditor, RepoFileEntry } from '../../../types.js';
 import {
   extractDelimitedWindow,
   findLineNumber,
+  getStrippedCode,
   stripJsCommentsPreserveLines
-} from './lexingHelpers.js';
+} from '../lexingHelpers.js';
 
 const AUDITOR_ID = 'test-env-isolation';
 
@@ -21,73 +22,7 @@ const OFFLINE_DISABLED_ASSERTION_RE =
   /\.(?:toBe|toEqual|toStrictEqual)\s*\(\s*(?:false|null|undefined|['"]\s*['"])\s*\)|\.toBeFalsy\s*\(|\.toBeNull\s*\(|\.toBeUndefined\s*\(|\.(?:toBe|toEqual|toContain|toMatch)\s*\([^)\n]*(?:NOT_CONFIGURED|offline|disabled|unconfigured)/i;
 
 const ISOLATION_CALL_RE =
-  /\bvi\.(?:stubEnv|unstubAllEnvs|mock|doMock)\s*\(|\bjest\.(?:mock|doMock|replaceProperty)\s*\(|\bObject\.defineProperty\s*\(\s*(?:process|import\.meta)\b|\bdelete\s+process\.env\./;
-
-const REGEX_PRECEDING_KEYWORDS = new Set([
-  'return',
-  'case',
-  'throw',
-  'in',
-  'instanceof',
-  'typeof',
-  'void',
-  'delete',
-  'new',
-  'yield',
-  'await',
-  'else',
-  'do',
-  'of'
-]);
-
-const REGEX_PRECEDING_CHARS = new Set([
-  '(',
-  '[',
-  '{',
-  ',',
-  ';',
-  ':',
-  '=',
-  '!',
-  '?',
-  '&',
-  '|',
-  '^',
-  '~',
-  '+',
-  '-',
-  '*',
-  '%',
-  '<',
-  '>'
-]);
-
-function tryFindRegexEnd(source: string, slashIdx: number): number {
-  let i = slashIdx + 1;
-  let inCharClass = false;
-  while (i < source.length) {
-    const ch = source[i]!;
-    if (ch === '\n' || ch === '\r') return -1;
-    if (ch === '\\') {
-      if (i + 1 >= source.length || source[i + 1] === '\n' || source[i + 1] === '\r') return -1;
-      i += 2;
-      continue;
-    }
-    if (ch === '[') {
-      inCharClass = true;
-      i++;
-      continue;
-    }
-    if (ch === ']') {
-      inCharClass = false;
-      i++;
-      continue;
-    }
-    if (ch === '/' && !inCharClass) return i;
-    i++;
-  }
-  return -1;
-}
+  /\bvi\.(?:stubEnv|unstubAllEnvs|mock|doMock)\s*\(|\bjest\.(?:mock|doMock|replaceProperty)\s*\(|\bObject\.defineProperty\s*\(\s*(?:process|import\.meta)\b|\bdelete\s+process\.env\.|\b(?:setup|mock|stub|reset)[A-Za-z0-9_]*Env\s*\(/;
 
 /**
  * Strips JS/TS comments AND replaces single/double-quoted string bodies and template literal
@@ -95,140 +30,7 @@ function tryFindRegexEnd(source: string, slashIdx: number): number {
  * strings in test files never false-positive.
  */
 export function stripCommentsAndMaskStringsPreserveLines(source: string): string {
-  const noComments = stripJsCommentsPreserveLines(source);
-  const out: string[] = [];
-  let i = 0;
-  let quote: "'" | '"' | null = null;
-  let inTemplateText = false;
-  const templateBraceDepths: number[] = [];
-  let canStartRegex = true;
-
-  while (i < noComments.length) {
-    const ch = noComments[i]!;
-    const next = noComments[i + 1];
-
-    if (quote) {
-      if (ch === '\\' && i + 1 < noComments.length) {
-        out.push(' ', noComments[i + 1] === '\n' ? '\n' : ' ');
-        i += 2;
-        continue;
-      }
-      if (ch === quote) {
-        out.push(quote);
-        quote = null;
-        canStartRegex = false;
-        i++;
-        continue;
-      }
-      out.push(ch === '\n' ? '\n' : ' ');
-      i++;
-      continue;
-    }
-
-    if (inTemplateText) {
-      if (ch === '\\' && i + 1 < noComments.length) {
-        out.push(' ', noComments[i + 1] === '\n' ? '\n' : ' ');
-        i += 2;
-        continue;
-      }
-      if (ch === '`') {
-        out.push('`');
-        inTemplateText = false;
-        canStartRegex = false;
-        i++;
-        continue;
-      }
-      if (ch === '$' && next === '{') {
-        out.push('$', '{');
-        templateBraceDepths.push(0);
-        inTemplateText = false;
-        canStartRegex = true;
-        i += 2;
-        continue;
-      }
-      out.push(ch === '\n' ? '\n' : ' ');
-      i++;
-      continue;
-    }
-
-    if (ch === '/' && canStartRegex && noComments[i - 1] !== '<') {
-      const regexEnd = tryFindRegexEnd(noComments, i);
-      if (regexEnd > i) {
-        for (let k = i; k <= regexEnd; k++) {
-          out.push(noComments[k]!);
-        }
-        i = regexEnd + 1;
-        while (i < noComments.length && /[a-z]/i.test(noComments[i]!)) {
-          out.push(noComments[i]!);
-          i++;
-        }
-        canStartRegex = false;
-        continue;
-      }
-    }
-
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      out.push(ch);
-      i++;
-      continue;
-    }
-
-    if (ch === '`') {
-      inTemplateText = true;
-      out.push('`');
-      i++;
-      continue;
-    }
-
-    if (templateBraceDepths.length > 0) {
-      if (ch === '{') {
-        templateBraceDepths[templateBraceDepths.length - 1]!++;
-        out.push(ch);
-        canStartRegex = true;
-        i++;
-        continue;
-      }
-      if (ch === '}') {
-        const top = templateBraceDepths[templateBraceDepths.length - 1]!;
-        out.push(ch);
-        i++;
-        if (top === 0) {
-          templateBraceDepths.pop();
-          inTemplateText = true;
-        } else {
-          templateBraceDepths[templateBraceDepths.length - 1] = top - 1;
-          canStartRegex = false;
-        }
-        continue;
-      }
-    }
-
-    if (/[A-Za-z_$]/.test(ch)) {
-      const start = i;
-      while (i < noComments.length && /[A-Za-z0-9_$]/.test(noComments[i]!)) {
-        out.push(noComments[i]!);
-        i++;
-      }
-      canStartRegex = REGEX_PRECEDING_KEYWORDS.has(noComments.slice(start, i));
-      continue;
-    }
-
-    if (!/\s/.test(ch)) {
-      if (ch === ')' || ch === ']' || ch === '}') {
-        canStartRegex = false;
-      } else if (REGEX_PRECEDING_CHARS.has(ch)) {
-        canStartRegex = true;
-      } else {
-        canStartRegex = false;
-      }
-    }
-
-    out.push(ch);
-    i++;
-  }
-
-  return out.join('');
+  return stripJsCommentsPreserveLines(source, true);
 }
 
 interface EnvDependentModuleInfo {
@@ -238,19 +40,27 @@ interface EnvDependentModuleInfo {
   hasDefaultExportTainted: boolean;
 }
 
-function indexEnvDependentModules(files: readonly { relPath: string; readText: () => string }[]): Map<string, EnvDependentModuleInfo> {
+function indexEnvDependentModules(files: readonly RepoFileEntry[]): Map<string, EnvDependentModuleInfo> {
   const indexed = new Map<string, EnvDependentModuleInfo>();
 
   for (const file of files) {
     const normPath = file.relPath.replace(/\\/g, '/');
-    if (SKIP_PATH_RE.test(normPath) || UNIT_TEST_RE.test(normPath) || AUDITOR_TEST_RE.test(normPath)) {
+    if (
+      SKIP_PATH_RE.test(normPath) ||
+      /(?:^|\/)__tests__\//i.test(normPath) ||
+      UNIT_TEST_RE.test(normPath) ||
+      AUDITOR_TEST_RE.test(normPath)
+    ) {
       continue;
     }
     if (/\.auditor\.[a-z]+$/i.test(normPath) || !SOURCE_CODE_RE.test(normPath)) continue;
 
     const text = file.readText();
     if (!text) continue;
-    const masked = stripCommentsAndMaskStringsPreserveLines(text);
+    BUILD_ENV_VAR_RE.lastIndex = 0;
+    if (!BUILD_ENV_VAR_RE.test(text)) continue;
+    const masked = getStrippedCode(file, true);
+    BUILD_ENV_VAR_RE.lastIndex = 0;
     const envMatches = [...masked.matchAll(BUILD_ENV_VAR_RE)].map((m) => m[0]);
     if (envMatches.length === 0) continue;
 
@@ -520,7 +330,7 @@ function symbolInvokedWithoutExplicitOverride(maskedCode: string, symbolExpr: st
   return false;
 }
 
-export const auditor: ProdWeldRepoAuditor = {
+export const testEnvIsolationChecks: ProdWeldRepoAuditor = {
   id: AUDITOR_ID,
   scope: 'repo',
   tier: 'fast',
@@ -548,8 +358,8 @@ export const auditor: ProdWeldRepoAuditor = {
       if (!text) continue;
       checksEvaluated++;
 
-      const strippedComments = stripJsCommentsPreserveLines(text);
-      const masked = stripCommentsAndMaskStringsPreserveLines(text);
+      const strippedComments = getStrippedCode(file);
+      const masked = getStrippedCode(file, true);
 
       if (hasExplicitEnvIsolation(masked)) {
         continue;

@@ -301,6 +301,7 @@ export async function runPreShipGuard(
     online: false,
     semgrep: false,
     gitHistoryLimit: 0,
+    skipGitHistory: true,
     appContext: warm.appContext
   };
 

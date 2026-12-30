@@ -1,6 +1,7 @@
-import { parseSourceFile } from '../../analysis/astHelper.js';
-import { extractDbSchemaGraph } from '../../analysis/schemaExtractor.js';
+import { parseSourceFile, walkAst } from '../../analysis/astHelper.js';
+import { extractDbSchemaGraph, stripSqlCommentsPreserveLines } from '../../analysis/schemaExtractor.js';
 import type { ArcContextGraphV2, AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
+import { extractDelimitedWindow, findLineNumber, stripJsCommentsPreserveLines } from './lexingHelpers.js';
 import { isBrowserClientFile } from './sharedClientPath.js';
 
 const OPEN_FIRESTORE_RE = new RegExp(`allow\\s+(?:read\\s*,\\s*write|write|create|update|delete)\\s*:\\s*if\\s+true\\b`, 'i');
@@ -20,14 +21,6 @@ function normalizeSqlTableName(raw: string): string {
   return cleaned.startsWith('public.') ? cleaned.slice('public.'.length) : cleaned;
 }
 
-function findLineNumber(content: string, index: number): number {
-  let line = 1;
-  const limit = Math.min(index, content.length);
-  for (let i = 0; i < limit; i++) {
-    if (content.charCodeAt(i) === 10) line++;
-  }
-  return line;
-}
 const STORAGE_BUCKET_INSERT_RE = /INSERT\s+INTO\s+(?:"?storage"?\.)?"?buckets"?(?:\s*\(([^;)]*)\))?\s*VALUES\s*/gi;
 const OPEN_STORAGE_POLICY_RE = /CREATE\s+POLICY\s+[^;]{0,240}?\bON\s+(?:"?storage"?\.)?"?objects"?\b[^;]{0,240}?(?:USING|WITH\s+CHECK)\s*\(\s*true\s*\)/i;
 const USE_SERVER_RE = /(?:^|[;{\r\n])\s*(['"])use server\1\s*(?:;|$|[\r\n])/m;
@@ -38,41 +31,138 @@ const VERIFIED_SERVER_ACTION_AUTH_RE =
 const BETTER_AUTH_GET_SESSION_RE = /\bauth\s*\.\s*api\s*\.\s*getSession\s*\(/;
 const BETTER_AUTH_ASSIGN_RE =
   /\b(?:const|let|var)\s+(?:([A-Za-z_$][A-Za-z0-9_$]*)|\{\s*(?:session|user)(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*\})\s*=\s*(?:await\s+)?auth\s*\.\s*api\s*\.\s*getSession\s*\(/g;
-const SESSION_GUARD_CHECK_RE =
-  /\bif\s*\(\s*![A-Za-z0-9_$.]*session\b|![A-Za-z0-9_$.]*session\s*\?|session\s*===?\s*(?:null|undefined)/i;
+const GUARD_EXIT_RE = /\b(?:throw|return|redirect|notFound|unauthorized)\b/;
+const IF_STMT_RE = /\bif\s*\(/g;
 const SUPABASE_UNVERIFIED_GET_SESSION_RE = /\b(?:supabase\s*\.\s*)?auth\s*\.\s*getSession\s*\(/;
 const SKIP_SERVER_ACTION_FILE_RE = /\.(?:test|spec)\.[^./]+$|\.auditor\.ts$/i;
 
-function hasBetterAuthSessionGuard(bodyText: string): boolean {
-  if (!BETTER_AUTH_GET_SESSION_RE.test(bodyText)) return false;
-  if (SESSION_GUARD_CHECK_RE.test(bodyText)) return true;
-  if (/\bif\s*\(\s*!\s*(?:await\s+)?auth\s*\.\s*api\s*\.\s*getSession\s*\(/.test(bodyText)) {
-    return true;
+function extractIfThenRange(
+  code: string,
+  afterCloseParenIdx: number
+): { start: number; end: number; text: string } | null {
+  let i = afterCloseParenIdx;
+  while (i < code.length && /\s/.test(code[i]!)) i++;
+  if (i >= code.length) return null;
+  if (code[i] === '{') {
+    const win = extractDelimitedWindow(code, i, '{', '}', 4000);
+    return { start: i, end: i + win.length, text: win };
   }
-  BETTER_AUTH_ASSIGN_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = BETTER_AUTH_ASSIGN_RE.exec(bodyText)) !== null) {
-    const varName = m[1] ?? m[2];
-    if (!varName) continue;
-    const esc = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const varGuardRe = new RegExp(
-      `\\bif\\s*\\([^)]*(?:!\\s*${esc}\\b|\\b${esc}\\s*(?:===?|!==?)\\s*(?:null|undefined)\\b|\\b${esc}\\?\\.(?:user|session)\\s*===?\\s*(?:null|undefined)|!\\s*${esc}\\?\\.(?:user|session)\\b)[\\s\\S]{0,160}\\b(?:throw|return|redirect)\\b|` +
-        `\\bif\\s*\\(\\s*!\\s*${esc}\\b|\\b${esc}\\s*===?\\s*(?:null|undefined)\\b`
+  const semi = code.indexOf(';', i);
+  const nl = code.indexOf('\n', i);
+  const end =
+    semi >= 0 && (nl < 0 || semi < nl)
+      ? semi + 1
+      : nl >= 0
+        ? nl
+        : Math.min(code.length, i + 200);
+  return { start: i, end, text: code.slice(i, end) };
+}
+
+function isPositiveSessionCondition(cond: string, varNames: ReadonlySet<string>): boolean {
+  const trimmed = cond.trim();
+  if (!trimmed || /\|\|\s*true\b/i.test(trimmed)) return false;
+  const targets = new Set<string>(['session', ...varNames]);
+  for (const v of targets) {
+    const esc = v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Match `session`, `session?.user`, `session.user`, `session !== null`, `session != undefined`, etc., never preceded by `!`
+    const posRe = new RegExp(
+      `(?:^|&&|\\|\\||\\()\\s*(?:[A-Za-z0-9_$.]*\\.)?${esc}(?:\\??\\.(?:user|session)(?:\\??\\.[A-Za-z0-9_$]+)?)?\\s*(?:!==?\\s*(?:null|undefined)\\b|(?:&&|\\)|$))`
     );
-    if (varGuardRe.test(bodyText)) return true;
+    if (posRe.test(trimmed)) return true;
   }
   return false;
 }
 
-function hasValidServerActionAuth(bodyText: string): { valid: boolean; unverifiedSessionRead: boolean } {
-  if (VERIFIED_SERVER_ACTION_AUTH_RE.test(bodyText)) {
+function hasExitingIfGuardForVars(prefixText: string, varNames: ReadonlySet<string>): boolean {
+  IF_STMT_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = IF_STMT_RE.exec(prefixText)) !== null) {
+    const openParenIdx = m.index + m[0].length - 1;
+    const condWin = extractDelimitedWindow(prefixText, openParenIdx, '(', ')', 400);
+    if (!condWin.endsWith(')')) continue;
+    const cond = condWin.slice(1, -1);
+
+    let isNegSessionCond =
+      /!\s*[A-Za-z0-9_$.]*session\b|[A-Za-z0-9_$.]*session(?:\?\.(?:user|session))?\s*===?\s*(?:null|undefined)\b|!\s*(?:await\s+)?auth\s*\.\s*api\s*\.\s*getSession\s*\(/i.test(
+        cond
+      );
+
+    if (!isNegSessionCond) {
+      for (const v of varNames) {
+        const esc = v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp(
+          `!\\s*${esc}(?:\\?\\.(?:user|session))?\\b|\\b${esc}(?:\\?\\.(?:user|session))?\\s*===?\\s*(?:null|undefined)\\b`
+        );
+        if (re.test(cond)) {
+          isNegSessionCond = true;
+          break;
+        }
+      }
+    }
+
+    if (!isNegSessionCond) continue;
+    const thenRange = extractIfThenRange(prefixText, openParenIdx + condWin.length);
+    if (thenRange && GUARD_EXIT_RE.test(stripJsCommentsPreserveLines(thenRange.text, true))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasEnclosingPositiveIfGuard(
+  fullStrippedBody: string,
+  mutIndex: number,
+  varNames: ReadonlySet<string>
+): boolean {
+  IF_STMT_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = IF_STMT_RE.exec(fullStrippedBody)) !== null) {
+    if (m.index >= mutIndex) break;
+    const openParenIdx = m.index + m[0].length - 1;
+    const condWin = extractDelimitedWindow(fullStrippedBody, openParenIdx, '(', ')', 400);
+    if (!condWin.endsWith(')')) continue;
+    const cond = condWin.slice(1, -1);
+    if (!isPositiveSessionCondition(cond, varNames)) continue;
+    const thenRange = extractIfThenRange(fullStrippedBody, openParenIdx + condWin.length);
+    if (thenRange && thenRange.start <= mutIndex && mutIndex < thenRange.end) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasBetterAuthSessionGuard(strippedBody: string, mutIndex?: number): boolean {
+  const prefixText = mutIndex !== undefined ? strippedBody.slice(0, mutIndex) : strippedBody;
+  if (!BETTER_AUTH_GET_SESSION_RE.test(prefixText)) return false;
+
+  const assignedVars = new Set<string>();
+  BETTER_AUTH_ASSIGN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = BETTER_AUTH_ASSIGN_RE.exec(prefixText)) !== null) {
+    const varName = m[1] ?? m[2];
+    if (varName) assignedVars.add(varName);
+  }
+
+  if (hasExitingIfGuardForVars(prefixText, assignedVars)) return true;
+  if (mutIndex !== undefined && hasEnclosingPositiveIfGuard(strippedBody, mutIndex, assignedVars)) {
+    return true;
+  }
+  return false;
+}
+
+function hasValidServerActionAuth(
+  strippedBody: string,
+  mutIndex?: number
+): { valid: boolean; unverifiedSessionRead: boolean } {
+  const prefixText = mutIndex !== undefined ? strippedBody.slice(0, mutIndex) : strippedBody;
+  if (VERIFIED_SERVER_ACTION_AUTH_RE.test(prefixText)) {
     return { valid: true, unverifiedSessionRead: false };
   }
-  if (hasBetterAuthSessionGuard(bodyText)) {
+  if (hasBetterAuthSessionGuard(strippedBody, mutIndex)) {
     return { valid: true, unverifiedSessionRead: false };
   }
   const unverifiedSessionRead =
-    SUPABASE_UNVERIFIED_GET_SESSION_RE.test(bodyText) && !BETTER_AUTH_GET_SESSION_RE.test(bodyText);
+    SUPABASE_UNVERIFIED_GET_SESSION_RE.test(prefixText) && !BETTER_AUTH_GET_SESSION_RE.test(prefixText);
   return { valid: false, unverifiedSessionRead };
 }
 
@@ -107,14 +197,14 @@ function findUnprotectedExportedServerActions(code: string, filePath: string): S
       }
     }
     if (ts.isFunctionDeclaration(st) && st.name && st.body) {
-      const bodyTxt = st.body.getText(sourceFile);
+      const bodyTxt = stripJsCommentsPreserveLines(st.body.getText(sourceFile));
       localHelperAuthMap.set(st.name.text, hasValidServerActionAuth(bodyTxt).valid);
     } else if (ts.isVariableStatement(st)) {
       for (const decl of st.declarationList.declarations) {
         if (ts.isIdentifier(decl.name) && decl.initializer) {
           localHelperAuthMap.set(
             decl.name.text,
-            hasValidServerActionAuth(decl.initializer.getText(sourceFile)).valid
+            hasValidServerActionAuth(stripJsCommentsPreserveLines(decl.initializer.getText(sourceFile))).valid
           );
         }
       }
@@ -144,11 +234,12 @@ function findUnprotectedExportedServerActions(code: string, filePath: string): S
         const fnName = st.name?.text ?? 'default';
         const isExported = hasExportModifier(st) || (st.name && reExportedNames.has(st.name.text));
         if (!isExported) continue;
-        const bodyText = st.body.getText(sourceFile);
+        const bodyText = stripJsCommentsPreserveLines(st.body.getText(sourceFile));
         const mut = SERVER_ACTION_MUTATION_RE.exec(bodyText);
         if (!mut) continue;
-        const authStatus = hasValidServerActionAuth(bodyText);
-        if (!authStatus.valid && !callsVerifiedLocalHelper(bodyText)) {
+        const beforeMutation = bodyText.slice(0, mut.index);
+        const authStatus = hasValidServerActionAuth(bodyText, mut.index);
+        if (!authStatus.valid && !callsVerifiedLocalHelper(beforeMutation)) {
           const line = sourceFile.getLineAndCharacterOfPosition(st.getStart(sourceFile)).line + 1;
           hits.push({
             exportName: fnName,
@@ -165,11 +256,12 @@ function findUnprotectedExportedServerActions(code: string, filePath: string): S
             (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer)) &&
             hasAsyncModifier(decl.initializer)
           ) {
-            const bodyText = decl.initializer.body.getText(sourceFile);
+            const bodyText = stripJsCommentsPreserveLines(decl.initializer.body.getText(sourceFile));
             const mut = SERVER_ACTION_MUTATION_RE.exec(bodyText);
             if (!mut) continue;
-            const authStatus = hasValidServerActionAuth(bodyText);
-            if (!authStatus.valid && !callsVerifiedLocalHelper(bodyText)) {
+            const beforeMutation = bodyText.slice(0, mut.index);
+            const authStatus = hasValidServerActionAuth(bodyText, mut.index);
+            if (!authStatus.valid && !callsVerifiedLocalHelper(beforeMutation)) {
               const line = sourceFile.getLineAndCharacterOfPosition(decl.getStart(sourceFile)).line + 1;
               hits.push({
                 exportName: decl.name.text,
@@ -185,7 +277,7 @@ function findUnprotectedExportedServerActions(code: string, filePath: string): S
   }
 
   // Also detect inline `'use server'` directives inside function bodies (e.g. inside React components)
-  const visitInline = (node: any): void => {
+  walkAst(ts, sourceFile, (node) => {
     if (
       (ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node)) &&
       node.body &&
@@ -198,11 +290,12 @@ function findUnprotectedExportedServerActions(code: string, filePath: string): S
           st.expression.text === 'use server'
       );
       if (hasInlineUseServer) {
-        const bodyText = node.body.getText(sourceFile);
+        const bodyText = stripJsCommentsPreserveLines(node.body.getText(sourceFile));
         const mut = SERVER_ACTION_MUTATION_RE.exec(bodyText);
         if (mut) {
-          const authStatus = hasValidServerActionAuth(bodyText);
-          if (!authStatus.valid && !callsVerifiedLocalHelper(bodyText)) {
+          const beforeMutation = bodyText.slice(0, mut.index);
+          const authStatus = hasValidServerActionAuth(bodyText, mut.index);
+          if (!authStatus.valid && !callsVerifiedLocalHelper(beforeMutation)) {
             const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
             const fnName = node.name && ts.isIdentifier(node.name) ? node.name.text : 'inlineAction';
             hits.push({
@@ -215,9 +308,7 @@ function findUnprotectedExportedServerActions(code: string, filePath: string): S
         }
       }
     }
-    ts.forEachChild(node, visitInline);
-  };
-  visitInline(sourceFile);
+  });
 
   return hits;
 }
@@ -272,11 +363,12 @@ function findInlineClosureCaptureLeaks(code: string, filePath: string): ClosureC
   const { ts, sourceFile } = parsed;
   const hits: ClosureCaptureLeakHit[] = [];
 
-  const collectOuterVars = (
-    node: any,
-    outerMap: Map<string, 'env-secret' | 'db-row' | 'auth-obj' | 'scalar'>
-  ): void => {
-    const nextMap = new Map(outerMap);
+  type OuterScopeMap = Map<string, 'env-secret' | 'db-row' | 'auth-obj' | 'scalar'>;
+  const stack: Array<{ node: any; outerMap: OuterScopeMap }> = [{ node: sourceFile, outerMap: new Map() }];
+
+  while (stack.length > 0) {
+    const { node, outerMap } = stack.pop()!;
+    const nextMap: OuterScopeMap = new Map(outerMap);
     const isFn =
       ts.isFunctionDeclaration(node) ||
       ts.isArrowFunction(node) ||
@@ -294,13 +386,11 @@ function findInlineClosureCaptureLeaks(code: string, filePath: string): ClosureC
         for (const p of node.parameters ?? []) {
           if (ts.isIdentifier(p.name)) innerLocals.add(p.name.text);
         }
-        const collectInnerDecls = (n: any): void => {
+        walkAst(ts, node.body, (n) => {
           if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
             innerLocals.add(n.name.text);
           }
-          ts.forEachChild(n, collectInnerDecls);
-        };
-        collectInnerDecls(node.body);
+        });
 
         const bodyText = node.body.getText(sourceFile);
         const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
@@ -339,10 +429,14 @@ function findInlineClosureCaptureLeaks(code: string, filePath: string): ClosureC
       }
     }
 
-    ts.forEachChild(node, (child: any) => collectOuterVars(child, nextMap));
-  };
-
-  collectOuterVars(sourceFile, new Map());
+    const children: any[] = [];
+    ts.forEachChild(node, (child: any) => {
+      children.push(child);
+    });
+    for (let i = children.length - 1; i >= 0; i--) {
+      stack.push({ node: children[i], outerMap: nextMap });
+    }
+  }
   return hits;
 }
 
@@ -411,7 +505,7 @@ function splitSqlValues(tuple: string): string[] {
   return parts;
 }
 
-function findPublicStorageBucketInsert(text: string): string | null {
+function findPublicStorageBucketInsert(text: string): { evidence: string; index: number } | null {
   STORAGE_BUCKET_INSERT_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = STORAGE_BUCKET_INSERT_RE.exec(text)) !== null) {
@@ -426,14 +520,14 @@ function findPublicStorageBucketInsert(text: string): string | null {
       for (const tuple of tuples) {
         const vals = splitSqlValues(tuple);
         if (vals[publicIdx]?.toLowerCase() === 'true') {
-          return `${match[0]}(${tuple})`;
+          return { evidence: `${match[0]}(${tuple})`, index: match.index };
         }
       }
     } else {
       for (const tuple of tuples) {
         const vals = splitSqlValues(tuple);
         if (vals.some((v) => v.toLowerCase() === 'true')) {
-          return `${match[0]}(${tuple})`;
+          return { evidence: `${match[0]}(${tuple})`, index: match.index };
         }
       }
     }
@@ -480,7 +574,7 @@ export const auditor: ProdWeldRepoAuditor = {
         repoHasExplicitOrmManifest = true;
       }
       if (p.endsWith('.sql')) {
-        const sqlText = f.readText();
+        const sqlText = stripSqlCommentsPreserveLines(f.readText());
         if (/\bauth\.uid\b|\bstorage\.buckets\b|\bstorage\.objects\b|\bENABLE\s+ROW\s+LEVEL\s+SECURITY\b|\bCREATE\s+POLICY\b/i.test(sqlText)) {
           repoHasSupabaseSignal = true;
         }
@@ -516,6 +610,7 @@ export const auditor: ProdWeldRepoAuditor = {
             detail: 'A rule grants unauthenticated public write (or read/write) access using "if true". Anyone on the internet can modify or wipe data.',
             evidence: match[0],
             filePath: file.relPath,
+            line: findLineNumber(text, match.index),
             recommendation: 'Require authenticated ownership checks (e.g., request.auth != null && request.auth.uid == resource.data.userId).'
           });
         }
@@ -530,6 +625,7 @@ export const auditor: ProdWeldRepoAuditor = {
             detail: 'Checking only "request.auth != null" allows ANY signed-in user to read/modify ANY other user\'s records (cross-tenant leak).',
             evidence: authOnlyMatch[0],
             filePath: file.relPath,
+            line: findLineNumber(text, authOnlyMatch.index),
             recommendation: 'Scope access to document ownership (request.auth.uid == resource.data.userId) or verified admin roles.'
           });
         }
@@ -538,7 +634,8 @@ export const auditor: ProdWeldRepoAuditor = {
       // Supabase / PostgREST SQL migrations (skip Prisma/Drizzle/SQLite/MySQL/D1 non-Supabase migrations;
       // aggregate ENABLE ROW LEVEL SECURITY per table across all repo .sql files for split migrations)
       if (lower.endsWith('.sql')) {
-        const text = file.readText();
+        const rawText = file.readText();
+        const text = stripSqlCommentsPreserveLines(rawText);
         const rawTables = [...text.matchAll(CREATE_TABLE_RE)].map((m) => m[1] ?? 'unknown');
         const migrationDirMatch = /^(.*)\/migrations\/[^/]+\.sql$/i.exec(lower);
         const appRootPrefix = migrationDirMatch?.[1] ?? '';
@@ -569,6 +666,7 @@ export const auditor: ProdWeldRepoAuditor = {
             text
           );
         const isSupabaseContext = repoHasSupabaseSignal || fileHasSupabaseSignal;
+        const droppedTableSet = new Set(schemaGraph.droppedTables ?? []);
 
         const uncoveredTables = rawTables.filter((t) => {
           const cleaned = t.replaceAll('"', '').trim().toLowerCase();
@@ -576,6 +674,7 @@ export const auditor: ProdWeldRepoAuditor = {
           const schemaName = cleaned.includes('.') ? cleaned.split('.')[0]! : 'public';
           const tableName = cleaned.includes('.') ? cleaned.split('.')[1]! : cleaned;
           const key = schemaName === 'public' ? tableName : `${schemaName}.${tableName}`;
+          if (droppedTableSet.has(key)) return false;
           const mergedTable = schemaGraph.tables[key];
           if (mergedTable?.rlsEnabled && !mergedTable.rlsExplicitlyDisabled) return false;
           return !rlsEnabledTables.has(normalizeSqlTableName(t));
@@ -587,6 +686,10 @@ export const auditor: ProdWeldRepoAuditor = {
           !isCloudflareD1Sqlite &&
           !isNonSupabaseOrmFile
         ) {
+          const firstCreateMatch = new RegExp(
+            `CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?${uncoveredTables[0]!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`,
+            'i'
+          ).exec(text);
           findings.push({
             id: `missing-rls-${file.relPath}`,
             auditorId: 'supabase-firebase-rules',
@@ -596,14 +699,18 @@ export const auditor: ProdWeldRepoAuditor = {
             detail: `Tables created (${uncoveredTables.join(', ')}) have no ENABLE ROW LEVEL SECURITY statement across repository migrations.`,
             evidence: `CREATE TABLE ${uncoveredTables.slice(0, 3).join(', ')}`,
             filePath: file.relPath,
+            line: firstCreateMatch ? findLineNumber(text, firstCreateMatch.index) : 1,
             recommendation: 'Add ALTER TABLE <table> ENABLE ROW LEVEL SECURITY; and explicit least-privilege policies for each table.'
           });
         }
         const policyMatch = PERMISSIVE_POLICY_RE.exec(text);
         if (policyMatch) {
           // Verify against merged chronological DbSchemaGraph whether this permissive policy
-          // survived or was dropped/hardened in a subsequent migration.
+          // survived or was dropped/hardened in a subsequent migration, AND avoid double-emitting
+          // when the schemaGraph drift pass below already reports the exact permissive policy on public.*.
           let mitigatedByLaterMigration = false;
+          let handledBySchemaGraph = false;
+          let isInsertOnly = /\bFOR\s+INSERT\b/i.test(policyMatch[0]);
           const createPolicyHeader =
             /^CREATE\s+POLICY\s+(?:IF\s+NOT\s+EXISTS\s+)?("[^"]+"|[A-Za-z0-9_]+)\s+ON\s+([A-Za-z0-9_."`[\]]+)/i.exec(
               policyMatch[0]
@@ -616,7 +723,7 @@ export const auditor: ProdWeldRepoAuditor = {
             const tableKey = schemaName === 'public' ? tableName : `${schemaName}.${tableName}`;
             const mergedTable = schemaGraph.tables[tableKey];
             if (mergedTable) {
-              const survivingPermissive = mergedTable.rlsPolicies.some(
+              const survivingPermissive = mergedTable.rlsPolicies.find(
                 (p) =>
                   p.name === rawPolName &&
                   p.isPermissiveTrue &&
@@ -628,10 +735,19 @@ export const auditor: ProdWeldRepoAuditor = {
               );
               if (!survivingPermissive && !anyPermissiveWriteLeft) {
                 mitigatedByLaterMigration = true;
+              } else if (
+                (schemaGraph.dialect === 'supabase' || schemaGraph.dialect === 'postgres') &&
+                mergedTable.schemaName === 'public' &&
+                mergedTable.schemaSource === 'sql-migration'
+              ) {
+                handledBySchemaGraph = true;
+              }
+              if (survivingPermissive) {
+                isInsertOnly = survivingPermissive.op === 'INSERT';
               }
             }
           }
-          if (!mitigatedByLaterMigration) {
+          if (!mitigatedByLaterMigration && !handledBySchemaGraph) {
             if (createPolicyHeader?.[1] && createPolicyHeader[2]) {
               const rawPolName = createPolicyHeader[1].replace(/^"+|"+$/g, '').trim().toLowerCase();
               const rawTbl = createPolicyHeader[2].replaceAll('"', '').trim().toLowerCase();
@@ -642,11 +758,14 @@ export const auditor: ProdWeldRepoAuditor = {
               id: `permissive-rls-${file.relPath}`,
               auditorId: 'supabase-firebase-rules',
               bugClass: 'missing-rls',
-              severity: 'P0',
+              severity: isInsertOnly ? 'P1' : 'P0',
               title: `Overly permissive SQL RLS write policy in ${file.relPath}`,
-              detail: 'A write/all policy uses USING (true) or WITH CHECK (true), bypassing tenant isolation.',
+              detail: isInsertOnly
+                ? 'A public INSERT policy uses WITH CHECK (true), allowing unauthenticated spam/flood inserts unless rate-limited or scoped.'
+                : 'A write/all policy uses USING (true) or WITH CHECK (true), bypassing tenant isolation.',
               evidence: policyMatch[0].replace(/\s+/g, ' ').slice(0, 120),
               filePath: file.relPath,
+              line: findLineNumber(text, policyMatch.index),
               recommendation: 'Restrict the policy predicate to auth.uid() = user_id or a verified service role.'
             });
           }
@@ -660,8 +779,9 @@ export const auditor: ProdWeldRepoAuditor = {
             severity: 'P1',
             title: `Public Supabase storage bucket created in ${file.relPath}`,
             detail: 'Creating a storage bucket with public = true exposes objects in the bucket to unauthenticated public reads.',
-            evidence: publicBucketMatch.replace(/\s+/g, ' ').slice(0, 120),
+            evidence: publicBucketMatch.evidence.replace(/\s+/g, ' ').slice(0, 120),
             filePath: file.relPath,
+            line: findLineNumber(text, publicBucketMatch.index),
             recommendation: 'Set public to false for private or user-owned assets and serve files via signed URLs with strict storage.objects RLS policies.'
           });
         }
@@ -676,6 +796,7 @@ export const auditor: ProdWeldRepoAuditor = {
             detail: 'A storage.objects RLS policy uses USING (true) or WITH CHECK (true), allowing anonymous access or writes.',
             evidence: openStoragePolicyMatch[0].replace(/\s+/g, ' ').slice(0, 120),
             filePath: file.relPath,
+            line: findLineNumber(text, openStoragePolicyMatch.index),
             recommendation: 'Restrict storage.objects policies to specific buckets and authenticated ownership predicates (e.g., auth.uid()::text = (storage.foldername(name))[1]).'
           });
         }
@@ -767,6 +888,8 @@ export const auditor: ProdWeldRepoAuditor = {
         findings.push(f);
       };
 
+      const reportedWithCheckTables = new Set<string>();
+      const reportedSecDefinerFns = new Set<string>();
       for (const table of Object.values(schemaGraph.tables)) {
         if (table.schemaName !== 'public' || table.schemaSource !== 'sql-migration') continue;
         checksEvaluated++;
@@ -788,18 +911,21 @@ export const auditor: ProdWeldRepoAuditor = {
           });
         }
 
-        // 2. Permissive write/ALL policy (skip duplicates already emitted by permissive-rls above)
+        // 2. Permissive write/ALL policy (deduplicated from regex pass; INSERT-only WITH CHECK (true) is P1 spam risk, UPDATE/DELETE/ALL is P0)
         for (const p of table.rlsPolicies) {
           const isPermissiveWrite = p.isPermissiveTrue && p.targetsPublicOrAnon && p.op !== 'SELECT';
           const policyDedupKey = `${p.filePath.replace(/\\/g, '/')}::${table.name}::${p.name}`;
           if (isPermissiveWrite && !reportedPermissivePolicies.has(policyDedupKey)) {
+            const isInsertOnly = p.op === 'INSERT';
             pushDrift({
               id: `schema-rls-permissive-op-${p.filePath}-${table.name}-${p.name}`,
               auditorId: 'supabase-firebase-rules',
               bugClass: 'schema-rls-operation-drift',
-              severity: 'P0',
+              severity: isInsertOnly ? 'P1' : 'P0',
               title: `Permissive RLS ${p.op} policy "${p.name}" on public.${table.name} in ${p.filePath}`,
-              detail: `Policy "${p.name}" evaluates to true for public/anon on ${p.op}, bypassing tenant isolation.`,
+              detail: isInsertOnly
+                ? `Policy "${p.name}" permits unauthenticated public INSERTs (WITH CHECK true) on public.${table.name}, risking spam/table flooding unless rate-limited or scoped.`
+                : `Policy "${p.name}" evaluates to true for public/anon on ${p.op}, bypassing tenant isolation.`,
               evidence: `${p.op}: ${p.usingExpr || p.withCheckExpr || 'true'}`.slice(0, 140),
               filePath: p.filePath,
               line: p.line,
@@ -807,20 +933,31 @@ export const auditor: ProdWeldRepoAuditor = {
             });
           }
 
-          // 3. UPDATE policy missing WITH CHECK (skip when already flagged as P0 permissive USING(true))
+          // 3. UPDATE policy missing explicit WITH CHECK (skip when already flagged as permissive USING(true))
+          // Note: PostgreSQL reuses USING as the implicit WITH CHECK when WITH CHECK is omitted,
+          // so when USING already scopes auth.uid()/tenant ownership this is a P2 explicit-clarity recommendation.
+          // Deduplicate per table for P2 implicit-WITH-CHECK notices to avoid noisy repeats across migrations.
           if (p.op === 'UPDATE' && !p.withCheckExpr && !isPermissiveWrite) {
+            const tableDedupKey = `${table.schemaName}.${table.name}`.toLowerCase();
+            if (p.referencesAuthUid && reportedWithCheckTables.has(tableDedupKey)) {
+              continue;
+            }
+            if (p.referencesAuthUid) {
+              reportedWithCheckTables.add(tableDedupKey);
+            }
             pushDrift({
               id: `schema-rls-update-missing-with-check-${p.filePath}-${table.name}-${p.name}`,
               auditorId: 'supabase-firebase-rules',
               bugClass: 'schema-rls-operation-drift',
-              severity: 'P1',
+              severity: p.referencesAuthUid ? 'P2' : 'P1',
               title: `RLS UPDATE policy "${p.name}" on public.${table.name} missing WITH CHECK`,
-              detail:
-                'An UPDATE policy without WITH CHECK permits authenticated users to reassign ownership/tenant columns (e.g. user_id) to another tenant.',
+              detail: p.referencesAuthUid
+                ? 'PostgreSQL falls back to the USING clause when WITH CHECK is omitted, but declaring an explicit WITH CHECK prevents future policy refactors from allowing cross-tenant ownership reassignment.'
+                : 'An UPDATE policy without WITH CHECK and without an auth.uid() predicate risks allowing authenticated users to reassign ownership/tenant columns to another tenant.',
               evidence: `CREATE/ALTER POLICY "${p.name}" ON ${table.name} FOR UPDATE USING (${p.usingExpr}) (no WITH CHECK)`,
               filePath: p.filePath,
               line: p.line,
-              recommendation: 'Add WITH CHECK (auth.uid() = user_id) matching the USING ownership predicate.'
+              recommendation: 'Add an explicit WITH CHECK (auth.uid() = user_id) matching the USING ownership predicate.'
             });
           }
         }
@@ -874,10 +1011,12 @@ export const auditor: ProdWeldRepoAuditor = {
         }
       }
 
-      // 5. SECURITY DEFINER functions missing safe search_path
+      // 5. SECURITY DEFINER functions missing safe search_path (deduplicated per function name across migrations)
       for (const fn of schemaGraph.securityDefinerFunctions) {
         checksEvaluated++;
-        if (!fn.hasSafeSearchPath) {
+        const fnKey = fn.name.toLowerCase();
+        if (!fn.hasSafeSearchPath && !reportedSecDefinerFns.has(fnKey)) {
+          reportedSecDefinerFns.add(fnKey);
           pushDrift({
             id: `schema-rls-sec-definer-search-path-${fn.filePath}-${fn.name}-${fn.line}`,
             auditorId: 'supabase-firebase-rules',

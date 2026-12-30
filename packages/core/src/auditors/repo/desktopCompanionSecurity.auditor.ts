@@ -2,10 +2,11 @@ import {
   findCallExpressions,
   findPropertyAssignments,
   isTypeScriptAstAvailable,
-  parseSourceFile
+  parseSourceFile,
+  walkAst
 } from '../../analysis/astHelper.js';
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
-import { findLineNumber, stripJsCommentsPreserveLines } from './lexingHelpers.js';
+import { findLineNumber, getStrippedCode } from './lexingHelpers.js';
 
 const AUDITOR_ID = 'desktop-companion-security';
 const BUG_ELECTRON_PREFS = 'electron-insecure-webpreferences';
@@ -95,14 +96,12 @@ function collectOpenExternalScopes(code: string, filePath: string): Map<string, 
     const end = rootNode.getEnd();
     const raw = code.slice(start, end);
     const blankRanges: Array<[number, number]> = [];
-    const collectNested = (cur: any): void => {
+    walkAst(ts, rootNode, (cur) => {
       if (cur !== rootNode && isFunctionLike(cur) && cur.body) {
         blankRanges.push([cur.body.getStart(sourceFile) - start, cur.body.getEnd() - start]);
-        return;
+        return false;
       }
-      ts.forEachChild(cur, collectNested);
-    };
-    collectNested(rootNode);
+    });
     if (blankRanges.length === 0) return raw;
     blankRanges.sort((a, b) => a[0] - b[0]);
     let out = '';
@@ -116,11 +115,11 @@ function collectOpenExternalScopes(code: string, filePath: string): Map<string, 
     return out;
   };
 
-  const visit = (
-    node: any,
-    enclosingFnNode: any | undefined,
-    enclosingCondNode: any | undefined
-  ): void => {
+  const stack: Array<{ node: any; enclosingFnNode: any | undefined; enclosingCondNode: any | undefined }> = [
+    { node: sourceFile, enclosingFnNode: undefined, enclosingCondNode: undefined }
+  ];
+  while (stack.length > 0) {
+    const { node, enclosingFnNode, enclosingCondNode } = stack.pop()!;
     const nextFn = isFunctionLike(node) ? node : enclosingFnNode;
     const nextCond =
       !nextFn && (ts.isIfStatement(node) || ts.isConditionalExpression(node))
@@ -132,10 +131,14 @@ function collectOpenExternalScopes(code: string, filePath: string): Map<string, 
       scopes.set(`${node.pos}:${node.end}`, stripNestedFnBodies(targetScope));
     }
 
-    ts.forEachChild(node, (child: any) => visit(child, nextFn, nextCond));
-  };
-
-  visit(sourceFile, undefined, undefined);
+    const children: any[] = [];
+    ts.forEachChild(node, (child: any) => {
+      children.push(child);
+    });
+    for (let i = children.length - 1; i >= 0; i--) {
+      stack.push({ node: children[i], enclosingFnNode: nextFn, enclosingCondNode: nextCond });
+    }
+  }
   return scopes;
 }
 const IPC_VALIDATION_RE =
@@ -208,7 +211,7 @@ export const auditor: ProdWeldRepoAuditor = {
 
       const raw = file.readText();
       if (!raw.trim()) continue;
-      const stripped = stripJsCommentsPreserveLines(raw);
+      const stripped = getStrippedCode(file);
 
       const hasElectron = ELECTRON_SIGNAL_RE.test(stripped);
       const hasTauri = TAURI_SIGNAL_RE.test(stripped);

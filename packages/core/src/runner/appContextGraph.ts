@@ -1,7 +1,7 @@
 import {
   extractDelimitedWindow,
   findLineNumber,
-  stripJsCommentsPreserveLines
+  getStrippedCode
 } from '../auditors/repo/lexingHelpers.js';
 import type {
   AgenticCapabilityGraph,
@@ -91,19 +91,28 @@ const DB_LAYER_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
   ['sequelize', /\bsequelize\b/]
 ];
 
+const KNOWN_AUTH_GUARD_REGEXES: ReadonlyArray<readonly [string, RegExp]> =
+  KNOWN_AUTH_GUARD_NAMES.map(
+    (name) => [name, new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`)] as const
+  );
+
 function detectRawGuardsInText(
   text: string,
-  allCustomGuards: ReadonlySet<string>
+  allCustomGuards: ReadonlySet<string>,
+  customGuardRegexCache?: Map<string, RegExp>
 ): string[] {
   const found = new Set<string>();
-  for (const name of KNOWN_AUTH_GUARD_NAMES) {
-    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp(`\\b${escaped}\\b`);
+  for (const [name, re] of KNOWN_AUTH_GUARD_REGEXES) {
     if (re.test(text)) found.add(name);
   }
   for (const custom of allCustomGuards) {
-    const escaped = custom.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    if (new RegExp(`\\b${escaped}\\b`).test(text)) {
+    let re = customGuardRegexCache?.get(custom);
+    if (!re) {
+      const escaped = custom.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      re = new RegExp(`\\b${escaped}\\b`);
+      customGuardRegexCache?.set(custom, re);
+    }
+    if (re.test(text)) {
       found.add(custom);
     }
   }
@@ -263,13 +272,48 @@ export function buildAppContextGraphV2(
   };
   const configFileSet = new Set<string>();
 
+  const allCodeFiles: Array<{ rel: string; text: string; stripped: string }> = [];
+  const allCodeOrPyFiles: Array<{ rel: string; text: string; stripped: string; isPy: boolean }> = [];
   const codeFiles: Array<{ rel: string; text: string; stripped: string }> = [];
   const pyFiles: Array<{ rel: string; text: string }> = [];
+  const configEntries: Array<{ rel: string; text: string }> = [];
   let pythonFastApiDetected = false;
+  const customGuardRegexCache = new Map<string, RegExp>();
+
+  // Pre-classify files once across all ArcContext v2 sub-phases (sharing P7-safe WeakMap stripped code)
+  for (const file of files) {
+    const rel = normalizePosixPath(file.relPath);
+    if (TEST_OR_AUDITOR_RE.test(rel)) continue;
+
+    const isConfig = CONFIG_NAME_RE.test(rel);
+    const isPy = PY_EXT_RE.test(rel);
+    const isCode = CODE_EXT_RE.test(rel);
+    if (!isConfig && !isPy && !isCode) continue;
+
+    const text = file.readText();
+    if (!text) continue;
+
+    if (isCode) {
+      const stripped = getStrippedCode(file);
+      const entry = { rel, text, stripped };
+      allCodeFiles.push(entry);
+      allCodeOrPyFiles.push({ rel, text, stripped, isPy: false });
+      if (!isConfig) {
+        codeFiles.push(entry);
+      }
+    } else if (isPy) {
+      pyFiles.push({ rel, text });
+      allCodeOrPyFiles.push({ rel, text, stripped: text, isPy: true });
+    }
+
+    if (isConfig) {
+      configEntries.push({ rel, text });
+    }
+  }
 
   // Phase 1: Alias & barrel resolution + Security-theater stub detection
-  const aliasResolution = resolveAliasesAndBarrels(files);
-  const stubAnalysis = analyzeAuthGuardsAndStubs(files);
+  const aliasResolution = resolveAliasesAndBarrels(files, allCodeFiles);
+  const stubAnalysis = analyzeAuthGuardsAndStubs(files, allCodeFiles);
 
   // Build lookup from (fromFile -> localName -> stubKey) for imported stub functions
   const importedStubLookupByFile = new Map<string, Map<string, string>>();
@@ -287,45 +331,29 @@ export function buildAppContextGraphV2(
     }
   }
 
-  for (const file of files) {
-    const rel = normalizePosixPath(file.relPath);
-    if (TEST_OR_AUDITOR_RE.test(rel)) continue;
-
-    if (CONFIG_NAME_RE.test(rel)) {
-      const text = file.readText();
-      if (!text) continue;
-      configFileSet.add(rel);
-      if (/(?:^|\/)_headers$/i.test(rel)) {
-        globalSecurity.hasEdgeHeadersFile = true;
-      }
-      if (/Content-Security-Policy/i.test(text)) {
-        globalSecurity.hasEdgeCsp = true;
-      }
-      if (/Strict-Transport-Security/i.test(text)) {
-        globalSecurity.hasEdgeHsts = true;
-      }
-      if (/Access-Control-Allow-Origin/i.test(text) && !/Access-Control-Allow-Origin['":\s]+\*/i.test(text)) {
-        globalSecurity.hasCorsAllowlist = true;
-      }
-      continue;
+  for (const { rel, text } of configEntries) {
+    configFileSet.add(rel);
+    if (/(?:^|\/)_headers$/i.test(rel)) {
+      globalSecurity.hasEdgeHeadersFile = true;
     }
-
-    if (PY_EXT_RE.test(rel)) {
-      const text = file.readText();
-      if (!text) continue;
-      pyFiles.push({ rel, text });
-      if (/\b(?:FastAPI|APIRouter)\b/.test(text) || /from\s+fastapi\b/i.test(text)) {
-        pythonFastApiDetected = true;
-      }
-      continue;
+    if (/Content-Security-Policy/i.test(text)) {
+      globalSecurity.hasEdgeCsp = true;
     }
+    if (/Strict-Transport-Security/i.test(text)) {
+      globalSecurity.hasEdgeHsts = true;
+    }
+    if (/Access-Control-Allow-Origin/i.test(text) && !/Access-Control-Allow-Origin['":\s]+\*/i.test(text)) {
+      globalSecurity.hasCorsAllowlist = true;
+    }
+  }
 
-    if (!CODE_EXT_RE.test(rel)) continue;
-    const text = file.readText();
-    if (!text) continue;
-    const stripped = stripJsCommentsPreserveLines(text);
-    codeFiles.push({ rel, text, stripped });
+  for (const { text } of pyFiles) {
+    if (/\b(?:FastAPI|APIRouter)\b/.test(text) || /from\s+fastapi\b/i.test(text)) {
+      pythonFastApiDetected = true;
+    }
+  }
 
+  for (const { rel, stripped } of codeFiles) {
     for (const m of stripped.matchAll(/\b(?:export\s+)?(?:async\s+)?function\s+((?:require|ensure|verify|assert)[A-Za-z0-9_]*(?:Auth|Session|Admin|User|Access|Token|Jwt)[A-Za-z0-9_]*)\s*\(/g)) {
       const name = m[1];
       if (name && !stubAnalysis.stubKeys.has(makeStubKey(rel, name))) {
@@ -378,7 +406,7 @@ export function buildAppContextGraphV2(
 
   for (const { rel, text, stripped } of codeFiles) {
     const importedStubMap = importedStubLookupByFile.get(rel) ?? new Map<string, string>();
-    const rawFileGuards = detectRawGuardsInText(stripped, discoveredCustomGuards);
+    const rawFileGuards = detectRawGuardsInText(stripped, discoveredCustomGuards, customGuardRegexCache);
     const fileGuards = filterOutStubbedGuards(
       rawFileGuards,
       rel,
@@ -430,7 +458,7 @@ export function buildAppContextGraphV2(
         match.startIndex,
         Math.min(text.length, match.startIndex + match.callWin.length + 40)
       );
-      const rawRouteGuards = detectRawGuardsInText(match.callWin, discoveredCustomGuards);
+      const rawRouteGuards = detectRawGuardsInText(match.callWin, discoveredCustomGuards, customGuardRegexCache);
       const verdict = evaluateBlockAuthVerdict(rawBlock, rel, {
         matchedGuardNames: rawRouteGuards,
         stubKeys: stubAnalysis.stubKeys,
@@ -509,7 +537,7 @@ export function buildAppContextGraphV2(
 
       // Check method partiality across exported HTTP handlers in same file
       const handlerVerdicts = exportedHandlers.map((h) => {
-        const rawBlockGuards = detectRawGuardsInText(h.blockText, discoveredCustomGuards);
+        const rawBlockGuards = detectRawGuardsInText(h.blockText, discoveredCustomGuards, customGuardRegexCache);
         const rawVerdict = evaluateBlockAuthVerdict(h.blockText, rel, {
           matchedGuardNames: rawBlockGuards,
           stubKeys: stubAnalysis.stubKeys,
@@ -679,7 +707,8 @@ export function buildAppContextGraphV2(
   // Phase 2: Middleware chain inheritance & linear-time matcher bypass detection
   const mwResult = extractMiddlewareAndBypasses(files, routes, {
     stubKeys: stubAnalysis.stubKeys,
-    symbolEdges: aliasResolution.symbolEdges
+    symbolEdges: aliasResolution.symbolEdges,
+    preclassifiedFiles: allCodeOrPyFiles
   });
 
   for (const route of routes) {
@@ -764,7 +793,7 @@ export function buildAppContextGraphV2(
     .filter((entry) => entry.files.length > 0)
     .sort((a, b) => a.name.localeCompare(b.name));
 
-  const agenticSurface = extractAgenticCapabilityGraph(files, aliasResolution.symbolEdges);
+  const agenticSurface = extractAgenticCapabilityGraph(files, aliasResolution.symbolEdges, allCodeOrPyFiles);
 
   return {
     schemaVersion: '2.0.0',
@@ -866,7 +895,8 @@ function extractToolSideEffectSinks(windowText: string): TaintSinkKind[] {
  */
 export function extractAgenticCapabilityGraph(
   files: readonly RepoFileEntry[],
-  symbolEdges: readonly SymbolBindingEdge[] = []
+  symbolEdges: readonly SymbolBindingEdge[] = [],
+  preclassifiedFiles?: ReadonlyArray<{ rel: string; text: string; stripped: string; isPy: boolean }>
 ): AgenticCapabilityGraph {
   const untrustedInputs: AgenticCapabilityGraph['untrustedInputs'] = [];
   const llmCalls: AgenticCapabilityGraph['llmCalls'] = [];
@@ -902,17 +932,30 @@ export function extractAgenticCapabilityGraph(
     { provider: 'langchain', re: /\b(?:ChatOpenAI|ChatAnthropic|PromptTemplate)\b/g }
   ];
 
-  for (const file of files) {
-    const normPath = normalizePosixPath(file.relPath);
-    if (TEST_OR_AUDITOR_RE.test(normPath)) continue;
-    const isCode = CODE_EXT_RE.test(normPath);
-    const isPy = PY_EXT_RE.test(normPath);
-    if (!isCode && !isPy) continue;
+  const scanEntries: ReadonlyArray<{ rel: string; text: string; stripped: string; isPy: boolean }> =
+    preclassifiedFiles ??
+    (() => {
+      const out: Array<{ rel: string; text: string; stripped: string; isPy: boolean }> = [];
+      for (const file of files) {
+        const normPath = normalizePosixPath(file.relPath);
+        if (TEST_OR_AUDITOR_RE.test(normPath)) continue;
+        const isCode = CODE_EXT_RE.test(normPath);
+        const isPy = PY_EXT_RE.test(normPath);
+        if (!isCode && !isPy) continue;
+        const raw = file.readText();
+        if (!raw || !AGENTIC_QUICK_SIGNAL_RE.test(raw)) continue;
+        out.push({ rel: normPath, text: raw, stripped: isCode ? getStrippedCode(file) : raw, isPy });
+      }
+      return out;
+    })();
 
-    const raw = file.readText();
+  for (const entry of scanEntries) {
+    const normPath = entry.rel;
+    const raw = entry.text;
+    const isPy = entry.isPy;
     if (!raw || !AGENTIC_QUICK_SIGNAL_RE.test(raw)) continue;
 
-    const stripped = isCode ? stripJsCommentsPreserveLines(raw) : raw;
+    const stripped = entry.stripped;
     const lines = stripped.split(/\r?\n/);
     const fileStartInputs = untrustedInputs.length;
 

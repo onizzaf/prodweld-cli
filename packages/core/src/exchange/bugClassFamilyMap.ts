@@ -45,6 +45,7 @@ export const BUG_CLASS_FAMILY_MAP: Readonly<Record<string, string>> = {
   'false-green-test': 'test-integrity',
   'skipped-test-suite': 'test-integrity',
   'masked-ci-failure': 'ci-gate-integrity',
+  'vacuous-source-substring-test': 'test-integrity',
 
   // graphql-trpc-security
   'graphql-batching-or-csrf-unprotected': 'graphql-hardening',
@@ -347,6 +348,7 @@ export const BUG_CLASS_FAMILY_MAP: Readonly<Record<string, string>> = {
   'github-actions-unpinned-sha': 'ci-workflow-security',
   'github-actions-missing-permissions': 'ci-workflow-security',
   'github-actions-script-injection': 'ci-script-injection',
+  'ci-checkout-timeout-and-dockerfile-digest': 'supply-chain-ci-hardening',
 
   // Wave B: Vibe-Coded Structural & Modern Framework Pack (ArcFrame)
   'orm-n-plus-one-loop': 'orm-query-performance',
@@ -390,5 +392,13 @@ export const BUG_CLASS_FAMILY_MAP: Readonly<Record<string, string>> = {
   'agent-toxic-dataflow-chain': 'mcp-tool-safety',
   'agent-llm-tenant-id-confusion': 'mcp-tool-safety',
   'python-agent-toxic-dataflow': 'mcp-tool-safety',
-  'python-llm-tenant-id-confusion': 'mcp-tool-safety'
+  'python-llm-tenant-id-confusion': 'mcp-tool-safety',
+
+  // Wave J.2: Reality-Check Graduated Detectors (6 bug classes -> 274 total)
+  'claim-vs-runtime-subprocessor-contradiction': 'third-party-privacy',
+  'stealth-subprocessor-claim-contradiction': 'third-party-privacy',
+  'mobile-workspace-fold-starvation': 'responsive-layout',
+  'mobile-desktop-interaction-hint': 'mobile-form-usability',
+  'locale-toggle-header-desync': 'broken-ui-control',
+  'primary-cta-aborted-or-failed-post': 'network-reliability'
 };

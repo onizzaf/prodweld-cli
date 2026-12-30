@@ -352,6 +352,174 @@ const DISCOVER_DISCLOSURE_TRIGGERS_SCRIPT = `(() => {
   return results;
 })()`;
 
+interface LocaleToggleCandidate {
+  selectorId: string;
+  label: string;
+  tag: string;
+  targetOptionValue?: string;
+  originalOptionValue?: string;
+  restoreSelectorId?: string;
+}
+
+interface LocaleSurfaceSnapshot {
+  htmlLang: string;
+  headerText: string;
+  mainText: string;
+}
+
+interface FailedMutationRequest {
+  triggerLabel: string;
+  method: string;
+  url: string;
+  status: number;
+  reason?: string;
+}
+
+const DISCOVER_LOCALE_TOGGLE_SCRIPT = `(() => {
+  const SHORT_LOCALE_RE = /^(?:en|es|fr|de|pt|it|ja|zh|ko|english|español|français|deutsch)$/i;
+  const LOCALE_ATTR_RE = /\\b(?:language|locale|idioma|langue|sprache)\\b/i;
+  const currentLang = (document.documentElement.lang || '').trim().toLowerCase().split('-')[0];
+  const isVisible = (el) => {
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= 4 && r.height >= 4;
+  };
+
+  // 1. Explicit locale <select>
+  for (const sel of document.querySelectorAll('select[aria-label], select[data-lang], select[data-locale], select[name*="lang" i], select[id*="lang" i]')) {
+    if (sel.disabled || sel.hasAttribute('data-prodweld-ignore') || !isVisible(sel)) continue;
+    const desc = (sel.getAttribute('aria-label') || '') + ' ' + (sel.name || '') + ' ' + (sel.id || '');
+    if (!LOCALE_ATTR_RE.test(desc) && !sel.hasAttribute('data-lang') && !sel.hasAttribute('data-locale')) continue;
+    const opts = [...sel.options].filter((o) => !o.disabled && o.value !== sel.value);
+    if (opts.length > 0) {
+      const marker = 'pw-locale-0';
+      sel.setAttribute('data-pw-locale-id', marker);
+      return {
+        selectorId: marker,
+        label: (sel.getAttribute('aria-label') || opts[0].textContent || opts[0].value).trim().slice(0, 60),
+        tag: 'select',
+        targetOptionValue: opts[0].value,
+        originalOptionValue: sel.value
+      };
+    }
+  }
+
+  // 2. Explicit locale buttons/links (EN/ES/FR/DE or [aria-label*="language" i] / [data-lang])
+  const candidates = [...document.querySelectorAll('button, [role="button"], a[href]')];
+  let activeToggleEl = null;
+  let alternateToggleEl = null;
+  for (const el of candidates) {
+    if (el.hasAttribute('data-prodweld-ignore') || !isVisible(el)) continue;
+    if (el.tagName === 'BUTTON' && el.disabled) continue;
+    if (el.getAttribute('aria-disabled') === 'true') continue;
+    if (el.tagName === 'A') {
+      const href = (el.getAttribute('href') || '').trim();
+      if (!href || /^(?:mailto:|tel:|javascript:)/i.test(href)) continue;
+      try {
+        const resolved = new URL(href, window.location.href);
+        if (resolved.origin !== window.location.origin) continue;
+      } catch {
+        continue;
+      }
+    }
+    const text = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+    const aria = (el.getAttribute('aria-label') || '').trim();
+    const dataLang = (el.getAttribute('data-lang') || el.getAttribute('data-locale') || '').trim().toLowerCase();
+    const hasLocaleAttr = Boolean(dataLang) || LOCALE_ATTR_RE.test(aria);
+    const hasShortLocaleText = SHORT_LOCALE_RE.test(text);
+    if (!hasLocaleAttr && !hasShortLocaleText) continue;
+    // If matching short text alone, require an explicit switcher/lang cue on self or parent container
+    if (!hasLocaleAttr) {
+      const parent = el.parentElement;
+      const parentCue = parent
+        ? LOCALE_ATTR_RE.test((parent.getAttribute('aria-label') || '') + ' ' + (parent.className || '') + ' ' + (parent.id || '')) ||
+          [...parent.children].filter((c) => SHORT_LOCALE_RE.test((c.textContent || '').trim())).length >= 2
+        : false;
+      if (!parentCue) continue;
+    }
+    const isPressed =
+      el.getAttribute('aria-pressed') === 'true' ||
+      el.getAttribute('aria-current') === 'true' ||
+      el.getAttribute('aria-current') === 'page' ||
+      (Boolean(currentLang) && (dataLang.split('-')[0] === currentLang || text.toLowerCase() === currentLang));
+    if (isPressed && !activeToggleEl) {
+      activeToggleEl = el;
+    } else if (!isPressed && !alternateToggleEl) {
+      alternateToggleEl = el;
+    }
+  }
+
+  const chosen = alternateToggleEl || activeToggleEl;
+  if (!chosen) return null;
+  const marker = 'pw-locale-0';
+  chosen.setAttribute('data-pw-locale-id', marker);
+  let restoreSelectorId;
+  if (activeToggleEl && activeToggleEl !== chosen) {
+    restoreSelectorId = 'pw-locale-restore';
+    activeToggleEl.setAttribute('data-pw-locale-id', restoreSelectorId);
+  }
+  return {
+    selectorId: marker,
+    label: ((chosen.getAttribute('aria-label') || chosen.textContent || 'locale').replace(/\\s+/g, ' ').trim()).slice(0, 60),
+    tag: chosen.tagName.toLowerCase(),
+    restoreSelectorId
+  };
+})()`;
+
+const CAPTURE_LOCALE_SURFACE_SCRIPT = `(() => {
+  const htmlLang = (document.documentElement.lang || '').trim().toLowerCase();
+  const extractText = (root, stripToggle) => {
+    if (!root) return '';
+    const clone = root.cloneNode(true);
+    for (const rm of clone.querySelectorAll('script, style, noscript')) rm.remove();
+    if (stripToggle) {
+      for (const t of clone.querySelectorAll('[data-pw-locale-id], [data-lang], [data-locale], [aria-label*="language" i], [aria-label*="locale" i]')) {
+        t.remove();
+      }
+    }
+    return (clone.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 6000);
+  };
+  const headerEl = document.querySelector('header, [role="banner"]');
+  const mainEl = document.querySelector('main') || document.body;
+  return {
+    htmlLang,
+    headerText: extractText(headerEl, true),
+    mainText: extractText(mainEl, true)
+  };
+})()`;
+
+const CJK_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+function tokenizeLocaleText(text: string): Set<string> {
+  const tokens = new Set<string>();
+  const lower = text.toLowerCase();
+  const cjkChars = lower.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu) ?? [];
+  for (const ch of cjkChars) tokens.add(ch);
+  const words = lower.match(/[\p{L}\p{N}]{3,}/gu) ?? [];
+  for (const w of words) {
+    if (!CJK_SCRIPT_RE.test(w)) tokens.add(w);
+  }
+  return tokens;
+}
+
+function textsMeaningfullyDiffer(before: string, after: string): boolean {
+  if (before === after) return false;
+  const minBeforeLen = CJK_SCRIPT_RE.test(before) ? 8 : 20;
+  const minAfterLen = CJK_SCRIPT_RE.test(after) ? 8 : 20;
+  if (before.length < minBeforeLen || after.length < minAfterLen) return false;
+  const aTokens = tokenizeLocaleText(before);
+  const bTokens = tokenizeLocaleText(after);
+  if (aTokens.size === 0 || bTokens.size === 0) return Math.abs(before.length - after.length) >= 12;
+  let shared = 0;
+  for (const t of aTokens) {
+    if (bTokens.has(t)) shared++;
+  }
+  const union = aTokens.size + bTokens.size - shared;
+  const jaccardDiff = union > 0 ? 1 - shared / union : 0;
+  return jaccardDiff >= 0.15;
+}
+
 const DISCOVER_SAFE_CONTROLS_SCRIPT = `(() => {
   const results = [];
   const candidates = document.querySelectorAll('button, [role="tab"], [aria-expanded]');
@@ -431,7 +599,13 @@ const NORMALIZED_DOM_SNAPSHOT_SCRIPT = `(() => {
     const val = field.type === 'checkbox' || field.type === 'radio' ? String(field.checked) : String(field.value || '');
     formState.push((field.name || field.id || field.tagName) + '=' + val);
   }
-  const dialogs = document.querySelectorAll('dialog[open], [role="dialog"]:not([hidden]), [aria-modal="true"]:not([hidden])').length;
+  let openPopovers = 0;
+  try {
+    openPopovers = document.querySelectorAll(':popover-open').length;
+  } catch {}
+  const dialogs =
+    document.querySelectorAll('dialog[open], [role="dialog"]:not([hidden]), [aria-modal="true"]:not([hidden])').length +
+    openPopovers;
   const html = (clone.innerHTML || '').replace(/\\s+/g, ' ').trim();
   // Collect visible text strictly from non-chrome elements, lowercased so CSS text-transform
   // cosmetic toggles cannot bypass dead-or-cosmetic-control detection while real panel reveals still register.
@@ -720,6 +894,360 @@ function resolvePerfBudgetConfig(ctx: UrlAuditContext): PerfBudgetConfig | null 
   return null;
 }
 
+interface OverlayInspectionResult {
+  hasOpenDialog: boolean;
+  hasFullViewportBackdrop: boolean;
+  hasLoadingBackdropOnly: boolean;
+}
+
+interface PreparedControlState {
+  attached: boolean;
+  occluded: boolean;
+  hasLoadingBackdropOnly: boolean;
+  mutVersion: number;
+  scrollY: number;
+  href: string;
+}
+
+const INSPECT_ACTIVE_OVERLAYS_SCRIPT = `(() => {
+  const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+  const minArea = vw * vh * 0.5;
+
+  const isVisibleEl = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+
+  let hasOpenDialog = false;
+  for (const dlg of document.querySelectorAll('dialog[open], [role="dialog"]:not([hidden]), [aria-modal="true"]:not([hidden])')) {
+    if (isVisibleEl(dlg)) {
+      hasOpenDialog = true;
+      break;
+    }
+  }
+  if (!hasOpenDialog) {
+    try {
+      for (const pop of document.querySelectorAll(':popover-open')) {
+        if (isVisibleEl(pop)) {
+          hasOpenDialog = true;
+          break;
+        }
+      }
+    } catch {}
+  }
+
+  const baselineShells = window.__pwBaselineFixedShells;
+  let hasFullViewportBackdrop = false;
+  let hasStatusRoleBackdrop = false;
+  const samplePoints = [
+    [Math.max(1, Math.floor(vw / 2)), Math.max(1, Math.floor(vh / 2))],
+    [Math.max(1, Math.floor(vw * 0.25)), Math.max(1, Math.floor(vh * 0.25))]
+  ];
+  for (const [px, py] of samplePoints) {
+    let cur = document.elementFromPoint(px, py);
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      if (baselineShells && typeof baselineShells.has === 'function' && baselineShells.has(cur)) {
+        cur = cur.parentElement;
+        continue;
+      }
+      const st = window.getComputedStyle(cur);
+      if (
+        st.position === 'fixed' &&
+        st.display !== 'none' &&
+        st.visibility !== 'hidden' &&
+        st.opacity !== '0' &&
+        st.pointerEvents !== 'none'
+      ) {
+        const r = cur.getBoundingClientRect();
+        if (r.width * r.height >= minArea) {
+          hasFullViewportBackdrop = true;
+          if (cur.getAttribute('role') === 'status' || Boolean(cur.querySelector('[role="status"]'))) {
+            hasStatusRoleBackdrop = true;
+          }
+          break;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    if (hasFullViewportBackdrop) break;
+  }
+
+  return {
+    hasOpenDialog,
+    hasFullViewportBackdrop,
+    hasLoadingBackdropOnly: !hasOpenDialog && hasFullViewportBackdrop && hasStatusRoleBackdrop
+  };
+})()`;
+
+const PREPARE_CONTROL_SCRIPT = `((sel) => {
+  const w = window;
+  if (!w.__pwMutInstalled) {
+    w.__pwMutVersion = 0;
+    const root = document.body || document.documentElement;
+    if (root && typeof MutationObserver !== 'undefined') {
+      try {
+        w.__pwMutObserver = new MutationObserver(() => {
+          w.__pwMutVersion = (w.__pwMutVersion || 0) + 1;
+        });
+        w.__pwMutObserver.observe(root, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          characterData: true
+        });
+        w.__pwMutInstalled = true;
+      } catch {}
+    }
+    try {
+      const shells = new WeakSet();
+      const bvw = window.innerWidth || document.documentElement.clientWidth || 1280;
+      const bvh = window.innerHeight || document.documentElement.clientHeight || 720;
+      const bMinArea = bvw * bvh * 0.5;
+      const bPoints = [
+        [Math.max(1, Math.floor(bvw / 2)), Math.max(1, Math.floor(bvh / 2))],
+        [Math.max(1, Math.floor(bvw * 0.25)), Math.max(1, Math.floor(bvh * 0.25))]
+      ];
+      for (const [px, py] of bPoints) {
+        let cur = document.elementFromPoint(px, py);
+        while (cur && cur !== document.body && cur !== document.documentElement) {
+          const cst = window.getComputedStyle(cur);
+          if (
+            cst.position === 'fixed' &&
+            cst.display !== 'none' &&
+            cst.visibility !== 'hidden' &&
+            cst.opacity !== '0' &&
+            cst.pointerEvents !== 'none' &&
+            !cur.matches('dialog[open], [role="dialog"]:not([hidden]), [aria-modal="true"]:not([hidden])')
+          ) {
+            const cr = cur.getBoundingClientRect();
+            if (cr.width * cr.height >= bMinArea) {
+              shells.add(cur);
+            }
+          }
+          cur = cur.parentElement;
+        }
+      }
+      w.__pwBaselineFixedShells = shells;
+    } catch {}
+  }
+
+  const el = document.querySelector(sel);
+  if (!el) {
+    return {
+      attached: false,
+      occluded: false,
+      hasLoadingBackdropOnly: false,
+      mutVersion: w.__pwMutVersion || 0,
+      scrollY: Math.round(window.scrollY || 0),
+      href: window.location.href
+    };
+  }
+  const st = window.getComputedStyle(el);
+  if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') {
+    return {
+      attached: false,
+      occluded: false,
+      hasLoadingBackdropOnly: false,
+      mutVersion: w.__pwMutVersion || 0,
+      scrollY: Math.round(window.scrollY || 0),
+      href: window.location.href
+    };
+  }
+  let r = el.getBoundingClientRect();
+  if (r.width < 4 || r.height < 4) {
+    return {
+      attached: false,
+      occluded: false,
+      hasLoadingBackdropOnly: false,
+      mutVersion: w.__pwMutVersion || 0,
+      scrollY: Math.round(window.scrollY || 0),
+      href: window.location.href
+    };
+  }
+
+  try {
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  } catch {
+    try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch {}
+  }
+
+  r = el.getBoundingClientRect();
+  const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+  const minArea = vw * vh * 0.5;
+  const cx = Math.min(Math.max(1, r.left + r.width / 2), Math.max(1, vw - 1));
+  const cy = Math.min(Math.max(1, r.top + r.height / 2), Math.max(1, vh - 1));
+  const hit = document.elementFromPoint(cx, cy);
+
+  let occluded = false;
+  let hasLoadingBackdropOnly = false;
+  if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
+    let dlg = hit.closest('dialog[open], [role="dialog"]:not([hidden]), [aria-modal="true"]:not([hidden])');
+    if (!dlg) {
+      try {
+        dlg = hit.closest(':popover-open');
+      } catch {}
+    }
+    if (dlg) {
+      occluded = true;
+    } else {
+      const baselineShells = w.__pwBaselineFixedShells;
+      let cur = hit;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        if (baselineShells && typeof baselineShells.has === 'function' && baselineShells.has(cur)) {
+          cur = cur.parentElement;
+          continue;
+        }
+        const cst = window.getComputedStyle(cur);
+        if (
+          cst.position === 'fixed' &&
+          cst.display !== 'none' &&
+          cst.visibility !== 'hidden' &&
+          cst.opacity !== '0' &&
+          cst.pointerEvents !== 'none'
+        ) {
+          const cr = cur.getBoundingClientRect();
+          if (cr.width * cr.height >= minArea) {
+            occluded = true;
+            if (cur.getAttribute('role') === 'status' || Boolean(cur.querySelector('[role="status"]'))) {
+              hasLoadingBackdropOnly = true;
+            }
+            break;
+          }
+        }
+        cur = cur.parentElement;
+      }
+    }
+  }
+
+  return {
+    attached: true,
+    occluded,
+    hasLoadingBackdropOnly,
+    mutVersion: w.__pwMutVersion || 0,
+    scrollY: Math.round(window.scrollY || 0),
+    href: window.location.href
+  };
+})`;
+
+const WAIT_FOR_MUTATION_OR_SETTLE_SCRIPT = `((beforeVersion, maxWaitMs) => new Promise((resolve) => {
+  const w = window;
+  const settleAfterFrames = (mutated) => {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => resolve({ mutated, mutVersion: w.__pwMutVersion || 0 }));
+    });
+  };
+  if ((w.__pwMutVersion || 0) !== beforeVersion) {
+    settleAfterFrames(true);
+    return;
+  }
+  const root = document.body || document.documentElement;
+  if (!root || typeof MutationObserver === 'undefined') {
+    setTimeout(() => resolve({ mutated: false, mutVersion: w.__pwMutVersion || 0 }), maxWaitMs);
+    return;
+  }
+  let done = false;
+  let timer = 0;
+  const obs = new MutationObserver(() => {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    obs.disconnect();
+    settleAfterFrames(true);
+  });
+  try {
+    obs.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
+  } catch {
+    setTimeout(() => resolve({ mutated: false, mutVersion: w.__pwMutVersion || 0 }), maxWaitMs);
+    return;
+  }
+  timer = setTimeout(() => {
+    if (done) return;
+    done = true;
+    obs.disconnect();
+    resolve({ mutated: (w.__pwMutVersion || 0) !== beforeVersion, mutVersion: w.__pwMutVersion || 0 });
+  }, maxWaitMs);
+}))`;
+
+const CLEANUP_MUTATION_TRACKER_SCRIPT = `(() => {
+  const w = window;
+  try { w.__pwMutObserver?.disconnect?.(); } catch {}
+  w.__pwMutObserver = null;
+  w.__pwMutInstalled = false;
+  w.__pwBaselineFixedShells = null;
+})()`;
+
+async function dismissActiveOverlays(ctx: UrlAuditContext): Promise<boolean> {
+  if (!ctx.page.keyboard) return false;
+  let state = await ctx.page.evaluate<OverlayInspectionResult>(INSPECT_ACTIVE_OVERLAYS_SCRIPT).catch(() => ({
+    hasOpenDialog: false,
+    hasFullViewportBackdrop: false,
+    hasLoadingBackdropOnly: false
+  }));
+  if (!state.hasOpenDialog && !state.hasFullViewportBackdrop) {
+    return false;
+  }
+
+  // If a React.lazy Suspense loading backdrop (role="status") is mid-transition without a dialog yet,
+  // wait briefly so the lazy dialog mounts and registers its Escape keydown listener.
+  for (let waitStep = 0; waitStep < 3 && state.hasLoadingBackdropOnly; waitStep++) {
+    await ctx.page.waitForTimeout(45);
+    state = await ctx.page.evaluate<OverlayInspectionResult>(INSPECT_ACTIVE_OVERLAYS_SCRIPT).catch(() => ({
+      hasOpenDialog: false,
+      hasFullViewportBackdrop: false,
+      hasLoadingBackdropOnly: false
+    }));
+    if (!state.hasOpenDialog && !state.hasFullViewportBackdrop) {
+      return true;
+    }
+  }
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await ctx.page.keyboard.press('Escape');
+    await ctx.page.waitForTimeout(45);
+    state = await ctx.page.evaluate<OverlayInspectionResult>(INSPECT_ACTIVE_OVERLAYS_SCRIPT).catch(() => ({
+      hasOpenDialog: false,
+      hasFullViewportBackdrop: false,
+      hasLoadingBackdropOnly: false
+    }));
+    if (!state.hasOpenDialog && !state.hasFullViewportBackdrop) {
+      return true;
+    }
+  }
+
+  return true;
+}
+
+async function prepareAndUnoccludeControl(
+  ctx: UrlAuditContext,
+  selector: string
+): Promise<PreparedControlState> {
+  const emptyState: PreparedControlState = {
+    attached: false,
+    occluded: false,
+    hasLoadingBackdropOnly: false,
+    mutVersion: 0,
+    scrollY: -1,
+    href: ''
+  };
+  let prep = await ctx.page
+    .evaluate<PreparedControlState>(`(${PREPARE_CONTROL_SCRIPT})(${JSON.stringify(selector)})`)
+    .catch(() => emptyState);
+
+  if (prep.attached && prep.occluded && ctx.page.keyboard) {
+    await dismissActiveOverlays(ctx);
+    prep = await ctx.page
+      .evaluate<PreparedControlState>(`(${PREPARE_CONTROL_SCRIPT})(${JSON.stringify(selector)})`)
+      .catch(() => emptyState);
+  }
+
+  return prep;
+}
+
 async function sampleHeapAndDom(
   ctx: UrlAuditContext,
   cdp?: PlaywrightCdpSessionLike
@@ -774,7 +1302,9 @@ export const auditor: ProdWeldUrlAuditor = {
     'keyboard-or-live-region-gap',
     'history-or-doubleclick-instability',
     'spa-memory-or-cpu-budget-regression',
-    'mobile-url-input-blocks-bare-domain'
+    'mobile-url-input-blocks-bare-domain',
+    'locale-toggle-header-desync',
+    'primary-cta-aborted-or-failed-post'
   ],
   async run(ctx) {
     const findings: AuditFinding[] = [];
@@ -840,10 +1370,76 @@ export const auditor: ProdWeldUrlAuditor = {
       checksEvaluated++;
       const playbackControls = await ctx.page.evaluate<PlaybackControlInfo[]>(DISCOVER_PLAYBACK_CONTROLS_SCRIPT);
       let playbackNetworkCount = 0;
-      const onPlaybackResponse = () => {
-        playbackNetworkCount++;
+      let activePlaybackLabel: string | null = null;
+      const failedPostMutations = new Map<string, FailedMutationRequest>();
+      const requestTriggerMap = new WeakMap<object, string>();
+      const inFlightMutationRequests = new Set<object>();
+      const trackOutgoingMutationRequest = (req: unknown, triggerLabel: string | null) => {
+        if (!triggerLabel || !req || typeof req !== 'object') return;
+        const rq = req as { method?: () => string };
+        const method = (typeof rq.method === 'function' ? rq.method() : '').toUpperCase();
+        if (method === 'POST' || method === 'PUT') {
+          requestTriggerMap.set(req, triggerLabel);
+          inFlightMutationRequests.add(req);
+        }
       };
+      const recordFailedPostResponse = (res: unknown, fallbackTriggerLabel: string | null) => {
+        if (!res || typeof res !== 'object') return;
+        const r = res as {
+          status?: () => number;
+          url?: () => string;
+          request?: () => { method?: () => string };
+        };
+        const reqObj = typeof r.request === 'function' ? r.request() : undefined;
+        if (reqObj && typeof reqObj === 'object') {
+          inFlightMutationRequests.delete(reqObj);
+        }
+        const triggerLabel =
+          (reqObj && typeof reqObj === 'object' ? requestTriggerMap.get(reqObj) : undefined) ??
+          fallbackTriggerLabel;
+        if (!triggerLabel) return;
+        const status = typeof r.status === 'function' ? r.status() : 0;
+        const method = (reqObj?.method?.() ?? '').toUpperCase();
+        if ((method === 'POST' || method === 'PUT') && status >= 500) {
+          const reqUrl = typeof r.url === 'function' ? r.url() : ctx.url;
+          const key = `${method}::${reqUrl}::${status}`;
+          if (!failedPostMutations.has(key)) {
+            failedPostMutations.set(key, { triggerLabel, method, url: reqUrl, status });
+          }
+        }
+      };
+      const recordAbortedPostRequest = (req: unknown, fallbackTriggerLabel: string | null) => {
+        if (!req || typeof req !== 'object') return;
+        inFlightMutationRequests.delete(req);
+        const triggerLabel = requestTriggerMap.get(req) ?? fallbackTriggerLabel;
+        if (!triggerLabel) return;
+        const rq = req as {
+          method?: () => string;
+          url?: () => string;
+          failure?: () => { errorText?: string } | null;
+        };
+        const method = (typeof rq.method === 'function' ? rq.method() : '').toUpperCase();
+        if (method !== 'POST' && method !== 'PUT') return;
+        const reqUrl = typeof rq.url === 'function' ? rq.url() : ctx.url;
+        const reason = typeof rq.failure === 'function' ? rq.failure()?.errorText : undefined;
+        const key = `${method}::${reqUrl}::0`;
+        if (!failedPostMutations.has(key)) {
+          failedPostMutations.set(key, { triggerLabel, method, url: reqUrl, status: 0, reason });
+        }
+      };
+      const onPlaybackRequest = (req: unknown) => {
+        trackOutgoingMutationRequest(req, activePlaybackLabel);
+      };
+      const onPlaybackResponse = (res: unknown) => {
+        playbackNetworkCount++;
+        recordFailedPostResponse(res, activePlaybackLabel);
+      };
+      const onPlaybackRequestFailed = (req: unknown) => {
+        recordAbortedPostRequest(req, activePlaybackLabel);
+      };
+      ctx.page.on?.('request', onPlaybackRequest);
       ctx.page.on?.('response', onPlaybackResponse);
+      ctx.page.on?.('requestfailed', onPlaybackRequestFailed);
       try {
         for (const pCtrl of playbackControls) {
           const pSel = `[data-pw-play-id="${pCtrl.selectorId}"]`;
@@ -867,9 +1463,10 @@ export const auditor: ProdWeldUrlAuditor = {
 
           const beforeNet = playbackNetworkCount;
           let clicked = false;
+          activePlaybackLabel = pCtrl.label;
           if (ctx.page.click) {
             try {
-              await ctx.page.click(pSel, { timeout: 2500 });
+              await ctx.page.click(pSel, { timeout: 400 });
               clicked = true;
             } catch {
               // fallback below
@@ -888,12 +1485,16 @@ export const auditor: ProdWeldUrlAuditor = {
               )
             );
           }
-          if (!clicked) continue;
+          if (!clicked) {
+            activePlaybackLabel = null;
+            continue;
+          }
 
           await ctx.page.waitForTimeout(80);
           const post1 = await sampleLiveness();
           await ctx.page.waitForTimeout(320);
           const post2 = await sampleLiveness();
+          activePlaybackLabel = null;
 
           const canvasChanged =
             JSON.stringify(pre1.canvasHashes) !== JSON.stringify(post1.canvasHashes) ||
@@ -953,68 +1554,81 @@ export const auditor: ProdWeldUrlAuditor = {
           }
         }
       } finally {
+        activePlaybackLabel = null;
+        ctx.page.off?.('request', onPlaybackRequest);
         ctx.page.off?.('response', onPlaybackResponse);
+        ctx.page.off?.('requestfailed', onPlaybackRequestFailed);
       }
 
       // 2b. Dead or cosmetic-only interactive control probe (class-stripped, chrome-stripped DOM diff)
+      // Also captures aborted (status 0) or >=500 POST/PUT mutations fired by safe non-destructive controls.
       checksEvaluated++;
       const discoveredControls = await ctx.page.evaluate<ProbedControlInfo[]>(DISCOVER_SAFE_CONTROLS_SCRIPT);
       const safeControls = discoveredControls.filter((c) => !DESTRUCTIVE_OR_SIDEEFFECT_LABEL_RE.test(c.label));
 
       let networkEventCount = 0;
-      const onAnyResponse = () => {
-        networkEventCount++;
+      let activeControlLabel: string | null = null;
+      const onAnyRequest = (req: unknown) => {
+        trackOutgoingMutationRequest(req, activeControlLabel);
       };
+      const onAnyResponse = (res: unknown) => {
+        networkEventCount++;
+        recordFailedPostResponse(res, activeControlLabel);
+      };
+      const onAnyRequestFailed = (req: unknown) => {
+        recordAbortedPostRequest(req, activeControlLabel);
+      };
+      ctx.page.on?.('request', onAnyRequest);
       ctx.page.on?.('response', onAnyResponse);
+      ctx.page.on?.('requestfailed', onAnyRequestFailed);
 
       try {
+        let cachedSnap: string | null = null;
+        let cachedSnapMutVersion = -1;
+        let cachedSnapScrollY = -1;
+        let cachedSnapHref = '';
+        const invalidateSnapCache = (): void => {
+          cachedSnap = null;
+          cachedSnapMutVersion = -1;
+          cachedSnapScrollY = -1;
+          cachedSnapHref = '';
+        };
+
         for (const ctrl of safeControls) {
           const selector = `[data-pw-probe-id="${ctrl.selectorId}"]`;
 
-          // Re-verify control is still attached and visible (an earlier click may have mutated client-side state
-          // and unmounted sibling controls even when window.location.href did not change).
-          let isAttached = await ctx.page.evaluate<boolean, string>(
-            (sel) => {
-              const el = document.querySelector<HTMLElement>(sel);
-              if (!el) return false;
-              const st = window.getComputedStyle(el);
-              if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
-              const r = el.getBoundingClientRect();
-              return r.width >= 4 && r.height >= 4;
-            },
-            selector
-          );
+          // Re-verify control is attached, visible, scrolled into view, and unoccluded by stacked overlays
+          let prep = await prepareAndUnoccludeControl(ctx, selector);
 
-          if (!isAttached && /^https?:\/\//i.test(originalUrl)) {
+          if (!prep.attached && /^https?:\/\//i.test(originalUrl)) {
             await ctx.page.goto(originalUrl, { waitUntil: 'load', timeout: 15000 }).catch(() => {});
-            await ctx.page.waitForTimeout(100);
+            await ctx.page.waitForTimeout(80);
             await ctx.page.evaluate<ProbedControlInfo[]>(DISCOVER_SAFE_CONTROLS_SCRIPT).catch(() => {});
-            isAttached = await ctx.page.evaluate<boolean, string>(
-              (sel) => {
-                const el = document.querySelector<HTMLElement>(sel);
-                if (!el) return false;
-                const st = window.getComputedStyle(el);
-                if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
-                const r = el.getBoundingClientRect();
-                return r.width >= 4 && r.height >= 4;
-              },
-              selector
-            );
+            invalidateSnapCache();
+            prep = await prepareAndUnoccludeControl(ctx, selector);
           }
 
-          if (!isAttached) {
+          if (!prep.attached) {
             continue;
           }
 
           if (!firstSafeControlSelector) firstSafeControlSelector = selector;
 
-          const beforeSnap = await ctx.page.evaluate<string>(NORMALIZED_DOM_SNAPSHOT_SCRIPT);
+          const beforeSnap: string =
+            cachedSnap !== null &&
+            cachedSnapMutVersion === prep.mutVersion &&
+            cachedSnapScrollY === prep.scrollY &&
+            cachedSnapHref === prep.href
+              ? cachedSnap
+              : await ctx.page.evaluate<string>(NORMALIZED_DOM_SNAPSHOT_SCRIPT);
+          const beforeMutVersion = prep.mutVersion;
           const beforeNet = networkEventCount;
           let clicked = false;
+          activeControlLabel = ctrl.label;
 
           if (ctx.page.click) {
             try {
-              await ctx.page.click(selector, { timeout: 2500 });
+              await ctx.page.click(selector, { timeout: 800 });
               clicked = true;
             } catch {
               // fallback to synthetic DOM click if element moved or obscured
@@ -1035,19 +1649,45 @@ export const auditor: ProdWeldUrlAuditor = {
           }
 
           if (!clicked) {
+            activeControlLabel = null;
             continue;
           }
 
-          await ctx.page.waitForTimeout(100);
+          // Start async settle clock AFTER the click (real or synthetic fallback) actually executed
+          const clickCompletedMs = Date.now();
+
+          // Promptly settle on real DOM mutation + 2 rAF ticks, while keeping a bounded cap (200ms)
+          // for async renders (React.lazy / startTransition) before taking afterSnap.
+          const settleRes = await ctx.page
+            .evaluate<{ mutated: boolean; mutVersion: number }>(
+              `(${WAIT_FOR_MUTATION_OR_SETTLE_SCRIPT})(${beforeMutVersion}, 200)`
+            )
+            .catch(async () => {
+              await ctx.page.waitForTimeout(100);
+              return { mutated: false, mutVersion: beforeMutVersion };
+            });
+
           let afterSnap = await ctx.page.evaluate<string>(NORMALIZED_DOM_SNAPSHOT_SCRIPT);
           let afterNet = networkEventCount;
+          let waitedExtraSettle = false;
 
-          // Allow React.lazy / startTransition async renders one extra short settle window before flagging
+          // If normalized DOM & network did not change yet (e.g. a cosmetic class toggle fired MutationObserver
+          // early while a React.lazy / startTransition chunk is still resolving), preserve the full ~220ms cap.
           if (beforeSnap === afterSnap && afterNet === beforeNet) {
-            await ctx.page.waitForTimeout(150);
-            afterSnap = await ctx.page.evaluate<string>(NORMALIZED_DOM_SNAPSHOT_SCRIPT);
-            afterNet = networkEventCount;
+            const remainingMs = Math.max(0, 220 - (Date.now() - clickCompletedMs));
+            if (remainingMs > 0) {
+              waitedExtraSettle = true;
+              await ctx.page.waitForTimeout(remainingMs);
+              afterSnap = await ctx.page.evaluate<string>(NORMALIZED_DOM_SNAPSHOT_SCRIPT);
+              afterNet = networkEventCount;
+            }
           }
+          // If a POST/PUT mutation triggered by this click is still in flight, allow up to 400ms to settle
+          for (let waitStep = 0; waitStep < 8 && inFlightMutationRequests.size > 0; waitStep++) {
+            waitedExtraSettle = true;
+            await ctx.page.waitForTimeout(50);
+          }
+          activeControlLabel = null;
 
           if (beforeSnap === afterSnap && afterNet === beforeNet) {
             findings.push({
@@ -1070,12 +1710,179 @@ export const auditor: ProdWeldUrlAuditor = {
           // Restore original URL if a safe control navigated away
           if (ctx.page.url() !== originalUrl) {
             await ctx.page.goto(originalUrl, { waitUntil: 'load', timeout: 15000 }).catch(() => {});
-            await ctx.page.waitForTimeout(100);
+            await ctx.page.waitForTimeout(80);
             await ctx.page.evaluate<ProbedControlInfo[]>(DISCOVER_SAFE_CONTROLS_SCRIPT).catch(() => {});
+            invalidateSnapCache();
+          } else {
+            // Cleanly dismiss any newly opened dialog/drawer/fixed-backdrop so subsequent controls stay unoccluded
+            const dismissedOverlay = await dismissActiveOverlays(ctx);
+            if (dismissedOverlay || waitedExtraSettle) {
+              invalidateSnapCache();
+            } else {
+              try {
+                const parsedSnap = JSON.parse(afterSnap) as { scrollY?: number; href?: string };
+                if (typeof parsedSnap.scrollY === 'number' && typeof parsedSnap.href === 'string') {
+                  cachedSnap = afterSnap;
+                  cachedSnapMutVersion = settleRes.mutVersion;
+                  cachedSnapScrollY = parsedSnap.scrollY;
+                  cachedSnapHref = parsedSnap.href;
+                } else {
+                  invalidateSnapCache();
+                }
+              } catch {
+                invalidateSnapCache();
+              }
+            }
           }
         }
       } finally {
+        activeControlLabel = null;
+        await ctx.page.evaluate(CLEANUP_MUTATION_TRACKER_SCRIPT).catch(() => {});
+        ctx.page.off?.('request', onAnyRequest);
         ctx.page.off?.('response', onAnyResponse);
+        ctx.page.off?.('requestfailed', onAnyRequestFailed);
+      }
+
+      for (const [idx, failReq] of [...failedPostMutations.values()].entries()) {
+        findings.push({
+          id: `interact-cta-failed-post-${idx}`,
+          auditorId: 'interaction-resilience',
+          bugClass: 'primary-cta-aborted-or-failed-post',
+          severity: 'P1',
+          title: `Control "${failReq.triggerLabel}" triggered ${failReq.status === 0 ? 'aborted' : `HTTP ${failReq.status}`} ${failReq.method} request`,
+          detail:
+            `Clicking non-destructive control "${failReq.triggerLabel}" fired a ${failReq.method} request to ${failReq.url} that ${failReq.status === 0 ? 'aborted (status=0)' : `failed with HTTP ${failReq.status}`}.`,
+          evidence: `trigger="${failReq.triggerLabel}" ${failReq.method} ${failReq.url} status=${failReq.status}${failReq.reason ? ` (${failReq.reason})` : ''}`.slice(0, 220),
+          url: ctx.url,
+          recommendation:
+            'Inspect the backend endpoint, CORS/CSP connect-src headers, and client AbortController/fetch error handling so primary interactive actions complete reliably.'
+        });
+      }
+
+      // 2c. Locale toggle header & <html lang> desync check (only when an explicit visible locale toggle exists)
+      checksEvaluated++;
+      try {
+        const localeToggle = await ctx.page.evaluate<LocaleToggleCandidate | null>(DISCOVER_LOCALE_TOGGLE_SCRIPT);
+        if (localeToggle && !DESTRUCTIVE_OR_SIDEEFFECT_LABEL_RE.test(localeToggle.label)) {
+          const beforeLocale = await ctx.page.evaluate<LocaleSurfaceSnapshot>(CAPTURE_LOCALE_SURFACE_SCRIPT);
+          const locSel = `[data-pw-locale-id="${localeToggle.selectorId}"]`;
+          let toggled = false;
+          try {
+            if (localeToggle.tag === 'select' && localeToggle.targetOptionValue !== undefined) {
+              toggled = Boolean(
+                await ctx.page.evaluate<boolean, { sel: string; val: string }>(
+                  ({ sel, val }) => {
+                    const el = document.querySelector<HTMLSelectElement>(sel);
+                    if (!el) return false;
+                    el.value = val;
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                    return true;
+                  },
+                  { sel: locSel, val: localeToggle.targetOptionValue }
+                )
+              );
+            } else if (ctx.page.click) {
+              try {
+                await ctx.page.click(locSel, { timeout: 400 });
+                toggled = true;
+              } catch {
+                toggled = Boolean(
+                  await ctx.page.evaluate<boolean, string>((sel) => {
+                    const el = document.querySelector<HTMLElement>(sel);
+                    if (!el) return false;
+                    el.click();
+                    return true;
+                  }, locSel)
+                );
+              }
+            } else {
+              toggled = Boolean(
+                await ctx.page.evaluate<boolean, string>((sel) => {
+                  const el = document.querySelector<HTMLElement>(sel);
+                  if (!el) return false;
+                  el.click();
+                  return true;
+                }, locSel)
+              );
+            }
+
+            if (toggled) {
+              await ctx.page.waitForTimeout(150);
+              const afterLocale = await ctx.page.evaluate<LocaleSurfaceSnapshot>(CAPTURE_LOCALE_SURFACE_SCRIPT);
+              if (
+                textsMeaningfullyDiffer(beforeLocale.mainText, afterLocale.mainText) &&
+                beforeLocale.htmlLang === afterLocale.htmlLang &&
+                beforeLocale.headerText.length >= 4 &&
+                beforeLocale.headerText === afterLocale.headerText
+              ) {
+                findings.push({
+                  id: 'interact-locale-toggle-header-desync',
+                  auditorId: 'interaction-resilience',
+                  bugClass: 'locale-toggle-header-desync',
+                  severity: 'P2',
+                  title: `Locale toggle "${localeToggle.label}" updated <main> without updating <html lang> or <header>`,
+                  detail:
+                    'Switching locales changed <main> copy while both document.documentElement.lang and the <header> title/breadcrumb remained byte-identical in the prior language.',
+                  evidence: `toggle="${localeToggle.label}" html.lang="${afterLocale.htmlLang || '(empty)'}" header="${afterLocale.headerText.slice(0, 80)}" unchanged while <main> switched`,
+                  url: ctx.url,
+                  recommendation:
+                    'Update document.documentElement.lang and translate shared <header> titles, navigation, and breadcrumbs whenever the active locale changes.'
+                });
+              }
+            }
+          } finally {
+            // Always restore the original locale before continuing
+            if (toggled) {
+              if (ctx.page.url() !== originalUrl && /^https?:\/\//i.test(originalUrl)) {
+                await ctx.page.goto(originalUrl, { waitUntil: 'load', timeout: 15000 }).catch(() => {});
+                await ctx.page.waitForTimeout(80);
+              } else if (localeToggle.tag === 'select' && localeToggle.originalOptionValue !== undefined) {
+                await ctx.page
+                  .evaluate<void, { sel: string; val: string }>(
+                    ({ sel, val }) => {
+                      const el = document.querySelector<HTMLSelectElement>(sel);
+                      if (!el) return;
+                      el.value = val;
+                      el.dispatchEvent(new Event('change', { bubbles: true }));
+                    },
+                    { sel: locSel, val: localeToggle.originalOptionValue }
+                  )
+                  .catch(() => {});
+                await ctx.page.waitForTimeout(80);
+              } else {
+                const restoreSel = localeToggle.restoreSelectorId
+                  ? `[data-pw-locale-id="${localeToggle.restoreSelectorId}"]`
+                  : locSel;
+                await ctx.page
+                  .evaluate<void, { sel: string; origLang: string; origLabel: string }>(
+                    ({ sel, origLang, origLabel }) => {
+                      const direct = document.querySelector<HTMLElement>(sel);
+                      if (direct) {
+                        direct.click();
+                        return;
+                      }
+                      // Fallback if SPA re-render stripped the synthetic data-pw-locale-id marker
+                      const langPrefix = origLang.split('-')[0] || '';
+                      const btns = [...document.querySelectorAll<HTMLElement>('button, [role="button"], a[href]')];
+                      const fallback = btns.find((el) => {
+                        const dl = (el.getAttribute('data-lang') || el.getAttribute('data-locale') || '').trim().toLowerCase();
+                        const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                        const aria = (el.getAttribute('aria-label') || '').trim().toLowerCase();
+                        if (langPrefix && (dl.split('-')[0] === langPrefix || txt === langPrefix)) return true;
+                        return Boolean(origLabel) && (aria === origLabel.toLowerCase() || txt === origLabel.toLowerCase());
+                      });
+                      fallback?.click();
+                    },
+                    { sel: restoreSel, origLang: beforeLocale.htmlLang, origLabel: localeToggle.label }
+                  )
+                  .catch(() => {});
+                await ctx.page.waitForTimeout(80);
+              }
+            }
+          }
+        }
+      } catch {
+        // Non-fatal in minimal mock page environments
       }
 
       // 3. Keyboard Tab reachability, :focus-visible indicator & live-region check
@@ -1254,10 +2061,13 @@ export const auditor: ProdWeldUrlAuditor = {
 
       if (firstSafeControlSelector && ctx.page.click) {
         try {
-          await ctx.page.click(firstSafeControlSelector, { timeout: 2000 });
-          await ctx.page.waitForTimeout(25);
-          await ctx.page.click(firstSafeControlSelector, { timeout: 2000 });
-          await ctx.page.waitForTimeout(80);
+          const prep = await prepareAndUnoccludeControl(ctx, firstSafeControlSelector);
+          if (prep.attached) {
+            await ctx.page.click(firstSafeControlSelector, { timeout: 400 });
+            await ctx.page.waitForTimeout(25);
+            await ctx.page.click(firstSafeControlSelector, { timeout: 400 });
+            await ctx.page.waitForTimeout(60);
+          }
         } catch {
           // Element may have been detached by the first click (e.g. closing modal) — not an exception error
         }
@@ -1383,7 +2193,7 @@ export const auditor: ProdWeldUrlAuditor = {
           for (const linkSel of spaLinkSelectors) {
             if (!ctx.page.click) break;
             try {
-              await ctx.page.click(linkSel, { timeout: 2000 });
+              await ctx.page.click(linkSel, { timeout: 600 });
               await ctx.page.waitForTimeout(100);
               const stillSameDoc = await ctx.page.evaluate<boolean>(`(() => window.__pwSpaToken === 1)()`);
               if (stillSameDoc) {

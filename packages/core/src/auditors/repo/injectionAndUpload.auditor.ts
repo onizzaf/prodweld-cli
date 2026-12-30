@@ -1,8 +1,16 @@
-import { findTaintedSinkCalls, parseSourceFile } from '../../analysis/astHelper.js';
+import {
+  findTaintedSinkCalls,
+  findTaintedVariableBindings,
+  parseSourceFile,
+  walkAst
+} from '../../analysis/astHelper.js';
 import { extractDbSchemaGraph } from '../../analysis/schemaExtractor.js';
 import { getImportedSanitizersForFile } from '../../runner/appContextGraph.js';
 import type { ArcContextGraphV2, AuditFinding, DbSchemaGraph, ProdWeldRepoAuditor } from '../../types.js';
-import { stripJsCommentsPreserveLines } from './lexingHelpers.js';
+import { fileParsingAndPrototypeChecks } from './checks/fileParsingAndPrototypeChecks.js';
+import { jsSandboxTemplateChecks } from './checks/jsSandboxTemplateChecks.js';
+import { getStrippedCode, stripJsCommentsPreserveLines } from './lexingHelpers.js';
+import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
 
 const AUDITOR_ID = 'injection-and-upload';
 const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
@@ -11,8 +19,8 @@ const SKIP_PATH_RE = /(?:^|\/)node_modules\/|\.(?:test|spec)\.[^/]+$|\.auditor\.
 // 1. SQL raw query interpolation
 const PRISMA_UNSAFE_RAW_RE = /\$(?:queryRawUnsafe|executeRawUnsafe)\s*\(/g;
 const DRIZZLE_SQL_RAW_RE = /\bsql\.raw\s*\(/g;
-const RAW_SQL_TEMPLATE_CALL_RE =
-  /\.(?:query|execute|raw)\s*\(\s*`\s*(?:SELECT|INSERT|UPDATE|DELETE)\b[^`]*\$\{/gi;
+const RAW_SQL_TEMPLATE_PREFIX_RE =
+  /\.(?:query|execute|raw)\s*\(\s*`\s*(?:SELECT|INSERT|UPDATE|DELETE)\b/gi;
 const TEMPLATE_INTERP_RE = /`[^`]*\$\{/;
 const STRING_CONCAT_RE = /['"`]\s*\+|\+\s*['"`]/;
 
@@ -43,9 +51,9 @@ const MULTER_OR_FORMIDABLE_RE = /\b(?:multer|formidable)\s*\(/g;
 const FORM_DATA_GET_RE = /\bformData\.get\s*\(/g;
 const UPLOAD_FILE_HINT_RE = /\b(?:file|upload|avatar|image|attachment|document|blob)\b/i;
 const UPLOAD_BINARY_HINT_RE = /\binstanceof\s+File\b|\.(?:arrayBuffer|stream)\s*\(|\.type\b|multipart\/form-data/i;
-const UPLOAD_LIMIT_RE =
-  /\b(?:limits|fileSize|maxFileSize|maxSize|MAX_FILE_SIZE|MAX_UPLOAD_BYTES|sizeLimit)\b/i;
-const UPLOAD_SIZE_CHECK_RE = /\.size\s*(?:>|>=|<|<=|===|!==)/;
+const UPLOAD_LIMIT_KEYWORD_RE =
+  /\b(?:maxFileSize|maxSize|MAX_FILE_SIZE|MAX_UPLOAD_BYTES|sizeLimit)\b/i;
+const UPLOAD_SIZE_CHECK_RE = /(?:\.size|\bfileSize)\s*(?:>|>=|<|<=|===|!==)/;
 const RISKY_SVG_HTML_RE = /(?:image\/svg\+xml|\.svg\b|text\/html|\.html\b)/i;
 const RISKY_SVG_ONLY_RE = /(?:image\/svg\+xml|\.svg\b)/i;
 const CONTENT_DISPOSITION_ATTACHMENT_RE = /Content-Disposition['"]?\s*[:=,]\s*['"`][^'"`]*attachment/i;
@@ -55,7 +63,7 @@ const SERVE_UPLOAD_CONTEXT_RE =
   /\b(?:req\.file|req\.files|formData|uploaded|upload|multer|formidable|storageKey|bucket)\b/i;
 
 // 6. Path prefix traversal (CWE-22): resolve/join + startsWith(base) without trailing path.sep
-const PATH_STARTS_WITH_RE = /([A-Za-z_$][\w$.]*)\.startsWith\s*\(\s*([A-Za-z_$][\w$.]*)\s*\)/g;
+const PATH_STARTS_WITH_RE = /(?<![A-Za-z0-9_$.])([A-Za-z_$][\w$.]*)\.startsWith\s*\(\s*([A-Za-z_$][\w$.]*)\s*\)/g;
 const PATH_RESOLVE_OR_JOIN_RE = /\bpath\.(?:resolve|join|normalize)\s*\(|(?<![.\w$])(?:resolve|join)\s*\([^)\n]*(?:__dirname|process\.cwd|dir|root|base|folder|dest|upload|storage|path)/i;
 const PATH_BINDING_HELPER_RE = /\b(?:path\.(?:resolve|join|normalize)|fs\.(?:realpathSync|promises\.realpath)|realpathSync|realpath)\s*\(/;
 const PATH_SEP_GUARD_RE =
@@ -66,7 +74,7 @@ const EXPLICIT_FS_IDENT_RE =
   /(?:dir|folder|path|file|dest|upload|storage|workspace|repo|sandbox|outDir|rootDir|baseDir|safeDir|safeRoot|resolved|candidatePath|targetPath|fullPath)/i;
 
 // 7. Raw node:http base64 upload extension-only check & inline serving without sandbox CSP/nosniff
-const BASE64_UPLOAD_RE = /Buffer\.from\s*\([^)]*,\s*['"]base64['"]\s*\)/;
+const BASE64_SUFFIX_RE = /,\s*['"]base64['"]\s*$/;
 const EXTNAME_ONLY_RE = /\bpath\.extname\s*\(/;
 const MAGIC_BYTE_CHECK_RE = /magic|subarray\s*\(\s*0|slice\s*\(\s*0|fileTypeFromBuffer|0x89|0xff,\s*0xd8|%PDF-/i;
 const INLINE_DISPOSITION_RE = /Content-Disposition['"]?\s*[:=,]\s*['"`][^'"`]*inline/i;
@@ -190,6 +198,192 @@ function hasExplicitUrlAllowlist(text: string): boolean {
   );
 }
 
+function isIdentCharCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 36
+  );
+}
+
+function isWsCharCode(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
+/**
+ * Strictly O(N) raw SQL template-literal interpolation finder (zero length cap).
+ */
+function findRawSqlTemplateCall(text: string): { index: number; evidence: string } | null {
+  if (!text.includes('`') || !text.includes('${')) return null;
+  RAW_SQL_TEMPLATE_PREFIX_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = RAW_SQL_TEMPLATE_PREFIX_RE.exec(text)) !== null) {
+    if (isCommentLine(text, m.index)) continue;
+    let i = m.index + m[0].length;
+    let hasInterp = false;
+    while (i < text.length) {
+      const ch = text.charCodeAt(i);
+      if (ch === 92) {
+        i += 2;
+        continue;
+      }
+      if (ch === 36 && i + 1 < text.length && text.charCodeAt(i + 1) === 123) {
+        hasInterp = true;
+        break;
+      }
+      if (ch === 96) {
+        break;
+      }
+      i++;
+    }
+    if (hasInterp) {
+      return { index: m.index, evidence: text.slice(m.index, Math.min(text.length, m.index + 140)) };
+    }
+    if (i > RAW_SQL_TEMPLATE_PREFIX_RE.lastIndex) {
+      RAW_SQL_TEMPLATE_PREFIX_RE.lastIndex = i + 1;
+    }
+  }
+  return null;
+}
+
+/**
+ * Strictly O(N) upload size-limit detector (no ReDoS on nested/unclosed `limits:{`,
+ * no lossy length cap on long comments/options inside `limits: { ... fileSize: ... }`).
+ */
+function hasUploadLimit(text: string): boolean {
+  if (UPLOAD_LIMIT_KEYWORD_RE.test(text)) return true;
+  if (!/limits/i.test(text) || !/fileSize/i.test(text)) return false;
+
+  const clean = stripJsCommentsPreserveLines(text, true, true);
+  const lower = clean.toLowerCase();
+  const len = lower.length;
+  const braceStack: Array<{ isLimits: boolean; hasFileSize: boolean }> = [];
+  let i = 0;
+
+  const skipWs = (pos: number): number => {
+    while (pos < len && isWsCharCode(lower.charCodeAt(pos))) pos++;
+    return pos;
+  };
+
+  while (i < len) {
+    const ch = lower.charCodeAt(i);
+
+    if (
+      ch === 108 && // 'l'
+      lower.startsWith('limits', i) &&
+      (i === 0 || !isIdentCharCode(lower.charCodeAt(i - 1))) &&
+      (i + 6 >= len || !isIdentCharCode(lower.charCodeAt(i + 6)))
+    ) {
+      let j = skipWs(i + 6);
+      if (j < len && lower.charCodeAt(j) === 58) {
+        j = skipWs(j + 1);
+        if (j < len && lower.charCodeAt(j) === 123) {
+          braceStack.push({ isLimits: true, hasFileSize: false });
+          i = j + 1;
+          continue;
+        }
+      }
+    }
+
+    if (ch === 123) {
+      braceStack.push({ isLimits: false, hasFileSize: false });
+      i++;
+      continue;
+    }
+
+    if (ch === 125) {
+      const popped = braceStack.pop();
+      if (popped && popped.isLimits && popped.hasFileSize) {
+        return true;
+      }
+      i++;
+      continue;
+    }
+
+    const top = braceStack.length > 0 ? braceStack[braceStack.length - 1] : null;
+    if (top && top.isLimits) {
+      if (
+        ch === 102 && // 'f'
+        lower.startsWith('filesize', i) &&
+        (i === 0 || !isIdentCharCode(lower.charCodeAt(i - 1))) &&
+        (i + 8 >= len || !isIdentCharCode(lower.charCodeAt(i + 8)))
+      ) {
+        const j = skipWs(i + 8);
+        if (j < len && lower.charCodeAt(j) === 58) {
+          top.hasFileSize = true;
+          i = j + 1;
+          continue;
+        }
+      }
+    }
+
+    i++;
+  }
+
+  return false;
+}
+
+/**
+ * Strictly O(N) Buffer.from(..., 'base64') finder (no ReDoS, no lossy length cap).
+ */
+function findBase64Uploads(text: string): Array<{ index: number; matchText: string; firstArg: string }> {
+  if (!text.includes('Buffer.from') || !text.includes('base64')) return [];
+  const clean = stripJsCommentsPreserveLines(text, true, true);
+  const results: Array<{ index: number; matchText: string; firstArg: string }> = [];
+  const len = clean.length;
+  const parenStack: Array<{ start: number; openParenIdx: number; firstCommaIdx: number } | null> = [];
+  let i = 0;
+
+  while (i < len) {
+    const ch = clean.charCodeAt(i);
+
+    if (
+      ch === 66 && // 'B'
+      clean.startsWith('Buffer.from', i) &&
+      (i === 0 || !isIdentCharCode(clean.charCodeAt(i - 1))) &&
+      (i + 11 >= len || !isIdentCharCode(clean.charCodeAt(i + 11)))
+    ) {
+      let j = i + 11;
+      while (j < len && isWsCharCode(clean.charCodeAt(j))) j++;
+      if (j < len && clean.charCodeAt(j) === 40) {
+        parenStack.push({ start: i, openParenIdx: j, firstCommaIdx: -1 });
+        i = j + 1;
+        continue;
+      }
+    }
+
+    if (ch === 40) {
+      parenStack.push(null);
+    } else if (ch === 44) {
+      const top = parenStack.length > 0 ? parenStack[parenStack.length - 1] : null;
+      if (top && top.firstCommaIdx === -1) {
+        top.firstCommaIdx = i;
+      }
+    } else if (ch === 41) {
+      const popped = parenStack.pop();
+      if (popped) {
+        const tailStart = Math.max(popped.openParenIdx + 1, i - 32);
+        const tailSlice = text.slice(tailStart, i);
+        if (BASE64_SUFFIX_RE.test(tailSlice)) {
+          const matchText = text.slice(popped.start, i + 1);
+          const commaIdx = popped.firstCommaIdx;
+          const firstArg =
+            commaIdx > popped.openParenIdx && commaIdx < i
+              ? text.slice(popped.openParenIdx + 1, commaIdx).trim()
+              : '';
+          results.push({ index: popped.start, matchText, firstArg });
+        }
+      }
+    }
+
+    i++;
+  }
+
+  return results;
+}
+
 function detectSqlInterpolation(text: string): { index: number; evidence: string } | null {
   PRISMA_UNSAFE_RAW_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
@@ -214,9 +408,9 @@ function detectSqlInterpolation(text: string): { index: number; evidence: string
     }
   }
 
-  const tplMatch = findFirstNonCommentMatch(text, RAW_SQL_TEMPLATE_CALL_RE);
-  if (tplMatch) {
-    return { index: tplMatch.index, evidence: tplMatch[0].slice(0, 140) };
+  const tplHit = findRawSqlTemplateCall(text);
+  if (tplHit) {
+    return tplHit;
   }
 
   return null;
@@ -229,7 +423,7 @@ function extractEnclosingFunctionSnippet(text: string, filePath: string, targetL
   let bestText = '';
   let bestSpan = Infinity;
 
-  const visit = (node: any): void => {
+  walkAst(ts, sourceFile, (node) => {
     if (
       ts.isFunctionDeclaration(node) ||
       ts.isFunctionExpression(node) ||
@@ -246,9 +440,7 @@ function extractEnclosingFunctionSnippet(text: string, filePath: string, targetL
         }
       }
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  });
   return bestText;
 }
 
@@ -257,6 +449,9 @@ function detectSsrf(
   filePath = 'module.ts',
   extraSanitizers?: readonly string[]
 ): { index: number; evidence: string; line?: number } | null {
+  if (!/\b(?:fetch|axios)\b/.test(text)) {
+    return null;
+  }
   const builtinUrlGuards = [
     'isSafeUrl',
     'isAllowedUrl',
@@ -334,18 +529,89 @@ function detectSsrf(
   return null;
 }
 
-const REDIRECT_ALLOWLIST_RE = /\b(?:ALLOWED(?:_REDIRECTS|_PATHS|_ORIGINS|_URLS)?\.has|isAllowedRedirect|validateRedirect|safeRedirect)\s*\(/i;
+const REDIRECT_ALLOWLIST_RE = /\b(?:ALLOWED(?:_REDIRECTS|_PATHS|_ORIGINS|_URLS)?\.has|isAllowedRedirect|validateRedirect)\s*\(/i;
+const REDIRECT_WRAPPER_NAMES = ['safeRedirect', 'safeNext', 'sanitizeNext', 'sanitizeRedirect', 'normalizeRedirect'] as const;
+const REDIRECT_WRAPPER_RE = /\b(?:safeRedirect|safeNext|sanitizeNext|sanitizeRedirect|normalizeRedirect)\s*\(/i;
+const STATIC_SAFE_REDIRECT_URL_RE =
+  /^\s*new\s+URL\s*\(\s*['"`]\/(?!\/)[^'"`$]*['"`]\s*,\s*(?:requestUrl|reqUrl|url|request\.nextUrl)\.origin\s*\)\s*$/;
+
+function isRegexAllowlistedLocaleVar(varName: string, sourceText: string): boolean {
+  const esc = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // Matches `const m = ...match(/^\/(en|fi|sv)(\/|$)/); ... userLocale = m[1];` where capture group 1 is strictly alphanumeric locale tokens
+  const matchVarRe = new RegExp(
+    `\\b(?:const|let|var)\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\s*=[^;\\n]*\\.match\\s*\\(\\s*\\/\\^\\\\\\/\\(([a-z]{2}(?:-[a-z]{2})?(?:\\|[a-z]{2}(?:-[a-z]{2})?)*)\\)(?:\\(\\\\\\/\\|\\$\\)|\\\\\\/\\|\\$|\\$)\\/[i]?\\s*\\)`,
+    'i'
+  );
+  const m = matchVarRe.exec(sourceText);
+  if (!m?.[1]) return false;
+  const matchIdent = m[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const assignRe = new RegExp(`\\b${esc}\\s*=\\s*${matchIdent}\\s*\\[\\s*1\\s*\\]`);
+  return assignRe.test(sourceText);
+}
+
+function isStaticRelativeUrlConstruction(
+  argText: string,
+  sourceText: string,
+  taintedVars?: ReadonlyMap<string, string>
+): boolean {
+  const trimmed = argText.trim();
+  // Pure static relative path literal `new URL('/login?error=auth-failed', requestUrl.origin)` (zero interpolation)
+  if (/^new\s+URL\s*\(\s*['"`]\/(?!\/)[^'"`$]*['"`]\s*,\s*[^,)]+\.origin\s*\)$/.test(trimmed)) {
+    return true;
+  }
+  // Static relative path or allowlisted/untainted locale-prefixed URL variable built strictly with requestUrl.origin
+  if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(trimmed)) {
+    const esc = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Check regex-allowlisted locale URL variable even when searchParams.append(tainted) or referer-derived regex match caused taint propagation
+    const localeDeclRe = new RegExp(
+      `\\b(?:const|let|var)\\s+${esc}\\s*=\\s*new\\s+URL\\s*\\(\\s*\`\\/\\$\\{(locale|userLocale|defaultLocale|lang)\\}\\/[^\`$]*\`\\s*,\\s*[^,)]+\\.origin\\s*\\)`
+    );
+    const localeMatch = localeDeclRe.exec(sourceText);
+    const isReassigned = new RegExp(`(?<!(?:const|let|var)\\s+)\\b${esc}\\s*=(?!=)`).test(sourceText);
+    if (
+      localeMatch?.[1] &&
+      !isReassigned &&
+      (!taintedVars?.has(localeMatch[1]) || isRegexAllowlistedLocaleVar(localeMatch[1], sourceText))
+    ) {
+      return true;
+    }
+
+    // If AST taint tracking proves this variable was initialized or reassigned from untrusted input, never exempt it!
+    if (taintedVars?.has(trimmed)) {
+      return false;
+    }
+    const staticDeclRe = new RegExp(
+      `\\b(?:const|let|var)\\s+${esc}\\s*=\\s*new\\s+URL\\s*\\(\\s*['"\`]\\/(?!\\/)[^'"\`$]*['"\`]\\s*,\\s*[^,)]+\\.origin\\s*\\)`
+    );
+    if (staticDeclRe.test(sourceText)) {
+      return true;
+    }
+  }
+  return STATIC_SAFE_REDIRECT_URL_RE.test(trimmed);
+}
 
 function detectOpenRedirect(
   text: string,
   filePath = 'module.ts',
   extraSanitizers?: readonly string[]
 ): { index: number; evidence: string; line?: number } | null {
-  if (REDIRECT_ALLOWLIST_RE.test(text)) return null;
-  const redirectSanitizers = (extraSanitizers ?? []).filter((fn) => /Redirect|Url|Origin|Host/i.test(fn));
-  if (redirectSanitizers.length > 0 && new RegExp(`\\b(?:${redirectSanitizers.join('|')})\\s*\\(`).test(text)) {
+  if (!/\bredirect\b/.test(text)) {
     return null;
   }
+  const codeNoComments = stripJsCommentsPreserveLines(text);
+  if (REDIRECT_ALLOWLIST_RE.test(codeNoComments)) return null;
+  const redirectSanitizers = [
+    ...(extraSanitizers ?? []).filter((fn) => /Redirect|Url|Origin|Host/i.test(fn)),
+    ...REDIRECT_WRAPPER_NAMES
+  ];
+  const externalRedirectSanitizers = (extraSanitizers ?? []).filter((fn) => /Redirect|Url|Origin|Host/i.test(fn));
+  if (
+    externalRedirectSanitizers.length > 0 &&
+    new RegExp(`\\b(?:${externalRedirectSanitizers.join('|')})\\s*\\(`).test(codeNoComments)
+  ) {
+    return null;
+  }
+  const taintedVars = findTaintedVariableBindings(text, filePath, redirectSanitizers);
 
   REDIRECT_CALL_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
@@ -359,6 +625,8 @@ function detectOpenRedirect(
     const targetArg = /^\d{3}$/.test(args[0]!) ? (args[1] ?? '') : args[0]!;
     if (!targetArg) continue;
     if (INLINE_RELATIVE_GUARD_RE.test(targetArg)) continue;
+    if (REDIRECT_WRAPPER_RE.test(targetArg)) continue;
+    if (isStaticRelativeUrlConstruction(targetArg, text, taintedVars)) continue;
 
     if (UNTRUSTED_REDIRECT_RE.test(targetArg)) {
       return { index: m.index, evidence: `${m[0]}${targetArg})`.slice(0, 140) };
@@ -372,7 +640,12 @@ function detectOpenRedirect(
       ['res.redirect', 'NextResponse.redirect', 'redirect'],
       filePath,
       redirectSanitizers
-    );
+    ).filter((hit) => {
+      const openIdx = hit.text.indexOf('(');
+      const args = openIdx >= 0 ? splitTopLevelArgs(hit.text.slice(openIdx)) : [];
+      const targetArg = args.length > 0 && /^\d{3}$/.test(args[0]!) ? (args[1] ?? '') : (args[0] ?? '');
+      return !isStaticRelativeUrlConstruction(targetArg, text, taintedVars);
+    });
     if (taintedHits.length > 0) {
       const hit = taintedHits[0]!;
       return { index: 0, line: hit.line, evidence: `${hit.text.slice(0, 100)} (tainted from ${hit.sourceExpr})`.slice(0, 140) };
@@ -416,6 +689,12 @@ function detectMassAssignment(
 
   // Wave H AST check: permissive Zod (.passthrough() / z.any() / z.record()) or raw req.json()
   // variables passed directly to Prisma / Drizzle / Supabase writes.
+  if (
+    !/(?:\.passthrough\s*\(|\bz\.(?:any|record)\s*\(|\.(?:json)\s*\(\s*\))/.test(text) ||
+    !/\.(?:create|update|upsert|insert|set|values)\s*\(/.test(text)
+  ) {
+    return null;
+  }
   const parsed = parseSourceFile(filePath, text);
   if (!parsed) return null;
   const { ts, sourceFile } = parsed;
@@ -423,7 +702,7 @@ function detectMassAssignment(
   const permissiveSchemaNames = new Set<string>();
   const permissiveVars = new Map<string, string>();
 
-  const collect = (node: any): void => {
+  walkAst(ts, sourceFile, (node) => {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
       const initText = node.initializer.getText(sourceFile);
       if (/\.passthrough\s*\(\s*\)|\bz\.(?:any|record)\s*\(/.test(initText)) {
@@ -444,15 +723,13 @@ function detectMassAssignment(
         }
       }
     }
-    ts.forEachChild(node, collect);
-  };
-  collect(sourceFile);
+  });
 
   if (permissiveVars.size === 0) return null;
 
   let astHit: { index: number; line: number; evidence: string; touchesPrivilegedSchema: boolean } | null = null;
-  const visitCalls = (node: any): void => {
-    if (astHit) return;
+  walkAst(ts, sourceFile, (node) => {
+    if (astHit) return 'stop';
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
       const method = node.expression.name.text;
       if (/^(?:create|update|upsert|insert|set|values)$/.test(method)) {
@@ -460,7 +737,7 @@ function detectMassAssignment(
         for (const [varName, origin] of permissiveVars.entries()) {
           const esc = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
           const directSpreadOrDataRe = new RegExp(
-            `(?:\\bdata\\s*:\\s*(?:${esc}|\\{\\s*\\.\\.\\.\\s*${esc})|\\.(?:set|values|update|insert)\\s*\\(\\s*(?:${esc}|\\{\\s*\\.\\.\\.\\s*${esc})\\s*\\))`
+            `(?:\\bdata\\s*:\\s*(?:${esc}\\b|\\{[^}]*\\.\\.\\.\\s*${esc}\\b|Object\\.assign\\s*\\([^)]*\\b${esc}\\b)|\\.(?:set|values|update|insert)\\s*\\(\\s*(?:${esc}\\s*\\)|\\[?\\s*\\{[^}]*\\.\\.\\.\\s*${esc}\\b|Object\\.assign\\s*\\([^)]*\\b${esc}\\b))`
           );
           if (directSpreadOrDataRe.test(callText)) {
             const pos = node.getStart(sourceFile);
@@ -471,14 +748,12 @@ function detectMassAssignment(
               evidence: `${callText.replace(/\s+/g, ' ').slice(0, 100)} (${origin})`.slice(0, 140),
               touchesPrivilegedSchema: hasPrivilegedTableForExpr(callText)
             };
-            return;
+            return 'stop';
           }
         }
       }
     }
-    ts.forEachChild(node, visitCalls);
-  };
-  visitCalls(sourceFile);
+  });
   return astHit;
 }
 
@@ -493,7 +768,18 @@ function isVarPathBoundInFile(text: string, ident: string): boolean {
 }
 
 function detectPathPrefixTraversal(text: string): { index: number; evidence: string } | null {
+  if (!text.includes('.startsWith')) return null;
   if (!PATH_RESOLVE_OR_JOIN_RE.test(text) && !PATH_BINDING_HELPER_RE.test(text)) return null;
+  const boundCache = new Map<string, boolean>();
+  const isCachedPathBound = (ident: string): boolean => {
+    const key = ident.split('.')[0]?.trim() ?? '';
+    if (!key) return false;
+    const hit = boundCache.get(key);
+    if (hit !== undefined) return hit;
+    const res = isVarPathBoundInFile(text, key);
+    boundCache.set(key, res);
+    return res;
+  };
   PATH_STARTS_WITH_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = PATH_STARTS_WITH_RE.exec(text)) !== null) {
@@ -518,8 +804,8 @@ function detectPathPrefixTraversal(text: string): { index: number; evidence: str
     const hasLocalPathOp =
       PATH_RESOLVE_OR_JOIN_RE.test(localWin) ||
       PATH_BINDING_HELPER_RE.test(localWin) ||
-      isVarPathBoundInFile(text, receiverExpr) ||
-      isVarPathBoundInFile(text, baseExpr);
+      isCachedPathBound(receiverExpr) ||
+      isCachedPathBound(baseExpr);
     if (!hasLocalPathOp) continue;
 
     const guardStart = Math.max(0, m.index - 220);
@@ -538,19 +824,49 @@ function detectPathPrefixTraversal(text: string): { index: number; evidence: str
   return null;
 }
 
+const AI_SDK_BASE64_RESPONSE_RE = /\b(?:inlineData\.data|b64_json|bytesBase64Encoded|generatedImages|candidates\s*\[)/;
+
+function isAiSdkBase64Arg(argExpr: string, matchIndex: number, text: string): boolean {
+  const rootVar = argExpr.split('.')[0]?.trim() ?? '';
+  if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(rootVar)) {
+    const esc = rootVar.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const declRe = new RegExp(`\\b(?:const|let|var)\\s+${esc}\\s*=\\s*([^;\\n]+)`, 'g');
+    let dm: RegExpExecArray | null;
+    while ((dm = declRe.exec(text)) !== null) {
+      if (dm[1] && AI_SDK_BASE64_RESPONSE_RE.test(dm[1])) return true;
+    }
+    // Match Vertex AI / Imagen callback parameter e.g. `generatedImages.forEach((imageData) => Buffer.from(imageData.imageBytes, 'base64'))`
+    if (
+      /\.imageBytes$/.test(argExpr) &&
+      /\bbytesBase64Encoded\b/.test(text) &&
+      new RegExp(`generatedImages\\s*\\.\\s*(?:forEach|map)\\s*\\(\\s*\\(?\\s*${esc}\\b`).test(
+        text.slice(Math.max(0, matchIndex - 420), matchIndex)
+      )
+    ) {
+      return true;
+    }
+  }
+  // Check immediate preceding lines for inline `if (part.inlineData) ... Buffer.from(x, 'base64')`
+  const localPrefix = text.slice(Math.max(0, matchIndex - 140), matchIndex);
+  return /\b(?:part\.inlineData\.data|prediction\.bytesBase64Encoded)\b/.test(localPrefix);
+}
+
 function detectUnsafeUpload(text: string): { index: number; evidence: string; reason: string } | null {
-  const b64Match = findFirstNonCommentMatch(text, new RegExp(BASE64_UPLOAD_RE.source, 'g'));
   if (
-    b64Match &&
     EXTNAME_ONLY_RE.test(text) &&
     !MAGIC_BYTE_CHECK_RE.test(text) &&
     /(?:file|upload|avatar|image|attachment|document|blob|filename)/i.test(text)
   ) {
-    return {
-      index: b64Match.index,
-      evidence: b64Match[0].slice(0, 120),
-      reason: 'Base64/Buffer upload validates only path.extname() without inspecting file magic bytes.'
-    };
+    for (const b64Hit of findBase64Uploads(text)) {
+      if (isCommentLine(text, b64Hit.index)) continue;
+      if (AI_SDK_BASE64_RESPONSE_RE.test(b64Hit.matchText)) continue;
+      if (b64Hit.firstArg && isAiSdkBase64Arg(b64Hit.firstArg, b64Hit.index, text)) continue;
+      return {
+        index: b64Hit.index,
+        evidence: b64Hit.matchText.slice(0, 120),
+        reason: 'Base64/Buffer upload validates only path.extname() without inspecting file magic bytes.'
+      };
+    }
   }
 
   const inlineMatch = findFirstNonCommentMatch(text, new RegExp(INLINE_DISPOSITION_RE.source, 'gi'));
@@ -570,7 +886,7 @@ function detectUnsafeUpload(text: string): { index: number; evidence: string; re
   const uploadMatch = libMatch ?? (isFormUpload ? formMatch : null);
 
   if (uploadMatch) {
-    const hasLimit = UPLOAD_LIMIT_RE.test(text) || UPLOAD_SIZE_CHECK_RE.test(text);
+    const hasLimit = hasUploadLimit(text) || UPLOAD_SIZE_CHECK_RE.test(text);
     if (!hasLimit) {
       return {
         index: uploadMatch.index,
@@ -614,8 +930,21 @@ const TEMPLATE_COMPILER_SINK_RE =
 const UNTRUSTED_CODE_SOURCE_RE =
   /\b(?:req\.(?:body|query|params)|searchParams\.get|userCode|userInput|userTemplate|prompt|expr|formula|payload)\b/;
 
-function detectJsTemplateSandboxEscape(source: string): { index: number; evidence: string; reason: string } | null {
-  const clean = stripJsCommentsPreserveLines(source);
+function detectJsTemplateSandboxEscape(
+  source: string,
+  getStripped?: () => string
+): { index: number; evidence: string; reason: string } | null {
+  if (
+    !source.includes('vm2') &&
+    !source.includes('Function') &&
+    !source.includes('vm.') &&
+    !source.includes('.render') &&
+    !source.includes('.compile') &&
+    !source.includes('.template')
+  ) {
+    return null;
+  }
+  const clean = getStripped ? getStripped() : stripJsCommentsPreserveLines(source);
   const vm2Hit = VM2_IMPORT_RE.exec(clean);
   if (vm2Hit) {
     return {
@@ -670,9 +999,11 @@ export const auditor: ProdWeldRepoAuditor = {
     'mass-assignment-orm-write',
     'unsafe-file-upload-handling',
     'path-prefix-traversal',
-    'js-template-sandbox-escape'
+    'js-template-sandbox-escape',
+    ...jsSandboxTemplateChecks.bugClasses,
+    ...fileParsingAndPrototypeChecks.bugClasses
   ],
-  run(ctx) {
+  async run(ctx) {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
     const arcV2 = ctx.appContext as Partial<ArcContextGraphV2> | undefined;
@@ -795,7 +1126,7 @@ export const auditor: ProdWeldRepoAuditor = {
         });
       }
 
-      const sandboxHit = detectJsTemplateSandboxEscape(text);
+      const sandboxHit = detectJsTemplateSandboxEscape(text, () => getStrippedCode(file));
       if (sandboxHit) {
         findings.push({
           id: `js-template-sandbox-escape-${normPath}`,
@@ -814,10 +1145,28 @@ export const auditor: ProdWeldRepoAuditor = {
     }
 
     const hasFail = findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
-    return {
-      status: hasFail ? 'FAIL' : 'PASS',
+    const hostOut = {
+      status: (hasFail ? 'FAIL' : 'PASS') as 'FAIL' | 'PASS',
       checksEvaluated: Math.max(checksEvaluated, 1),
       findings
     };
+    const sandboxOut = await jsSandboxTemplateChecks.run(ctx);
+    const parseOut = await fileParsingAndPrototypeChecks.run(ctx);
+    return mergeRepoAuditorOutputs(AUDITOR_ID, [
+      {
+        output: hostOut,
+        bugClasses: [
+          'sql-raw-query-interpolation',
+          'ssrf-unvalidated-fetch',
+          'open-redirect-unvalidated',
+          'mass-assignment-orm-write',
+          'unsafe-file-upload-handling',
+          'path-prefix-traversal',
+          'js-template-sandbox-escape'
+        ]
+      },
+      { output: sandboxOut, bugClasses: jsSandboxTemplateChecks.bugClasses },
+      { output: parseOut, bugClasses: fileParsingAndPrototypeChecks.bugClasses }
+    ]);
   }
 };

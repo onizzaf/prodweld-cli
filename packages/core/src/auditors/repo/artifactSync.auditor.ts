@@ -377,9 +377,13 @@ export function createArtifactSyncAuditor(deps?: {
         if (robotsFile) {
           checksEvaluated++;
           const robotsText = robotsFile.readText();
-          const sitemapDirectives = [...robotsText.matchAll(/^\s*Sitemap:\s*(\S+)/gim)]
-            .map((m) => (m[1] ?? '').trim())
-            .filter(Boolean);
+          const sitemapMatches = [...robotsText.matchAll(/^[ \t]*Sitemap:\s*(\S+)/gim)];
+          const sitemapDirectives = sitemapMatches
+            .map((m) => ({
+              url: (m[1] ?? '').trim(),
+              line: robotsText.slice(0, m.index ?? 0).split('\n').length
+            }))
+            .filter((x) => Boolean(x.url));
 
           if (sitemapFile && sitemapDirectives.length === 0) {
             findings.push({
@@ -391,16 +395,34 @@ export function createArtifactSyncAuditor(deps?: {
               detail: `${sitemapRel} exists alongside ${robotsRel}, but ${robotsRel} does not declare a Sitemap: URL.`,
               evidence: `${robotsRel} lacks Sitemap: directive while ${sitemapRel} is present`,
               filePath: robotsRel,
+              line: 1,
               recommendation: 'Add "Sitemap: https://<your-domain>/sitemap.xml" to robots.txt.'
             });
           }
 
-          for (const dirUrl of sitemapDirectives) {
+          const hasDynamicSitemapRoute = (targetPath: string): boolean => {
+            if (!/sitemap(?:\.xml)?$/i.test(targetPath)) return false;
+            const stem = targetPath.replace(/\.xml$/i, '');
+            const dynamicRe = new RegExp(
+              `(?:^|/)(?:${targetPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/\\+server\\.[a-z]+|(?:src/)?app/${stem}\\.[a-z]+|(?:src/)?pages/${targetPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.[a-z]+|api/${stem}/route\\.[a-z]+)$`,
+              'i'
+            );
+            for (const rel of fileMap.keys()) {
+              if (dynamicRe.test(rel.replace(/\\/g, '/'))) return true;
+            }
+            return false;
+          };
+
+          for (const { url: dirUrl, line: dirLine } of sitemapDirectives) {
             try {
               const parsed = new URL(dirUrl);
               if (!canonicalOrigin) canonicalOrigin = parsed.origin.toLowerCase();
               const targetPath = parsed.pathname.replace(/^\/+/, '');
-              if (targetPath && !fileExistsInRepo(ctx.repoRoot, fileMap, posixJoin(root, targetPath))) {
+              if (
+                targetPath &&
+                !fileExistsInRepo(ctx.repoRoot, fileMap, posixJoin(root, targetPath)) &&
+                !hasDynamicSitemapRoute(targetPath)
+              ) {
                 findings.push({
                   id: `manifest-robots-broken-sitemap-${targetPath.replace(/[^a-z0-9]+/gi, '-')}`,
                   auditorId: 'artifact-sync',
@@ -410,6 +432,7 @@ export function createArtifactSyncAuditor(deps?: {
                   detail: `${robotsRel} declares "Sitemap: ${dirUrl}", but "${posixJoin(root, targetPath)}" does not exist.`,
                   evidence: `Sitemap: ${dirUrl} -> missing ${posixJoin(root, targetPath)}`,
                   filePath: robotsRel,
+                  line: dirLine,
                   recommendation: 'Generate the referenced sitemap file or update the Sitemap: path in robots.txt.'
                 });
               }
@@ -418,6 +441,7 @@ export function createArtifactSyncAuditor(deps?: {
                 id: `manifest-robots-invalid-sitemap-url`,
                 auditorId: 'artifact-sync',
                 bugClass: 'robots-sitemap-mismatch',
+                line: dirLine,
                 severity: 'P1',
                 title: `Invalid Sitemap: URL in robots.txt ("${dirUrl}")`,
                 detail: 'robots.txt Sitemap directives must use an absolute https:// URL.',

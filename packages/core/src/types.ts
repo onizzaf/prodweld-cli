@@ -61,6 +61,19 @@ export interface AuditFinding {
   adjudicationReason?: string;
   /** Verification proof summary when WeldArbiter confirms a finding. */
   adjudicationProof?: string;
+  /** Proof tier classifying how this finding was verified. */
+  proofTier?: 'PROVEN' | 'AST_VERIFIED' | 'HEURISTIC';
+  /** Short rationale explaining the verification proof basis. */
+  proofBasis?: string;
+  /** Signal importance tier for executive/triage prioritization. */
+  signalTier?: 'user-impact' | 'defense-in-depth' | 'hygiene';
+  /** Optional sibling-file cluster metadata when the same root cause spans multiple files. */
+  siblingCluster?: {
+    rootCauseKey: string;
+    totalFiles: number;
+    untouchedSiblingCount?: number;
+    siblingFiles: string[];
+  };
 }
 
 export type CompoundChainConfidence = 'PROVEN' | 'LIKELY' | 'HYPOTHESIS';
@@ -316,8 +329,10 @@ export interface RepoAuditContext {
   online?: boolean;
   /** Opt-in local Semgrep SAST scan (--semgrep). Default false. */
   semgrep?: boolean;
-  /** Optional max git commit depth for git-history secret scanning (--git-history-limit). */
+  /** Optional max git commit depth for git-history secret scanning (--git-history-limit). 0 disables git history scanning. */
   gitHistoryLimit?: number;
+  /** Skip git-history secret scanning completely (e.g. fast live-edit guard). */
+  skipGitHistory?: boolean;
   /** Strictly opt-in read-only secret liveness verification (--verify-secrets). Default false. */
   verifySecrets?: boolean;
   /** Declarative target capabilities from prodweld.config.ts or CLI options. */
@@ -352,6 +367,8 @@ export interface UrlTelemetry {
   /** Byte-0 PerformanceObserver metrics captured via page.addInitScript() */
   coreWebVitals?: CoreWebVitals;
   consoleErrors: string[];
+  /** Optional parallel emitting script/frame URLs captured via Playwright msg.location().url */
+  consoleErrorLocations?: Array<string | undefined>;
   pageErrors: string[];
   networkRecords: NetworkRecord[];
 }
@@ -654,8 +671,10 @@ export interface RunAuditOptions {
   changedFiles?: readonly string[];
   /** Git base ref for PR-diff incremental mode (e.g., origin/main or HEAD~1). */
   baseRef?: string;
-  /** Optional max git commit depth for git-history secret scanning (--git-history-limit). */
+  /** Optional max git commit depth for git-history secret scanning (--git-history-limit). 0 disables git history scanning. */
   gitHistoryLimit?: number;
+  /** Skip git-history secret scanning completely (e.g. fast live-edit guard). */
+  skipGitHistory?: boolean;
   /** Strictly opt-in read-only secret liveness verification (--verify-secrets). Default false. */
   verifySecrets?: boolean;
   /** Optional 2-token Tenant-A vs Tenant-B auth headers for BOLA/IDOR differential fuzzing. */
@@ -679,6 +698,10 @@ export interface RunAuditOptions {
   trustTargetScripts?: boolean;
   /** Opt-in static-guided 2-token live BOLA differential probing (--bola). Default false. */
   bola?: boolean;
+  /** Enable repo-local adaptive calibration from fp-inbox.json (with unbypassable P0 safety rail). Default true. */
+  adaptiveCalibration?: boolean;
+  /** Optional explicit exchange directory override for repo-local fp-inbox.json calibration. */
+  adaptiveExchangeDir?: string;
 }
 
 export interface ProdWeldConfig {
@@ -973,6 +996,7 @@ export interface DbSchemaGraph {
     checksAuthUid: boolean;
   }>;
   viewsWithoutSecurityInvoker: Array<{ name: string; filePath: string; line: number }>;
+  droppedTables?: string[];
   migrationCount: number;
 }
 

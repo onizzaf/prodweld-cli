@@ -1,4 +1,4 @@
-import { parseSourceFile } from '../../analysis/astHelper.js';
+import { parseSourceFile, walkAst } from '../../analysis/astHelper.js';
 import { extractDbSchemaGraph } from '../../analysis/schemaExtractor.js';
 import type {
   ArcContextGraphV2,
@@ -7,15 +7,102 @@ import type {
   ProdWeldRepoAuditor,
   SecurityTheaterStubEntry
 } from '../../types.js';
-import { stripJsCommentsPreserveLines } from './lexingHelpers.js';
+import { disabledButtonA11yChecks } from './checks/disabledButtonA11yChecks.js';
+import { hashRouterQueryChecks } from './checks/hashRouterQueryChecks.js';
+import { extractDelimitedWindow, getStrippedCode, stripJsCommentsPreserveLines } from './lexingHelpers.js';
+import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
 
 const AUDITOR_ID = 'vibe-code-structural';
 const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
 const SKIP_PATH_RE =
   /(?:^|\/)(?:node_modules|\.git|dist|out|coverage|fixtures|__tests__)\/|\.(?:test|spec)\.[^/]+$|\.auditor\.ts$/i;
 
-const ORM_QUERY_RE =
-  /(?:prisma\.[A-Za-z0-9_]+\.(?:findUnique|findFirst|findMany|count)|db\.select\s*\([^)]*\)\.from|(?:\w+Model|User|Order|Account)\.(?:findById|findOne))\s*\(/;
+const ORM_SIMPLE_QUERY_RE =
+  /\b(?:prisma\.[A-Za-z0-9_]+\.(?:findUnique|findFirst|findMany|count)|(?:[A-Za-z0-9_]+Model|User|Order|Account)\.(?:findById|findOne))\s*\(/;
+
+function isIdentCharCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 36
+  );
+}
+
+function isWsCharCode(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
+/**
+ * Strictly O(N) ORM query detector (no ReDoS, no lossy length caps):
+ * - Matches Prisma/Model simple calls via word-anchored regex.
+ * - Matches `db.select(...).from(` of arbitrary length in a single linear pass
+ *   over comment-stripped text with string/template skipping and a paren stack.
+ */
+function hasOrmQuery(text: string): boolean {
+  if (
+    (text.includes('prisma.') ||
+      text.includes('Model.') ||
+      text.includes('User.') ||
+      text.includes('Order.') ||
+      text.includes('Account.')) &&
+    ORM_SIMPLE_QUERY_RE.test(text)
+  ) {
+    return true;
+  }
+  if (!text.includes('db.select') || !text.includes('.from')) {
+    return false;
+  }
+
+  const clean = stripJsCommentsPreserveLines(text, true, true);
+  const len = clean.length;
+  const parenStack: boolean[] = [];
+  let i = 0;
+
+  while (i < len) {
+    const ch = clean.charCodeAt(i);
+
+    if (
+      ch === 100 &&
+      clean.startsWith('db.select', i) &&
+      (i === 0 || !isIdentCharCode(clean.charCodeAt(i - 1)))
+    ) {
+      let j = i + 9;
+      if (j < len && !isIdentCharCode(clean.charCodeAt(j))) {
+        while (j < len && isWsCharCode(clean.charCodeAt(j))) j++;
+        if (j < len && clean.charCodeAt(j) === 40) {
+          parenStack.push(true);
+          i = j + 1;
+          continue;
+        }
+      }
+    }
+
+    if (ch === 40) {
+      parenStack.push(false);
+    } else if (ch === 41) {
+      const wasDbSelect = parenStack.pop();
+      if (wasDbSelect) {
+        let j = i + 1;
+        while (j < len && isWsCharCode(clean.charCodeAt(j))) j++;
+        if (clean.startsWith('.from', j)) {
+          let k = j + 5;
+          if (k < len && !isIdentCharCode(clean.charCodeAt(k))) {
+            while (k < len && isWsCharCode(clean.charCodeAt(k))) k++;
+            if (k < len && clean.charCodeAt(k) === 40) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+
+    i++;
+  }
+
+  return false;
+}
 
 const BALANCE_VAR_RE = /\b(?:balance|credits?|inventory|stock|walletBalance|quotaRemaining)\b/i;
 const ATOMIC_GUARD_RE = /\$transaction\b|\.transaction\s*\(|FOR\s+UPDATE|\b(?:decrement|increment)\s*:|sql`[^`]*-\s*\$\{/i;
@@ -28,12 +115,632 @@ const MONEY_MUTATION_CALL_RE =
 const IDEMPOTENCY_GUARD_RE =
   /\b(?:idempotencyKey|idempotency_key|Idempotency-Key|idempotency|processedEvents|seenEvents|webhookEvents|alreadyProcessed|upsert|onConflictDoNothing|onConflictDoUpdate|dedupKey)\b/i;
 
-const HONO_UNSAFE_CORS_RE = /\bcors\s*\(\s*\{[^}]*origin\s*:\s*['"]\*['"][^}]*credentials\s*:\s*true/s;
+/**
+ * Strictly O(N) Hono cors({ origin: "*", credentials: true }) detector (no ReDoS, no length cap):
+ * Single-pass brace-stack scan over comment-stripped text supporting arbitrary block length
+ * and either property order.
+ */
+function findUnsafeHonoCors(text: string): { index: number; evidence: string } | null {
+  if (!text.includes('cors')) return null;
+  const clean = stripJsCommentsPreserveLines(text, true, true);
+  const len = clean.length;
+  type CorsFrame = { start: number; hasOriginStar: boolean; hasCredTrue: boolean } | null;
+  const braceStack: CorsFrame[] = [];
+  let i = 0;
+
+  const skipWs = (pos: number): number => {
+    while (pos < len && isWsCharCode(clean.charCodeAt(pos))) pos++;
+    return pos;
+  };
+
+  while (i < len) {
+    const ch = clean.charCodeAt(i);
+
+    if (
+      ch === 99 &&
+      clean.startsWith('cors', i) &&
+      (i === 0 || !isIdentCharCode(clean.charCodeAt(i - 1))) &&
+      (i + 4 >= len || !isIdentCharCode(clean.charCodeAt(i + 4)))
+    ) {
+      let j = skipWs(i + 4);
+      if (j < len && clean.charCodeAt(j) === 40) {
+        j = skipWs(j + 1);
+        if (j < len && clean.charCodeAt(j) === 123) {
+          braceStack.push({ start: i, hasOriginStar: false, hasCredTrue: false });
+          i = j + 1;
+          continue;
+        }
+      }
+    }
+
+    const top = braceStack.length > 0 ? braceStack[braceStack.length - 1] : null;
+
+    if (ch === 123) {
+      braceStack.push(null);
+      i++;
+      continue;
+    }
+    if (ch === 125) {
+      const popped = braceStack.pop();
+      if (popped && popped.hasOriginStar && popped.hasCredTrue) {
+        return {
+          index: popped.start,
+          evidence: text.slice(popped.start, Math.min(i + 1, popped.start + 120)).replace(/\s+/g, ' ')
+        };
+      }
+      i++;
+      continue;
+    }
+
+    if (top) {
+      if (
+        ch === 111 &&
+        clean.startsWith('origin', i) &&
+        (i === 0 || !isIdentCharCode(clean.charCodeAt(i - 1))) &&
+        (i + 6 >= len || !isIdentCharCode(clean.charCodeAt(i + 6)))
+      ) {
+        let j = skipWs(i + 6);
+        if (j < len && clean.charCodeAt(j) === 58) {
+          j = skipWs(j + 1);
+          const q = j < len ? clean.charCodeAt(j) : 0;
+          if (
+            j + 2 < len &&
+            (q === 39 || q === 34 || q === 96) &&
+            text.charCodeAt(j) === q &&
+            text.charCodeAt(j + 1) === 42 &&
+            text.charCodeAt(j + 2) === q
+          ) {
+            top.hasOriginStar = true;
+            i = j + 3;
+            continue;
+          }
+        }
+      }
+      if (
+        ch === 99 &&
+        clean.startsWith('credentials', i) &&
+        (i === 0 || !isIdentCharCode(clean.charCodeAt(i - 1))) &&
+        (i + 11 >= len || !isIdentCharCode(clean.charCodeAt(i + 11)))
+      ) {
+        let j = skipWs(i + 11);
+        if (j < len && clean.charCodeAt(j) === 58) {
+          j = skipWs(j + 1);
+          if (
+            clean.startsWith('true', j) &&
+            (j + 4 >= len || !isIdentCharCode(clean.charCodeAt(j + 4)))
+          ) {
+            top.hasCredTrue = true;
+            i = j + 4;
+            continue;
+          }
+        }
+      }
+    }
+
+    i++;
+  }
+
+  return null;
+}
 const DRIZZLE_MUTATION_RE = /\bdb\.(?:delete|update)\s*\([^)]+\)/g;
 const BULLMQ_WORKER_RE = /\bnew\s+Worker\s*\(/g;
-const SVELTE_RAW_HTML_RE = /\{@html\s+([^}]+)\}/g;
-const ASTRO_RAW_HTML_RE = /\bset:html\s*=\s*\{([^}]+)\}/g;
-const HTML_SANITIZE_RE = /\b(?:DOMPurify\.sanitize|sanitizeHtml|escapeHtml|sanitize)\b/i;
+const PUBLIC_CLAIM_FILE_RE =
+  /(?:^|\/)(?:index\.html|README\.md|(?:docs\/)?PRIVACY\.md|public\/[^/]+\.html|public\/llms\.txt)$|(?:^|\/)src\/.*(?:privacy|approval|about|trust).*\.(?:tsx?|jsx?|html|md|svelte|astro|vue)$/i;
+const SERVER_OR_API_CODE_RE =
+  /(?:^|\/)(?:server|api|functions|app\/api|src\/app\/api|pages\/api|src\/pages\/api)\/.*\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
+const STRICT_ZERO_EXTERNAL_CLAIM_RE =
+  /\b(?:(?:100%\s+client[- ]side|strictly\s+static|offline[- ]only|zero\s+third[- ]party(?:\s+(?:requests?|calls?|apis?|servers?|subprocessors?|network|services?|backends?|processing|sharing|data\s+(?:sharing|transfers?)|dependencies))?(?!\s+(?:analytics|tracking|trackers|ads|advertising|cookies|telemetry|audit\s+telemetry))|no\s+external\s+(?:requests?|network\s+calls?|apis?|servers?))\b|connect-src\s+'none'(?!\w))/i;
+
+const EXTERNAL_SUBPROCESSOR_PROVIDERS: ReadonlyArray<{
+  id: string;
+  label: string;
+  codeRe: RegExp;
+  disclosureRe: RegExp;
+}> = [
+  {
+    id: 'google-gemini',
+    label: 'Google Gemini / GenAI',
+    codeRe: /@google\/(?:genai|generative-ai)|generativelanguage\.googleapis\.com/i,
+    disclosureRe: /\b(?:gemini|google\s+(?:ai|genai|generative\s+ai)|vertex\s+ai|generativelanguage\.googleapis\.com)\b/i
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI',
+    codeRe: /(?:from\s+['"]openai(?:\/[^'"]*)?['"]|(?:require|import)\s*\(\s*['"]openai(?:\/[^'"]*)?['"]\s*\)|api\.openai\.com)/i,
+    disclosureRe: /\b(?:openai|chatgpt|api\.openai\.com)\b/i
+  },
+  {
+    id: 'anthropic',
+    label: 'Anthropic',
+    codeRe: /@anthropic-ai\/sdk|api\.anthropic\.com/i,
+    disclosureRe: /\b(?:anthropic|claude|api\.anthropic\.com)\b/i
+  },
+  {
+    id: 'posthog',
+    label: 'PostHog',
+    codeRe: /(?:from\s+['"]posthog(?:-node|-js)?(?:\/[^'"]*)?['"]|(?:require|import)\s*\(\s*['"]posthog(?:-node|-js)?(?:\/[^'"]*)?['"]\s*\)|(?:app|us|eu)\.posthog\.com)/i,
+    disclosureRe: /\bposthog\b/i
+  },
+  {
+    id: 'mixpanel',
+    label: 'Mixpanel',
+    codeRe: /(?:from\s+['"]mixpanel(?:\/[^'"]*)?['"]|(?:require|import)\s*\(\s*['"]mixpanel(?:\/[^'"]*)?['"]\s*\)|api(?:-eu)?\.mixpanel\.com)/i,
+    disclosureRe: /\bmixpanel\b/i
+  }
+];
+
+function stripProseCodeAndCommentsPreserveLines(raw: string, normPath: string): string {
+  let out = raw;
+  // Strip fenced markdown code blocks (``` or ~~~) while keeping line offsets intact
+  out = out.replace(/(?:```|~~~)[\s\S]*?(?:```|~~~)/g, (m) => m.replace(/[^\r\n]/g, ' '));
+  // Strip inline markdown backtick code spans in docs so quoted CSP syntax (e.g. `connect-src 'none'`) never FPs
+  if (/\.(?:md|txt)$/i.test(normPath)) {
+    out = out.replace(/`[^`\r\n]+`/g, (m) => ' '.repeat(m.length));
+  }
+  // Strip inline <code>/<pre>/<script>/<style> blocks and HTML comments
+  out = out.replace(/<(?:code|pre|script|style)\b[^>]*>[\s\S]*?<\/(?:code|pre|script|style)>/gi, (m) =>
+    m.replace(/[^\r\n]/g, ' ')
+  );
+  out = out.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\r\n]/g, ' '));
+  if (CODE_EXT_RE.test(normPath)) {
+    out = stripJsCommentsPreserveLines(out);
+  }
+  return out;
+}
+
+const SVELTE_RAW_HTML_RE = /\{@html\s+/g;
+const ASTRO_RAW_HTML_START_RE = /\bset:html\s*=\s*\{/g;
+const ASTRO_FRONTMATTER_RE = /^(\s*---[ \t]*\r?\n(?:[\s\S]*?\r?\n)?---[ \t]*(?:\r?\n|$))/;
+const HTML_SANITIZE_FN_NAME_RE = /^(?:sanitizeHtml|escapeHtml|sanitize|purifyHtml|cleanHtml)$/i;
+const HTML_SANITIZE_METHOD_NAME_RE = /^(?:sanitize|sanitizeHtml|escapeHtml|purify|cleanHtml)$/i;
+const SVELTE_SCRIPT_BLOCK_RE = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+const SVELTE_STYLE_BLOCK_RE = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
+
+function isHtmlSanitizerCalleeAst(ts: any, rawCallee: any): boolean {
+  const callee = unwrapTsExpr(ts, rawCallee);
+  if (!callee) return false;
+  if (ts.isIdentifier(callee)) {
+    return HTML_SANITIZE_FN_NAME_RE.test(callee.text);
+  }
+  if (ts.isPropertyAccessExpression(callee) && !callee.questionDotToken) {
+    return HTML_SANITIZE_METHOD_NAME_RE.test(callee.name.text);
+  }
+  return false;
+}
+
+function isSafeHtmlFragmentAst(ts: any, rawNode: any, depth = 0): boolean {
+  if (depth > 8) return false;
+  const node = unwrapTsExpr(ts, rawNode);
+  if (!node) return false;
+  if (isStaticStringNode(ts, node)) return true;
+  return isSanitizedHtmlExprAst(ts, node, depth + 1);
+}
+
+function isSanitizedHtmlExprAst(ts: any, rawNode: any, depth = 0): boolean {
+  if (depth > 8) return false;
+  const node = unwrapTsExpr(ts, rawNode);
+  if (!node) return false;
+  if (ts.isCallExpression(node) && !node.questionDotToken) {
+    if (node.arguments.length >= 1 && isHtmlSanitizerCalleeAst(ts, node.expression)) {
+      return true;
+    }
+    // Allow pure string-trimming/case methods chained directly on an already-sanitized result
+    if (
+      ts.isPropertyAccessExpression(node.expression) &&
+      !node.expression.questionDotToken &&
+      /^(?:trim|trimStart|trimEnd|toLowerCase|toUpperCase)$/.test(node.expression.name.text) &&
+      node.arguments.length === 0
+    ) {
+      return isSanitizedHtmlExprAst(ts, node.expression.expression, depth + 1);
+    }
+    return false;
+  }
+  if (ts.isTemplateExpression(node)) {
+    let hasSanitizedSpan = false;
+    for (const span of node.templateSpans) {
+      if (!isSafeHtmlFragmentAst(ts, span.expression, depth + 1)) return false;
+      if (isSanitizedHtmlExprAst(ts, span.expression, depth + 1)) hasSanitizedSpan = true;
+    }
+    return hasSanitizedSpan;
+  }
+  if (ts.isBinaryExpression(node)) {
+    const op = node.operatorToken.kind;
+    if (
+      op === ts.SyntaxKind.PlusToken ||
+      op === ts.SyntaxKind.BarBarToken ||
+      op === ts.SyntaxKind.QuestionQuestionToken
+    ) {
+      const leftSafe = isSafeHtmlFragmentAst(ts, node.left, depth + 1);
+      const rightSafe = isSafeHtmlFragmentAst(ts, node.right, depth + 1);
+      if (!leftSafe || !rightSafe) return false;
+      return (
+        isSanitizedHtmlExprAst(ts, node.left, depth + 1) ||
+        isSanitizedHtmlExprAst(ts, node.right, depth + 1)
+      );
+    }
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+      return isSanitizedHtmlExprAst(ts, node.right, depth + 1);
+    }
+    return false;
+  }
+  if (ts.isConditionalExpression(node)) {
+    const trueSafe = isSafeHtmlFragmentAst(ts, node.whenTrue, depth + 1);
+    const falseSafe = isSafeHtmlFragmentAst(ts, node.whenFalse, depth + 1);
+    if (!trueSafe || !falseSafe) return false;
+    return (
+      isSanitizedHtmlExprAst(ts, node.whenTrue, depth + 1) ||
+      isSanitizedHtmlExprAst(ts, node.whenFalse, depth + 1)
+    );
+  }
+  return false;
+}
+
+function maskAstroFrontmatterAndComments(astroText: string): string {
+  let out = astroText.replace(ASTRO_FRONTMATTER_RE, (m) =>
+    m.replace(/[^\r\n]/g, ' ')
+  );
+  out = out.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\r\n]/g, ' '));
+  // Strictly match single self-contained JSX comments `{/* ... */}` with no embedded `*/`
+  // so `set:html={/* comment */ rawHtml}` followed by a later `*/}` is never swallowed.
+  out = out.replace(/\{\s*\/\*(?:(?!\*\/)[\s\S])*\*\/\s*\}/g, (m) => m.replace(/[^\r\n]/g, ' '));
+  out = out.replace(SVELTE_SCRIPT_BLOCK_RE, (m) => m.replace(/[^\r\n]/g, ' '));
+  out = out.replace(SVELTE_STYLE_BLOCK_RE, (m) => m.replace(/[^\r\n]/g, ' '));
+  return out;
+}
+
+function isSvelteJsScriptAttrs(attrs: string): boolean {
+  const typeMatch = /\btype\s*=\s*['"]?([^'"\s>]+)/i.exec(attrs);
+  if (!typeMatch) return true;
+  const mime = (typeMatch[1] ?? '').toLowerCase();
+  return (
+    mime === 'module' ||
+    mime === 'text/javascript' ||
+    mime === 'application/javascript' ||
+    mime === 'text/typescript'
+  );
+}
+
+function unwrapTsExpr(ts: any, node: any): any {
+  let cur = node;
+  while (
+    cur &&
+    (ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isSatisfiesExpression?.(cur) ||
+      ts.isNonNullExpression(cur) ||
+      ts.isTypeAssertionExpression(cur))
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function isStaticStringNode(ts: any, node: any): boolean {
+  return Boolean(node && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)));
+}
+
+function isPureJsonStringifyCallAst(ts: any, rawNode: any, jsonShadowed: boolean): boolean {
+  if (jsonShadowed) return false;
+  const node = unwrapTsExpr(ts, rawNode);
+  if (!node || !ts.isCallExpression(node) || node.questionDotToken) return false;
+  if (!ts.isPropertyAccessExpression(node.expression) || node.expression.questionDotToken) return false;
+  const propName = node.expression.name.text;
+  if (
+    propName === 'stringify' &&
+    ts.isIdentifier(node.expression.expression) &&
+    node.expression.expression.text === 'JSON'
+  ) {
+    return true;
+  }
+  if ((propName === 'replace' || propName === 'replaceAll') && node.arguments.length === 2) {
+    const arg0 = unwrapTsExpr(ts, node.arguments[0]);
+    const arg1 = unwrapTsExpr(ts, node.arguments[1]);
+    const validSearch = Boolean(arg0 && (ts.isRegularExpressionLiteral(arg0) || isStaticStringNode(ts, arg0)));
+    const validReplacement = isStaticStringNode(ts, arg1);
+    if (!validSearch || !validReplacement) return false;
+    return isPureJsonStringifyCallAst(ts, node.expression.expression, jsonShadowed);
+  }
+  return false;
+}
+
+function unwrapDerivedCallAst(ts: any, rawNode: any): { kind: 'expr'; expr: any } | { kind: 'block'; block: any } | null {
+  const node = unwrapTsExpr(ts, rawNode);
+  if (!node || !ts.isCallExpression(node) || node.questionDotToken || node.arguments.length !== 1) return null;
+  if (ts.isIdentifier(node.expression) && node.expression.text === '$derived') {
+    return { kind: 'expr', expr: node.arguments[0] };
+  }
+  if (
+    ts.isPropertyAccessExpression(node.expression) &&
+    !node.expression.questionDotToken &&
+    ts.isIdentifier(node.expression.expression) &&
+    node.expression.expression.text === '$derived' &&
+    node.expression.name.text === 'by'
+  ) {
+    const cb = unwrapTsExpr(ts, node.arguments[0]);
+    if (!cb || !(ts.isArrowFunction(cb) || ts.isFunctionExpression(cb))) return null;
+    if (cb.parameters.length !== 0) return null;
+    if (cb.modifiers?.some((m: any) => m.kind === ts.SyntaxKind.AsyncKeyword)) return null;
+    return ts.isBlock(cb.body) ? { kind: 'block', block: cb.body } : { kind: 'expr', expr: cb.body };
+  }
+  return null;
+}
+
+function everyDirectReturnMatches(ts: any, blockNode: any, predicate: (expr: any) => boolean): boolean {
+  let returnCount = 0;
+  let allSafe = true;
+  walkAst(ts, blockNode, (node) => {
+    if (!allSafe) return 'stop';
+    if (node !== blockNode && (ts.isFunctionLike(node) || ts.isClassLike(node))) return false;
+    if (ts.isReturnStatement(node)) {
+      returnCount++;
+      if (!node.expression || !predicate(node.expression)) {
+        allSafe = false;
+        return 'stop';
+      }
+      return false;
+    }
+  });
+  return returnCount > 0 && allSafe;
+}
+
+function collectBindingIdentifiers(ts: any, nameNode: any, out: Set<string>): void {
+  if (!nameNode) return;
+  if (ts.isIdentifier(nameNode)) {
+    out.add(nameNode.text);
+    return;
+  }
+  if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+    for (const el of nameNode.elements) {
+      if (ts.isBindingElement(el)) collectBindingIdentifiers(ts, el.name, out);
+    }
+  }
+}
+
+function collectLhsAssignedIdentifiers(ts: any, lhs: any, out: Set<string>): void {
+  const node = unwrapTsExpr(ts, lhs);
+  if (!node) return;
+  if (ts.isIdentifier(node)) {
+    out.add(node.text);
+    return;
+  }
+  if (ts.isArrayLiteralExpression(node)) {
+    for (const el of node.elements) {
+      collectLhsAssignedIdentifiers(ts, ts.isSpreadElement(el) ? el.expression : el, out);
+    }
+    return;
+  }
+  if (ts.isObjectLiteralExpression(node)) {
+    for (const prop of node.properties) {
+      if (ts.isShorthandPropertyAssignment(prop)) out.add(prop.name.text);
+      else if (ts.isPropertyAssignment(prop)) collectLhsAssignedIdentifiers(ts, prop.initializer, out);
+      else if (ts.isSpreadAssignment(prop)) collectLhsAssignedIdentifiers(ts, prop.expression, out);
+    }
+    return;
+  }
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+    collectLhsAssignedIdentifiers(ts, node.left, out);
+  }
+}
+
+function exprContainsLdJsonStaticMarkerAst(ts: any, rawNode: any): boolean {
+  const node = unwrapTsExpr(ts, rawNode);
+  if (!node) return false;
+  if (isStaticStringNode(ts, node)) return /application\/ld\+json/i.test(node.text);
+  if (ts.isTemplateExpression(node)) {
+    if (/application\/ld\+json/i.test(node.head.text)) return true;
+    for (const span of node.templateSpans) {
+      if (/application\/ld\+json/i.test(span.literal.text)) return true;
+      if (exprContainsLdJsonStaticMarkerAst(ts, span.expression)) return true;
+    }
+    return false;
+  }
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    return (
+      exprContainsLdJsonStaticMarkerAst(ts, node.left) ||
+      exprContainsLdJsonStaticMarkerAst(ts, node.right)
+    );
+  }
+  return false;
+}
+
+function isSafeJsonValueNodeAst(
+  ts: any,
+  rawNode: any,
+  jsonStringifiedVars: Set<string>,
+  jsonShadowed: boolean,
+  depth = 0
+): boolean {
+  if (depth > 8) return false;
+  const node = unwrapTsExpr(ts, rawNode);
+  if (!node) return false;
+  if (isStaticStringNode(ts, node)) return true;
+  if (ts.isIdentifier(node)) return jsonStringifiedVars.has(node.text);
+  if (isPureJsonStringifyCallAst(ts, node, jsonShadowed)) return true;
+  if (ts.isTemplateExpression(node)) {
+    return node.templateSpans.every((span: any) =>
+      isSafeJsonValueNodeAst(ts, span.expression, jsonStringifiedVars, jsonShadowed, depth + 1)
+    );
+  }
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    return (
+      isSafeJsonValueNodeAst(ts, node.left, jsonStringifiedVars, jsonShadowed, depth + 1) &&
+      isSafeJsonValueNodeAst(ts, node.right, jsonStringifiedVars, jsonShadowed, depth + 1)
+    );
+  }
+  return false;
+}
+
+function isSafeJsonLdNodeAst(
+  ts: any,
+  rawNode: any,
+  jsonStringifiedVars: Set<string>,
+  jsonShadowed: boolean
+): boolean {
+  return (
+    exprContainsLdJsonStaticMarkerAst(ts, rawNode) &&
+    isSafeJsonValueNodeAst(ts, rawNode, jsonStringifiedVars, jsonShadowed, 0)
+  );
+}
+
+function analyzeSvelteJsonLdProvenance(
+  svelteText: string,
+  normPath: string
+): {
+  templateMarkup: string;
+  jsonStringifiedVars: Set<string>;
+  safeJsonLdVars: Set<string>;
+  jsonShadowed: boolean;
+} {
+  const noHtmlComments = svelteText.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\r\n]/g, ' '));
+  const scriptBlocks: string[] = [];
+  let templateMarkup = noHtmlComments.replace(SVELTE_SCRIPT_BLOCK_RE, (full, attrs: string, body: string) => {
+    if (isSvelteJsScriptAttrs(attrs ?? '')) {
+      scriptBlocks.push(body ?? '');
+      return full.replace(/[^\r\n]/g, ' ');
+    }
+    return full;
+  });
+  templateMarkup = templateMarkup.replace(SVELTE_STYLE_BLOCK_RE, (full) => full.replace(/[^\r\n]/g, ' '));
+
+  const mutatedVars = new Set<string>();
+  const mutableCandidates = new Set<string>();
+  const topLevelDecls: Array<{ name: string; rhs: any; ts: any }> = [];
+  let jsonShadowed = false;
+
+  for (let idx = 0; idx < scriptBlocks.length; idx++) {
+    const parsed = parseSourceFile(`${normPath.replace(/\.svelte$/i, '')}.script${idx}.ts`, scriptBlocks[idx]!);
+    if (!parsed) continue;
+    const { ts, sourceFile } = parsed;
+    const reactiveAssignments = new Set<any>();
+
+    for (const stmt of sourceFile.statements) {
+      if (ts.isVariableStatement(stmt)) {
+        const isExported = Boolean(stmt.modifiers?.some((m: any) => m.kind === ts.SyntaxKind.ExportKeyword));
+        const isConst = Boolean(stmt.declarationList.flags & ts.NodeFlags.Const);
+        for (const decl of stmt.declarationList.declarations) {
+          const bound = new Set<string>();
+          collectBindingIdentifiers(ts, decl.name, bound);
+          if (bound.has('JSON')) jsonShadowed = true;
+          if (isExported) {
+            for (const b of bound) mutatedVars.add(b);
+            continue;
+          }
+          if (ts.isIdentifier(decl.name)) {
+            if (!isConst) mutableCandidates.add(decl.name.text);
+            if (decl.initializer) {
+              topLevelDecls.push({ name: decl.name.text, rhs: decl.initializer, ts });
+            }
+          } else {
+            for (const b of bound) mutatedVars.add(b);
+          }
+        }
+      } else if (
+        ts.isLabeledStatement(stmt) &&
+        stmt.label.text === '$' &&
+        ts.isExpressionStatement(stmt.statement) &&
+        ts.isBinaryExpression(stmt.statement.expression) &&
+        stmt.statement.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(stmt.statement.expression.left)
+      ) {
+        const bin = stmt.statement.expression;
+        reactiveAssignments.add(bin);
+        mutableCandidates.add(bin.left.text);
+        topLevelDecls.push({ name: bin.left.text, rhs: bin.right, ts });
+      }
+    }
+
+    for (const stmt of sourceFile.statements) {
+      const stack: Array<{ node: any; isTopLevelStmt: boolean }> = [{ node: stmt, isTopLevelStmt: true }];
+      while (stack.length > 0) {
+        const { node, isTopLevelStmt } = stack.pop()!;
+        if (!node) continue;
+        if (
+          ts.isBinaryExpression(node) &&
+          node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+          node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+          !reactiveAssignments.has(node)
+        ) {
+          collectLhsAssignedIdentifiers(ts, node.left, mutatedVars);
+          if (mutatedVars.has('JSON')) jsonShadowed = true;
+        } else if (
+          (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+          (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)
+        ) {
+          collectLhsAssignedIdentifiers(ts, node.operand, mutatedVars);
+        } else if (!isTopLevelStmt && ts.isVariableDeclaration(node)) {
+          const nested = new Set<string>();
+          collectBindingIdentifiers(ts, node.name, nested);
+          if (nested.has('JSON')) jsonShadowed = true;
+        }
+        const children: any[] = [];
+        ts.forEachChild(node, (child: any) => {
+          children.push(child);
+        });
+        for (let ci = children.length - 1; ci >= 0; ci--) {
+          stack.push({ node: children[ci], isTopLevelStmt: false });
+        }
+      }
+    }
+  }
+
+  for (const name of mutableCandidates) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const templateMutRe = new RegExp(
+      `bind:[A-Za-z0-9_:]+\\s*=\\s*\\{\\s*${escaped}\\s*\\}|\\b${escaped}\\s*(?:[+\\-*/%&|^]?=|\\?\\?=|\\|\\|=|&&=)(?!=)`
+    );
+    if (templateMutRe.test(templateMarkup)) {
+      mutatedVars.add(name);
+    }
+  }
+
+  const jsonStringifiedVars = new Set<string>();
+  const unsafeJsonStringifyVars = new Set<string>();
+  for (const decl of topLevelDecls) {
+    if (mutatedVars.has(decl.name) || unsafeJsonStringifyVars.has(decl.name)) continue;
+    const { ts, rhs } = decl;
+    const derived = unwrapDerivedCallAst(ts, rhs);
+    const isSafe =
+      isPureJsonStringifyCallAst(ts, rhs, jsonShadowed) ||
+      Boolean(
+        derived &&
+          (derived.kind === 'block'
+            ? everyDirectReturnMatches(ts, derived.block, (e) => isPureJsonStringifyCallAst(ts, e, jsonShadowed))
+            : isPureJsonStringifyCallAst(ts, derived.expr, jsonShadowed))
+      );
+    if (isSafe) {
+      jsonStringifiedVars.add(decl.name);
+    } else {
+      jsonStringifiedVars.delete(decl.name);
+      unsafeJsonStringifyVars.add(decl.name);
+    }
+  }
+
+  const safeJsonLdVars = new Set<string>();
+  const unsafeJsonLdVars = new Set<string>();
+  for (const decl of topLevelDecls) {
+    if (mutatedVars.has(decl.name) || unsafeJsonLdVars.has(decl.name)) continue;
+    const { ts, rhs } = decl;
+    const derived = unwrapDerivedCallAst(ts, rhs);
+    const isSafe =
+      isSafeJsonLdNodeAst(ts, rhs, jsonStringifiedVars, jsonShadowed) ||
+      Boolean(
+        derived &&
+          (derived.kind === 'block'
+            ? everyDirectReturnMatches(ts, derived.block, (e) =>
+                isSafeJsonLdNodeAst(ts, e, jsonStringifiedVars, jsonShadowed)
+              )
+            : isSafeJsonLdNodeAst(ts, derived.expr, jsonStringifiedVars, jsonShadowed))
+      );
+    if (isSafe) {
+      safeJsonLdVars.add(decl.name);
+    } else {
+      safeJsonLdVars.delete(decl.name);
+      unsafeJsonLdVars.add(decl.name);
+    }
+  }
+
+  return { templateMarkup, jsonStringifiedVars, safeJsonLdVars, jsonShadowed };
+}
 
 // Wave F0 additions in ArcFrame:
 const POLICY_SETTER_RE =
@@ -86,6 +793,13 @@ function detectSecurityTheaterStubsAst(
   rawCode: string,
   filePath: string
 ): SecurityTheaterStubEntry[] {
+  if (
+    !/(?:require|verify|ensure|check|validate|authenticate|authorize|sanitize|escape|clean|isAllowed|assert|withAuth|authMiddleware)/i.test(
+      rawCode
+    )
+  ) {
+    return [];
+  }
   const parsed = parseSourceFile(filePath, rawCode);
   if (!parsed) return [];
   const { ts, sourceFile } = parsed;
@@ -188,7 +902,7 @@ function detectSecurityTheaterStubsAst(
     }
   };
 
-  const visit = (node: any): void => {
+  walkAst(ts, sourceFile, (node) => {
     if (ts.isFunctionDeclaration(node) && node.name && node.body) {
       const pos = node.getStart(sourceFile);
       inspectFn(node.name.text, node.body, sourceFile.getLineAndCharacterOfPosition(pos).line + 1);
@@ -205,9 +919,7 @@ function detectSecurityTheaterStubsAst(
         sourceFile.getLineAndCharacterOfPosition(pos).line + 1
       );
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  });
 
   return entries;
 }
@@ -249,6 +961,9 @@ function detectSilentPiiOverfetchAst(
   dbSchema: DbSchemaGraph,
   globalPrismaOmits: ReadonlyMap<string, ReadonlySet<string>>
 ): OverfetchHit[] {
+  if (Object.keys(dbSchema.tables).length === 0) {
+    return [];
+  }
   if (!/\b(?:prisma|findUnique|findFirst|findMany|\.select\s*\(|supabase\s*\.\s*from)\b/.test(code)) {
     return [];
   }
@@ -285,9 +1000,9 @@ function detectSilentPiiOverfetchAst(
       }
     }
 
-    const scanBody = (node: any): void => {
+    walkAst(ts, fnNode.body, (node) => {
       if (node !== fnNode.body && (ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node))) {
-        return;
+        return false;
       }
 
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
@@ -321,10 +1036,7 @@ function detectSilentPiiOverfetchAst(
           }
         }
       }
-
-      ts.forEachChild(node, scanBody);
-    };
-    scanBody(fnNode.body);
+    });
 
     if (queries.size === 0) return;
 
@@ -348,9 +1060,9 @@ function detectSilentPiiOverfetchAst(
       return false;
     };
 
-    const checkSinks = (node: any): void => {
+    walkAst(ts, fnNode.body, (node) => {
       if (node !== fnNode.body && (ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node))) {
-        return;
+        return false;
       }
 
       if (ts.isReturnStatement(node) && node.expression) {
@@ -372,7 +1084,7 @@ function detectSilentPiiOverfetchAst(
               sensitiveCols: info.sensitive,
               evidence: `${info.callText} returned without select/omit projection`
             });
-            return;
+            return false;
           }
         }
       }
@@ -391,7 +1103,7 @@ function detectSilentPiiOverfetchAst(
                 sensitiveCols: info.sensitive,
                 evidence: `${info.callText} serialized in ${callee}()`
               });
-              return;
+              return false;
             }
           }
         }
@@ -410,17 +1122,14 @@ function detectSilentPiiOverfetchAst(
               sensitiveCols: info.sensitive,
               evidence: `${info.callText} passed unprojected into JSX prop`
             });
-            return;
+            return false;
           }
         }
       }
-
-      ts.forEachChild(node, checkSinks);
-    };
-    checkSinks(fnNode.body);
+    });
   };
 
-  const visit = (node: any): void => {
+  walkAst(ts, sourceFile, (node) => {
     if (ts.isFunctionDeclaration(node) && node.body) inspectFunction(node);
     else if (
       ts.isVariableDeclaration(node) &&
@@ -429,9 +1138,7 @@ function detectSilentPiiOverfetchAst(
     ) {
       inspectFunction(node.initializer);
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  });
 
   return hits;
 }
@@ -450,8 +1157,9 @@ function detectOrmNPlusOneAst(code: string, filePath: string): { line: number; e
   const { ts, sourceFile } = parsed;
   let hit: { line: number; evidence: string } | null = null;
 
-  const visit = (node: any, insideLoop: boolean): void => {
-    if (hit) return;
+  const stack: Array<{ node: any; insideLoop: boolean }> = [{ node: sourceFile, insideLoop: false }];
+  while (stack.length > 0 && !hit) {
+    const { node, insideLoop } = stack.pop()!;
     const isLoopNode =
       ts.isForStatement(node) ||
       ts.isForOfStatement(node) ||
@@ -479,18 +1187,23 @@ function detectOrmNPlusOneAst(code: string, filePath: string): { line: number; e
 
     if (nextLoop && ts.isAwaitExpression(node)) {
       const exprText = node.expression.getText(sourceFile);
-      if (ORM_QUERY_RE.test(exprText)) {
+      if (hasOrmQuery(exprText)) {
         const pos = node.getStart(sourceFile);
         const line = sourceFile.getLineAndCharacterOfPosition(pos).line + 1;
         hit = { line, evidence: node.getText(sourceFile).replace(/\s+/g, ' ').slice(0, 140) };
-        return;
+        break;
       }
     }
 
-    ts.forEachChild(node, (child: any) => visit(child, nextLoop));
-  };
+    const children: any[] = [];
+    ts.forEachChild(node, (child: any) => {
+      children.push(child);
+    });
+    for (let ci = children.length - 1; ci >= 0; ci--) {
+      stack.push({ node: children[ci], insideLoop: nextLoop });
+    }
+  }
 
-  visit(sourceFile, false);
   return hit;
 }
 
@@ -507,8 +1220,8 @@ function detectReactSsrOrEffectRaceAst(
 
   // 1. Check useEffect unmount cleanup clobbering global document.body / documentElement style without restoring previous value
   let effectHit: { line: number; evidence: string; detail: string } | null = null;
-  const visitEffect = (node: any): void => {
-    if (effectHit) return;
+  walkAst(ts, sourceFile, (node) => {
+    if (effectHit) return 'stop';
     if (
       ts.isCallExpression(node) &&
       ts.isIdentifier(node.expression) &&
@@ -534,17 +1247,16 @@ function detectReactSsrOrEffectRaceAst(
           detail:
             'Child useEffect unmount cleanup resets document.body or document.documentElement styles to a hardcoded string instead of restoring the previous value, clobbering parent layout/modal policies.'
         };
+        return 'stop';
       }
     }
-    ts.forEachChild(node, visitEffect);
-  };
-  visitEffect(sourceFile);
+  });
   if (effectHit) return effectHit;
 
   // 2. Check SSR hydration mismatch: direct window/localStorage access inside useState(...) initializer without typeof window guard
   let ssrHit: { line: number; evidence: string; detail: string } | null = null;
-  const visitSsr = (node: any): void => {
-    if (ssrHit) return;
+  walkAst(ts, sourceFile, (node) => {
+    if (ssrHit) return 'stop';
     if (
       ts.isCallExpression(node) &&
       ts.isIdentifier(node.expression) &&
@@ -565,11 +1277,10 @@ function detectReactSsrOrEffectRaceAst(
           detail:
             'Reading localStorage, sessionStorage, or window dimensions directly inside useState() without a `typeof window !== "undefined"` guard causes SSR crashes and React hydration mismatches.'
         };
+        return 'stop';
       }
     }
-    ts.forEachChild(node, visitSsr);
-  };
-  visitSsr(sourceFile);
+  });
   return ssrHit;
 }
 
@@ -583,8 +1294,8 @@ function detectChildEffectLayoutClobberAst(
   const { ts, sourceFile } = parsed;
   let hit: { line: number; evidence: string } | null = null;
 
-  const visit = (node: any): void => {
-    if (hit) return;
+  walkAst(ts, sourceFile, (node) => {
+    if (hit) return 'stop';
     if (
       ts.isCallExpression(node) &&
       ts.isIdentifier(node.expression) &&
@@ -603,13 +1314,11 @@ function detectChildEffectLayoutClobberAst(
             line,
             evidence: cleanupBody.replace(/\s+/g, ' ').trim().slice(0, 140)
           };
-          return;
+          return 'stop';
         }
       }
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  });
   return hit;
 }
 
@@ -617,15 +1326,14 @@ function detectLazyRoutePolicyDeferralAst(
   code: string,
   filePath: string
 ): { line: number; evidence: string; detail: string } | null {
-  const parsed = parseSourceFile(filePath, code);
-  if (!parsed) return null;
-  const { ts, sourceFile } = parsed;
-
   // Pattern A: Parent route policy effect skips a lazy/restricted route via early return
   if (/\buse(?:Layout)?Effect\s*\(/.test(code) && POLICY_SETTER_RE.test(code)) {
+    const parsed = parseSourceFile(filePath, code);
+    if (!parsed) return null;
+    const { ts, sourceFile } = parsed;
     let deferralHit: { line: number; evidence: string; detail: string } | null = null;
-    const visit = (node: any): void => {
-      if (deferralHit) return;
+    walkAst(ts, sourceFile, (node) => {
+      if (deferralHit) return 'stop';
       if (
         ts.isCallExpression(node) &&
         ts.isIdentifier(node.expression) &&
@@ -648,16 +1356,15 @@ function detectLazyRoutePolicyDeferralAst(
             detail:
               'Parent route policy effect skips a child route with an early return, leaving prior permissive UI open during Suspense lazy-chunk loading or chunk load failure.'
           };
-          return;
+          return 'stop';
         }
       }
-      ts.forEachChild(node, visit);
-    };
-    visit(sourceFile);
+    });
     if (deferralHit) return deferralHit;
   }
 
   // Pattern B: Case-sensitive first-value-wins query param check on a restriction flag (comment-stripped)
+  if (!/(?:searchParams|params|queryParams|query)/.test(code)) return null;
   const strippedCode = stripJsCommentsPreserveLines(code);
   const caseSensParamRe =
     /(?:\b(?:searchParams|params|queryParams)\s*\.\s*get\s*\(\s*['"]([a-zA-Z0-9_-]+)['"]\s*\)|\b(?:params|query)\s*\.\s*([a-zA-Z0-9_]+))\s*===?\s*['"](?:off|false|disabled|0|none|locked)['"]/g;
@@ -698,31 +1405,39 @@ function detectUnguardedFeatureDetectGetterAst(
   const isFeatureDetectName = (name: string): boolean =>
     /^(?:is\w*Supported|has\w*Support|canUse\w+|supports\w+)$/.test(name);
 
-  const checkBodyForUnguardedGetter = (node: any, insideTry: boolean): void => {
-    if (hit) return;
-    if (ts.isTryStatement(node)) {
-      // Only descend into catch/finally as unguarded; tryBlock is guarded
-      if (node.catchClause) checkBodyForUnguardedGetter(node.catchClause, false);
-      if (node.finallyBlock) checkBodyForUnguardedGetter(node.finallyBlock, false);
-      return;
-    }
-    if (!insideTry && ts.isPropertyAccessExpression(node)) {
-      const exprText = node.getText(sourceFile);
-      if (RESTRICTED_BROWSER_GETTER_RE.test(exprText)) {
-        const pos = node.getStart(sourceFile);
-        const line = sourceFile.getLineAndCharacterOfPosition(pos).line + 1;
-        hit = { line, evidence: exprText.slice(0, 120) };
-        return;
+  const checkBodyForUnguardedGetter = (rootNode: any): void => {
+    const stack: Array<{ node: any; insideTry: boolean }> = [{ node: rootNode, insideTry: false }];
+    while (stack.length > 0 && !hit) {
+      const { node, insideTry } = stack.pop()!;
+      if (ts.isTryStatement(node)) {
+        if (node.finallyBlock) stack.push({ node: node.finallyBlock, insideTry: false });
+        if (node.catchClause) stack.push({ node: node.catchClause, insideTry: false });
+        continue;
+      }
+      if (!insideTry && ts.isPropertyAccessExpression(node)) {
+        const exprText = node.getText(sourceFile);
+        if (RESTRICTED_BROWSER_GETTER_RE.test(exprText)) {
+          const pos = node.getStart(sourceFile);
+          const line = sourceFile.getLineAndCharacterOfPosition(pos).line + 1;
+          hit = { line, evidence: exprText.slice(0, 120) };
+          break;
+        }
+      }
+      const children: any[] = [];
+      ts.forEachChild(node, (child: any) => {
+        children.push(child);
+      });
+      for (let ci = children.length - 1; ci >= 0; ci--) {
+        stack.push({ node: children[ci], insideTry });
       }
     }
-    ts.forEachChild(node, (child: any) => checkBodyForUnguardedGetter(child, insideTry));
   };
 
-  const visit = (node: any): void => {
-    if (hit) return;
+  walkAst(ts, sourceFile, (node) => {
+    if (hit) return 'stop';
     if (ts.isFunctionDeclaration(node) && node.name && isFeatureDetectName(node.name.text) && node.body) {
-      checkBodyForUnguardedGetter(node.body, false);
-      return;
+      checkBodyForUnguardedGetter(node.body);
+      return false;
     }
     if (
       ts.isVariableDeclaration(node) &&
@@ -730,13 +1445,11 @@ function detectUnguardedFeatureDetectGetterAst(
       isFeatureDetectName(node.name.text) &&
       node.initializer
     ) {
-      checkBodyForUnguardedGetter(node.initializer, false);
-      return;
+      checkBodyForUnguardedGetter(node.initializer);
+      return false;
     }
-    ts.forEachChild(node, visit);
-  };
+  });
 
-  visit(sourceFile);
   return hit;
 }
 
@@ -816,8 +1529,8 @@ function detectConditionalAriaLiveMountAst(
     );
   };
 
-  const visit = (node: any): void => {
-    if (hit) return;
+  walkAst(ts, sourceFile, (node) => {
+    if (hit) return 'stop';
     if (ts.isJsxExpression(node) && node.expression) {
       const expr = unwrapJsxContainer(ts, node.expression);
       if (
@@ -832,7 +1545,7 @@ function detectConditionalAriaLiveMountAst(
             line,
             evidence: `${expr.getText(sourceFile).replace(/\s+/g, ' ').slice(0, 120)} (${res.attrText})`
           };
-          return;
+          return 'stop';
         }
       } else if (ts.isConditionalExpression(expr)) {
         const whenTrueNull = isNullishBranch(expr.whenTrue);
@@ -847,21 +1560,22 @@ function detectConditionalAriaLiveMountAst(
               line,
               evidence: `${expr.getText(sourceFile).replace(/\s+/g, ' ').slice(0, 120)} (${res.attrText})`
             };
-            return;
+            return 'stop';
           }
         }
       }
     }
-    ts.forEachChild(node, visit);
-  };
+  });
 
-  visit(sourceFile);
   return hit;
 }
 
 function detectUncheckedClipboardCopy(
   code: string
 ): { index: number; evidence: string; detail: string } | null {
+  if (!code.includes('execCommand') && !code.includes('clipboard')) {
+    return null;
+  }
   EXEC_COMMAND_COPY_RE.lastIndex = 0;
   let em: RegExpExecArray | null;
   while ((em = EXEC_COMMAND_COPY_RE.exec(code)) !== null) {
@@ -942,9 +1656,12 @@ export const auditor: ProdWeldRepoAuditor = {
     'js-smooth-scroll-reduced-motion',
     'unchecked-clipboard-copy-feedback',
     'security-theater-stub',
-    'silent-pii-credential-overfetch'
+    'silent-pii-credential-overfetch',
+    'stealth-subprocessor-claim-contradiction',
+    ...hashRouterQueryChecks.bugClasses,
+    ...disabledButtonA11yChecks.bugClasses
   ],
-  run(ctx) {
+  async run(ctx) {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
@@ -952,6 +1669,77 @@ export const auditor: ProdWeldRepoAuditor = {
     const arcV2 = ctx.appContext as Partial<ArcContextGraphV2> | undefined;
     const dbSchema = arcV2?.dbSchema ?? extractDbSchemaGraph(ctx.files);
     const globalPrismaOmits = collectGlobalPrismaOmittedModels(ctx.files);
+
+    // 0b. Stealth subprocessor claim contradiction (strict zero-external public claims vs undisclosed server/API LLM/analytics SDKs)
+    const publicClaimHits: Array<{ filePath: string; line: number; claim: string }> = [];
+    const publicDisclosureParts: string[] = [];
+    const serverProviderHits = new Map<string, { label: string; filePath: string; line: number; evidence: string }>();
+
+    for (const file of ctx.files) {
+      const normPath = file.relPath.replaceAll('\\', '/');
+      if (SKIP_PATH_RE.test(normPath)) continue;
+
+      if (PUBLIC_CLAIM_FILE_RE.test(normPath)) {
+        const raw = file.readText();
+        if (raw) {
+          checksEvaluated++;
+          const prose = stripProseCodeAndCommentsPreserveLines(raw, normPath);
+          publicDisclosureParts.push(prose);
+          const cm = STRICT_ZERO_EXTERNAL_CLAIM_RE.exec(prose);
+          if (cm) {
+            publicClaimHits.push({
+              filePath: normPath,
+              line: findLineNumber(raw, cm.index),
+              claim: cm[0]
+            });
+          }
+        }
+      }
+
+      if (SERVER_OR_API_CODE_RE.test(normPath)) {
+        const raw = file.readText();
+        if (raw) {
+          checksEvaluated++;
+          const stripped = stripJsCommentsPreserveLines(raw);
+          for (const prov of EXTERNAL_SUBPROCESSOR_PROVIDERS) {
+            if (serverProviderHits.has(prov.id)) continue;
+            const pm = prov.codeRe.exec(stripped);
+            if (pm) {
+              serverProviderHits.set(prov.id, {
+                label: prov.label,
+                filePath: normPath,
+                line: findLineNumber(raw, pm.index),
+                evidence: pm[0]
+              });
+            }
+          }
+        }
+      }
+    }
+
+    if (publicClaimHits.length > 0 && serverProviderHits.size > 0) {
+      const combinedPublicDisclosure = publicDisclosureParts.join('\n');
+      const primaryClaim = publicClaimHits[0]!;
+      for (const prov of EXTERNAL_SUBPROCESSOR_PROVIDERS) {
+        const hit = serverProviderHits.get(prov.id);
+        if (!hit) continue;
+        if (prov.disclosureRe.test(combinedPublicDisclosure)) continue;
+        findings.push({
+          id: `vibe-stealth-subprocessor-${prov.id}-${primaryClaim.filePath}-${primaryClaim.line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: 'stealth-subprocessor-claim-contradiction',
+          severity: 'P1',
+          title: `Undisclosed ${hit.label} backend subprocessor contradicts "${primaryClaim.claim}" claim in ${primaryClaim.filePath}`,
+          detail:
+            `Public-facing copy in ${primaryClaim.filePath} makes a strict isolation claim ("${primaryClaim.claim}") while server/API code in ${hit.filePath}:${hit.line} invokes ${hit.label} without disclosing that provider in public privacy/about docs.`,
+          evidence: `claim="${primaryClaim.claim}" (${primaryClaim.filePath}:${primaryClaim.line}) vs server=${hit.filePath}:${hit.line} (${hit.evidence})`,
+          filePath: primaryClaim.filePath,
+          line: primaryClaim.line,
+          recommendation:
+            `Disclose ${hit.label} (and any optional/server-side data transfer) accurately in your privacy policy, README, and trust modals, or remove the external subprocessor call.`
+        });
+      }
+    }
     if (arcV2?.securityTheaterStubs && arcV2.securityTheaterStubs.length > 0) {
       checksEvaluated++;
       const seenStub = new Set<string>();
@@ -993,14 +1781,34 @@ export const auditor: ProdWeldRepoAuditor = {
       if (!text) continue;
       checksEvaluated++;
 
-      // Svelte {@html ...} raw XSS sink
+      // Svelte {@html ...} raw XSS sink (exempt AST-verified sanitizer calls and canonical JSON-LD script blocks built via JSON.stringify)
       if (isSvelte) {
+        const { templateMarkup, jsonStringifiedVars, safeJsonLdVars, jsonShadowed } =
+          analyzeSvelteJsonLdProvenance(text, normPath);
+        const seenSvelteLines = new Set<number>();
         SVELTE_RAW_HTML_RE.lastIndex = 0;
         let sm: RegExpExecArray | null;
-        while ((sm = SVELTE_RAW_HTML_RE.exec(text)) !== null) {
-          const expr = sm[1] ?? '';
-          if (HTML_SANITIZE_RE.test(expr)) continue;
+        while ((sm = SVELTE_RAW_HTML_RE.exec(templateMarkup)) !== null) {
+          const fullTag = extractDelimitedWindow(templateMarkup, sm.index, '{', '}', 4000);
+          const rawExpr = fullTag
+            .replace(/^\{@html\s+/, '')
+            .replace(/\}$/, '')
+            .trim();
+          const expr = stripJsCommentsPreserveLines(rawExpr).trim();
+          const parsedExpr = expr ? parseSourceFile('svelte-html-expr.ts', `(${expr});`) : null;
+          if (
+            parsedExpr &&
+            parsedExpr.sourceFile.statements.length === 1 &&
+            parsedExpr.ts.isExpressionStatement(parsedExpr.sourceFile.statements[0])
+          ) {
+            const exprNode = unwrapTsExpr(parsedExpr.ts, parsedExpr.sourceFile.statements[0].expression);
+            if (isSanitizedHtmlExprAst(parsedExpr.ts, exprNode)) continue;
+            if (parsedExpr.ts.isIdentifier(exprNode) && safeJsonLdVars.has(exprNode.text)) continue;
+            if (isSafeJsonLdNodeAst(parsedExpr.ts, exprNode, jsonStringifiedVars, jsonShadowed)) continue;
+          }
           const line = findLineNumber(text, sm.index);
+          if (seenSvelteLines.has(line)) continue;
+          seenSvelteLines.add(line);
           findings.push({
             id: `vibe-svelte-html-${normPath}-${line}`,
             auditorId: AUDITOR_ID,
@@ -1008,24 +1816,38 @@ export const auditor: ProdWeldRepoAuditor = {
             severity: 'P1',
             title: `Unsanitized Svelte {@html} sink in ${normPath}`,
             detail: 'Rendering untrusted values via Svelte `{@html ...}` without DOMPurify/sanitization exposes XSS.',
-            evidence: sm[0].slice(0, 120),
+            evidence: fullTag.slice(0, 120),
             filePath: normPath,
             line,
             recommendation: 'Sanitize the HTML string via DOMPurify.sanitize(...) or render plain text interpolation `{value}`.'
           });
-          break;
         }
         continue;
       }
 
-      // Astro set:html={...} raw XSS sink
+      // Astro set:html={...} raw XSS sink (balanced brace window + AST call-expression sanitizer provenance)
       if (isAstro) {
-        ASTRO_RAW_HTML_RE.lastIndex = 0;
+        const astroTemplate = maskAstroFrontmatterAndComments(text);
+        const seenAstroLines = new Set<number>();
+        ASTRO_RAW_HTML_START_RE.lastIndex = 0;
         let am: RegExpExecArray | null;
-        while ((am = ASTRO_RAW_HTML_RE.exec(text)) !== null) {
-          const expr = am[1] ?? '';
-          if (HTML_SANITIZE_RE.test(expr)) continue;
+        while ((am = ASTRO_RAW_HTML_START_RE.exec(astroTemplate)) !== null) {
+          const openBraceIdx = am.index + am[0].length - 1;
+          const bracedWindow = extractDelimitedWindow(astroTemplate, openBraceIdx, '{', '}', 4000);
+          const rawExpr = bracedWindow.slice(1, bracedWindow.endsWith('}') ? -1 : bracedWindow.length).trim();
+          const expr = stripJsCommentsPreserveLines(rawExpr).trim();
+          const parsedExpr = expr ? parseSourceFile('astro-html-expr.ts', `(${expr});`) : null;
+          if (
+            parsedExpr &&
+            parsedExpr.sourceFile.statements.length === 1 &&
+            parsedExpr.ts.isExpressionStatement(parsedExpr.sourceFile.statements[0])
+          ) {
+            const exprNode = unwrapTsExpr(parsedExpr.ts, parsedExpr.sourceFile.statements[0].expression);
+            if (isSanitizedHtmlExprAst(parsedExpr.ts, exprNode)) continue;
+          }
           const line = findLineNumber(text, am.index);
+          if (seenAstroLines.has(line)) continue;
+          seenAstroLines.add(line);
           findings.push({
             id: `vibe-astro-html-${normPath}-${line}`,
             auditorId: AUDITOR_ID,
@@ -1033,18 +1855,17 @@ export const auditor: ProdWeldRepoAuditor = {
             severity: 'P1',
             title: `Unsanitized Astro set:html sink in ${normPath}`,
             detail: 'Injecting raw HTML via Astro `set:html={...}` without sanitization introduces XSS risk.',
-            evidence: am[0].slice(0, 120),
+            evidence: `${am[0].slice(0, -1)}${bracedWindow}`.slice(0, 120),
             filePath: normPath,
             line,
             recommendation: 'Sanitize HTML through DOMPurify.sanitize(...) before passing to set:html, or render escaped text.'
           });
-          break;
         }
         continue;
       }
 
       // 1. ORM N+1 query inside loop / async map (AST-backed)
-      if (ORM_QUERY_RE.test(text)) {
+      if (hasOrmQuery(text)) {
         const nPlusOne = detectOrmNPlusOneAst(text, normPath);
         if (nPlusOne) {
           findings.push({
@@ -1129,8 +1950,8 @@ export const auditor: ProdWeldRepoAuditor = {
       }
 
       // 5. Modern framework structural footguns (Hono, Drizzle, BullMQ, Prisma unbounded findMany)
-      const honoCors = HONO_UNSAFE_CORS_RE.exec(text);
-      if (honoCors && /\bhono\b/i.test(text)) {
+      const honoCors = /\bhono\b/i.test(text) ? findUnsafeHonoCors(text) : null;
+      if (honoCors) {
         const line = findLineNumber(text, honoCors.index);
         findings.push({
           id: `vibe-hono-cors-${normPath}-${line}`,
@@ -1139,7 +1960,7 @@ export const auditor: ProdWeldRepoAuditor = {
           severity: 'P0',
           title: `Hono CORS wildcard combined with credentials: true in ${normPath}`,
           detail: 'Configuring Hono cors() with `origin: "*"` and `credentials: true` exposes authenticated endpoints cross-origin.',
-          evidence: honoCors[0].replace(/\s+/g, ' ').slice(0, 120),
+          evidence: honoCors.evidence,
           filePath: normPath,
           line,
           recommendation: 'Restrict Hono cors() `origin` to an explicit environment allowlist array.'
@@ -1268,29 +2089,36 @@ export const auditor: ProdWeldRepoAuditor = {
       }
 
       // 10. JS smooth scroll without prefers-reduced-motion guard (comment-stripped)
-      const strippedForHygiene = stripJsCommentsPreserveLines(text);
-      SMOOTH_SCROLL_LITERAL_RE.lastIndex = 0;
-      const smoothHit = SMOOTH_SCROLL_LITERAL_RE.exec(strippedForHygiene);
-      if (smoothHit && !REDUCED_MOTION_GUARD_RE.test(strippedForHygiene)) {
-        const line = findLineNumber(text, smoothHit.index);
-        findings.push({
-          id: `js-smooth-scroll-reduced-motion-${normPath}-${line}`,
-          auditorId: AUDITOR_ID,
-          bugClass: 'js-smooth-scroll-reduced-motion',
-          severity: 'P2',
-          title: `Hardcoded JS smooth scroll without prefers-reduced-motion guard in ${normPath}`,
-          detail:
-            'Calling scrollTo/scrollBy/scrollIntoView with literal behavior: "smooth" without checking matchMedia("(prefers-reduced-motion: reduce)") ignores user vestibular motion preferences.',
-          evidence: smoothHit[0].replace(/\s+/g, ' ').slice(0, 120),
-          filePath: normPath,
-          line,
-          recommendation:
-            'Check window.matchMedia("(prefers-reduced-motion: reduce)").matches and pass behavior: prefersReduced ? "auto" : "smooth".'
-        });
+      const needsHygieneStrip =
+        text.includes('smooth') || text.includes('execCommand') || text.includes('clipboard');
+      const strippedForHygiene = needsHygieneStrip ? getStrippedCode(file) : '';
+      if (text.includes('smooth')) {
+        SMOOTH_SCROLL_LITERAL_RE.lastIndex = 0;
+        const smoothHit = SMOOTH_SCROLL_LITERAL_RE.exec(strippedForHygiene);
+        if (smoothHit && !REDUCED_MOTION_GUARD_RE.test(strippedForHygiene)) {
+          const line = findLineNumber(text, smoothHit.index);
+          findings.push({
+            id: `js-smooth-scroll-reduced-motion-${normPath}-${line}`,
+            auditorId: AUDITOR_ID,
+            bugClass: 'js-smooth-scroll-reduced-motion',
+            severity: 'P2',
+            title: `Hardcoded JS smooth scroll without prefers-reduced-motion guard in ${normPath}`,
+            detail:
+              'Calling scrollTo/scrollBy/scrollIntoView with literal behavior: "smooth" without checking matchMedia("(prefers-reduced-motion: reduce)") ignores user vestibular motion preferences.',
+            evidence: smoothHit[0].replace(/\s+/g, ' ').slice(0, 120),
+            filePath: normPath,
+            line,
+            recommendation:
+              'Check window.matchMedia("(prefers-reduced-motion: reduce)").matches and pass behavior: prefersReduced ? "auto" : "smooth".'
+          });
+        }
       }
 
       // 11. Unchecked clipboard copy feedback (comment-stripped)
-      const clipHit = detectUncheckedClipboardCopy(strippedForHygiene);
+      const clipHit =
+        text.includes('execCommand') || text.includes('clipboard')
+          ? detectUncheckedClipboardCopy(strippedForHygiene)
+          : null;
       if (clipHit) {
         const line = findLineNumber(text, clipHit.index);
         findings.push({
@@ -1350,10 +2178,35 @@ export const auditor: ProdWeldRepoAuditor = {
     }
 
     const hasFail = findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
-    return {
-      status: hasFail ? 'FAIL' : 'PASS',
+    const hostOut = {
+      status: (hasFail ? 'FAIL' : 'PASS') as 'FAIL' | 'PASS',
       checksEvaluated: Math.max(checksEvaluated, 1),
       findings
     };
+    const hashOut = await hashRouterQueryChecks.run(ctx);
+    const btnOut = await disabledButtonA11yChecks.run(ctx);
+    return mergeRepoAuditorOutputs(AUDITOR_ID, [
+      {
+        output: hostOut,
+        bugClasses: [
+          'orm-n-plus-one-loop',
+          'non-atomic-balance-race',
+          'mutation-missing-idempotency',
+          'react-ssr-hydration-or-effect-race',
+          'modern-framework-security-gap',
+          'child-useeffect-unmount-clobbers-layout-policy',
+          'lazy-route-policy-deferral-and-param-fail-open',
+          'unguarded-browser-feature-detect-getter',
+          'conditional-aria-live-mount',
+          'js-smooth-scroll-reduced-motion',
+          'unchecked-clipboard-copy-feedback',
+          'security-theater-stub',
+          'silent-pii-credential-overfetch',
+          'stealth-subprocessor-claim-contradiction'
+        ]
+      },
+      { output: hashOut, bugClasses: hashRouterQueryChecks.bugClasses },
+      { output: btnOut, bugClasses: disabledButtonA11yChecks.bugClasses }
+    ]);
   }
 };

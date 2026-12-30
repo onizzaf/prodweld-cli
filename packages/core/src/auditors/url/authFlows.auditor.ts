@@ -3,10 +3,12 @@ import type {
   ProdWeldUrlAuditor,
   SmokeFlowStep
 } from '../../types.js';
+import { isCloudflareTurnstileDecoyConsoleError } from '../../analysis/consoleNoiseFilter.js';
 
 interface RuntimeConsoleMessageLike {
   type(): string;
   text(): string;
+  location?(): { url?: string };
 }
 
 interface RuntimeResponseLike {
@@ -143,6 +145,8 @@ export const auditor: ProdWeldUrlAuditor = {
       if (cmsg.type() !== 'error') return;
       const text = cmsg.text();
       if (!text || /favicon\.ico/i.test(text)) return;
+      const locUrl = typeof cmsg.location === 'function' ? cmsg.location()?.url : undefined;
+      if (isCloudflareTurnstileDecoyConsoleError(text, locUrl)) return;
       stepConsoleErrors.push(text);
     };
 

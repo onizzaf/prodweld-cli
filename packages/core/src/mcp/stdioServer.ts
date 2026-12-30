@@ -16,6 +16,7 @@ import { inferInvariantsFromArcContext, writeInvariantsFile } from '../invariant
 import { validateInvariantsFile } from '../invariants/invariantsSchema.js';
 import { runPreShipGuard, type GuardMode, type GuardPhase } from './guardRunner.js';
 import { finalizeFixLoop, startFixLoop, stepFixLoop } from '../loops/fixLoop.js';
+import { verifyPatchWithBreaker } from '../loops/patchBreakerVerifier.js';
 import { runClientPack } from '../loops/clientPack.js';
 import { checkBadgeEligibility, renderVerifiedBadge } from '../report/badgeRenderer.js';
 import { summarizeCompliance } from '../report/complianceMap.js';
@@ -113,14 +114,18 @@ function parseAndValidatePathNamespace(rawPath: string): ParsedPathNamespace {
   return { normalized: work, isUnc, uncShareRoot };
 }
 
-function toBoundaryPosix(p: string): string {
+function toBoundaryPosix(p: string, caseInsensitive = process.platform === 'win32'): string {
   const posix = p.replace(/\\/g, '/').replace(/\/+$/, '');
-  return process.platform === 'win32' ? posix.toLowerCase() : posix;
+  return caseInsensitive ? posix.toLowerCase() : posix;
 }
 
-function isWithinPosixBoundary(candAbs: string, rootAbs: string): boolean {
-  const cand = toBoundaryPosix(candAbs);
-  const root = toBoundaryPosix(rootAbs);
+function isWithinPosixBoundary(
+  candAbs: string,
+  rootAbs: string,
+  caseInsensitive = process.platform === 'win32'
+): boolean {
+  const cand = toBoundaryPosix(candAbs, caseInsensitive);
+  const root = toBoundaryPosix(rootAbs, caseInsensitive);
   if (root === '') {
     return cand.startsWith('/');
   }
@@ -146,15 +151,17 @@ function resolveExistingPathNative(absPath: string, fsOps: PathJailFsOps): strin
 function assertExistingPrefixComponentsSafe(
   absCandidate: string,
   realRoot: string,
-  fsOps: PathJailFsOps
+  fsOps: PathJailFsOps,
+  isWinMode: boolean
 ): void {
-  const parsed = path.parse(absCandidate);
+  const pmod = isWinMode ? path.win32 : path;
+  const parsed = pmod.parse(absCandidate);
   const remainder = absCandidate.slice(parsed.root.length);
   const segments = remainder.split(/[\\/]+/).filter(Boolean);
   let cursor = parsed.root;
 
   for (const seg of segments) {
-    cursor = path.join(cursor, seg);
+    cursor = pmod.join(cursor, seg);
     let st: fs.Stats | null = null;
     try {
       st = fsOps.lstatSync(cursor);
@@ -172,7 +179,7 @@ function assertExistingPrefixComponentsSafe(
       } catch {
         throw new Error(`Path rejected: broken symlink/junction at "${cursor}".`);
       }
-      if (!isWithinPosixBoundary(realLinkTarget, realRoot)) {
+      if (!isWithinPosixBoundary(realLinkTarget, realRoot, isWinMode)) {
         throw new Error(`Path rejected: symlink/junction "${cursor}" escapes allowed root.`);
       }
     }
@@ -194,12 +201,20 @@ export function canonicalizeAndAssertInRoot(
   fsOps: PathJailFsOps = fs
 ): string {
   const rootNs = parseAndValidatePathNamespace(allowedRoot);
-  const resolvedRootRaw = path.resolve(rootNs.normalized);
+  const targetNs = parseAndValidatePathNamespace(targetPath);
+
+  const isWinMode =
+    process.platform === 'win32' ||
+    /^[A-Za-z]:[\\/]/.test(rootNs.normalized) ||
+    rootNs.isUnc ||
+    /^[A-Za-z]:[\\/]/.test(targetNs.normalized) ||
+    targetNs.isUnc;
+  const pmod = isWinMode ? path.win32 : path;
+
+  const resolvedRootRaw = pmod.resolve(rootNs.normalized);
   const realRoot = fsOps.existsSync(resolvedRootRaw)
     ? resolveExistingPathNative(resolvedRootRaw, fsOps)
     : resolvedRootRaw;
-
-  const targetNs = parseAndValidatePathNamespace(targetPath);
 
   if (targetNs.isUnc) {
     if (!rootNs.isUnc || targetNs.uncShareRoot !== rootNs.uncShareRoot) {
@@ -208,15 +223,15 @@ export function canonicalizeAndAssertInRoot(
   }
 
   const isTargetAbs =
-    path.isAbsolute(targetNs.normalized) ||
+    pmod.isAbsolute(targetNs.normalized) ||
     targetNs.isUnc ||
     /^[A-Za-z]:[\\/]/.test(targetNs.normalized);
   const absCandidate = isTargetAbs
-    ? path.resolve(targetNs.normalized)
-    : path.resolve(realRoot, targetNs.normalized);
+    ? pmod.resolve(targetNs.normalized)
+    : pmod.resolve(realRoot, targetNs.normalized);
 
   // Check intermediate existing components for symlink/junction escapes
-  assertExistingPrefixComponentsSafe(absCandidate, realRoot, fsOps);
+  assertExistingPrefixComponentsSafe(absCandidate, realRoot, fsOps, isWinMode);
 
   let canonicalTarget: string;
   let lstatTarget: fs.Stats | null = null;
@@ -241,24 +256,24 @@ export function canonicalizeAndAssertInRoot(
     }
   } else {
     // Non-existent target: walk up to deepest existing ancestor, realpathSync.native it, and re-append tail segments
-    let current = path.dirname(absCandidate);
-    const tailSegments: string[] = [path.basename(absCandidate)];
+    let current = pmod.dirname(absCandidate);
+    const tailSegments: string[] = [pmod.basename(absCandidate)];
     while (true) {
       if (fsOps.existsSync(current)) {
         const realAncestor = resolveExistingPathNative(current, fsOps);
-        canonicalTarget = path.join(realAncestor, ...tailSegments.reverse());
+        canonicalTarget = pmod.join(realAncestor, ...tailSegments.reverse());
         break;
       }
-      const parent = path.dirname(current);
+      const parent = pmod.dirname(current);
       if (parent === current) {
         throw new Error(`Path rejected: no existing ancestor found for "${absCandidate}".`);
       }
-      tailSegments.push(path.basename(current));
+      tailSegments.push(pmod.basename(current));
       current = parent;
     }
   }
 
-  if (!isWithinPosixBoundary(canonicalTarget, realRoot)) {
+  if (!isWithinPosixBoundary(canonicalTarget, realRoot, isWinMode)) {
     throw new Error(
       `Path rejected: "${targetPath}" resolves outside allowed root "${realRoot}".`
     );
@@ -559,6 +574,31 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       required: ['repoPath']
     },
     annotations: { readOnlyHint: true }
+  },
+  {
+    name: 'prodweld_verify_patch',
+    description: 'Run the 4-gate Ruthless Patch Breaker Verifier in an isolated git archive snapshot (diff/test-weakening policy, optional Break-It-On-Purpose repro strictly gated behind trustTargetScripts, automatic sibling-file sweep, and zero-regression P0/P1 audit diff) without modifying the caller working tree.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Target git repository path inside allowed root.' },
+        patchFile: { type: 'string', description: 'Optional path to a unified .patch file inside allowed root.' },
+        patchContent: { type: 'string', description: 'Optional inline unified diff string.' },
+        prRange: { type: 'string', description: 'Optional git ref range (e.g. main..HEAD).' },
+        reproCmd: { type: 'string', description: 'Optional Break-It-On-Purpose repro command (requires trustTargetScripts: true).' },
+        trustTargetScripts: { type: 'boolean', description: 'Allow executing reproCmd inside isolated snapshot (default false).' },
+        bugClasses: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional explicit bugClass IDs targeted by this patch.'
+        },
+        tier: { type: 'string', description: 'fast or push (default fast).' },
+        recordExchange: { type: 'boolean', description: 'Record privacy-scrubbed audit-exchange/v1 entries on surviving sibling patterns (default false).' },
+        exchangeDir: { type: 'string', description: 'Optional audit-exchange directory inside allowed root.' }
+      },
+      required: ['repoPath']
+    },
+    annotations: { readOnlyHint: true }
   }
 ];
 
@@ -714,8 +754,142 @@ function formatToolResult(payload: unknown, isError = false): {
   };
 }
 
+export type McpProfile = 'full' | 'agent';
+
 export interface McpCallOptions {
   allowedRoot?: string;
+  profile?: McpProfile;
+}
+
+export const MCP_AGENT_TOOLS: readonly McpToolDefinition[] = [
+  {
+    name: 'scan',
+    description:
+      'Run a fast anti-false-green security & reliability audit on a local repository and return prioritized findings and compound chains.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute or relative path to the target repository.' },
+        tier: { type: 'string', enum: ['fast', 'push'], description: 'Audit tier (default fast).' },
+        changedFiles: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of changed relative file paths for PR-diff scoping with zero-cost sibling clusters.'
+        },
+        page: { type: 'number', description: '1-indexed findings page number (default 1).' },
+        pageSize: { type: 'number', description: 'Findings per page (default 50, max 200).' }
+      },
+      required: ['repoPath']
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
+  },
+  {
+    name: 'guard_edit',
+    description:
+      'Run the sub-2-second warm-cached dual-layer edit guardrail on changed files before saving or committing.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute or relative path to the target repository.' },
+        files: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Changed file paths (relative to repoPath) to verify.'
+        },
+        phase: {
+          type: 'string',
+          enum: ['edit', 'stop', 'commit'],
+          description: 'Lifecycle hook phase (default edit).'
+        },
+        mode: {
+          type: 'string',
+          enum: ['warn', 'block'],
+          description: 'Enforcement mode (default block).'
+        }
+      },
+      required: ['repoPath', 'files']
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
+  },
+  {
+    name: 'fix_and_verify',
+    description:
+      'Plan or apply deterministic codemods and multi-file recipes backed by atomic rollbackJournal recovery and Chain-Zero re-verification (or roll back an existing rollbackJournalId). Run apply: false first to obtain planDigest, then pass planDigest with apply: true.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute or relative path to the target repository.' },
+        apply: {
+          type: 'boolean',
+          description: 'Set true with planDigest to apply verified deterministic fixes with rollbackJournal protection (default false dry-run).'
+        },
+        planDigest: {
+          type: 'string',
+          description: 'SHA-256 planDigest returned by a prior dry-run (apply: false) call; required when apply: true.'
+        },
+        expectedHeadSha: {
+          type: 'string',
+          description: 'Optional expected git HEAD SHA TOCTOU guard.'
+        },
+        requireChainZero: {
+          type: 'boolean',
+          description: 'Require 0 remaining active compound exploit chains before committing.'
+        },
+        trustTargetScripts: {
+          type: 'boolean',
+          description: 'Allow executing target package.json typecheck/test scripts during sandbox verification (default false).'
+        },
+        codemodIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional subset of deterministic codemod IDs to run.'
+        },
+        recipeIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional subset of multi-file chain-breaker recipe IDs to run.'
+        },
+        rollbackJournalId: {
+          type: 'string',
+          description: 'Optional rollbackJournal ID to atomically revert a prior fix_and_verify apply.'
+        },
+        force: {
+          type: 'boolean',
+          description: 'Force rollback overwrite if files changed after patch apply (only used with rollbackJournalId; default false).'
+        }
+      },
+      required: ['repoPath']
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
+  }
+];
+
+export function parseMcpProfileFromArgv(argv: readonly string[] = process.argv): McpProfile {
+  for (let i = 2; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === '--profile' && i + 1 < argv.length) {
+      return argv[i + 1] === 'agent' ? 'agent' : 'full';
+    }
+    if (arg.startsWith('--profile=')) {
+      return arg.slice('--profile='.length) === 'agent' ? 'agent' : 'full';
+    }
+  }
+  return 'full';
 }
 
 function resolveAllowedRoot(
@@ -755,13 +929,101 @@ export async function callMcpTool(
   opts?: McpCallOptions
 ): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
   try {
+    // Slim 3-tool AI-agent profile dispatcher (strictly scan, guard_edit, fix_and_verify)
+    if (opts?.profile === 'agent') {
+      if (name === 'scan') {
+        const rawRepoPath = asString(args.repoPath);
+        if (!rawRepoPath) return formatToolResult({ error: 'repoPath is required.' }, true);
+        const allowedRoot = resolveAllowedRoot(opts, rawRepoPath);
+        const repoPath = canonicalizeAndAssertInRoot(rawRepoPath, allowedRoot);
+        const tier = asString(args.tier) === 'push' ? 'push' : 'fast';
+        const rawChangedFiles = asStringArray(args.changedFiles);
+        const changedFiles = rawChangedFiles?.map((fp) => {
+          const abs = canonicalizeAndAssertInRoot(fp, repoPath);
+          return path.relative(repoPath, abs).replace(/\\/g, '/');
+        });
+        const cfg = await loadProdWeldConfig(repoPath, { trustDeclarativeJson: true, tier });
+        const report = await runAudit({
+          tier,
+          repoPath,
+          brand: cfg.brand ?? 'ProdWeld',
+          ignoreDirs: cfg.ignoreDirs,
+          ignoreFiles: cfg.ignoreFiles,
+          ...(changedFiles && changedFiles.length > 0 ? { changedFiles } : {}),
+          online: false
+        });
+        const paged = paginateKeystonePrioritizedFindings(report, args.page, args.pageSize);
+        const pagedChains = paginateCompoundChains(
+          report.compoundChains,
+          args.chainPage,
+          args.chainPageSize,
+          args.chainCursor
+        );
+        return formatToolResult({
+          summary: report.summary,
+          findingsCount: report.findings.length,
+          findings: paged.findings,
+          pagination: paged.pagination,
+          ...pagedChains,
+          ...(report.keystoneFixes ? { keystoneFixes: report.keystoneFixes } : {}),
+          ...buildCompactHonestySummary(report)
+        });
+      }
+      if (name === 'guard_edit') {
+        const rawPhase = asString(args.phase);
+        const mappedPhase: GuardPhase =
+          rawPhase === 'commit' || rawPhase === 'pre-commit'
+            ? 'pre-commit'
+            : rawPhase === 'pre-tool'
+              ? 'pre-tool'
+              : 'post-edit';
+        const rawMode = asString(args.mode);
+        const mappedMode: GuardMode =
+          rawMode === 'warn' || rawMode === 'suggest'
+            ? 'suggest'
+            : rawMode === 'auto-heal'
+              ? 'auto-heal'
+              : 'block';
+        const mappedFiles = asStringArray(args.files) ?? asStringArray(args.filePaths);
+        return callMcpTool(
+          'prodweld_guard_edit',
+          {
+            ...args,
+            ...(mappedFiles ? { filePaths: mappedFiles } : {}),
+            phase: mappedPhase,
+            mode: mappedMode
+          },
+          { ...opts, profile: 'full' }
+        );
+      }
+      if (name === 'fix_and_verify') {
+        const rollbackJournalId = asString(args.rollbackJournalId);
+        if (rollbackJournalId) {
+          return callMcpTool(
+            'prodweld_patch_rollback',
+            {
+              repoPath: args.repoPath,
+              journalId: rollbackJournalId,
+              ...(asBool(args.force) !== undefined ? { force: asBool(args.force) } : {})
+            },
+            { ...opts, profile: 'full' }
+          );
+        }
+        return callMcpTool('prodweld_apply_and_verify_fix', args, { ...opts, profile: 'full' });
+      }
+      return formatToolResult(
+        { error: `Tool "${name}" is not available in --profile agent (allowed: scan, guard_edit, fix_and_verify).` },
+        true
+      );
+    }
+
     if (name === 'prodweld_check_fast') {
       const rawRepoPath = asString(args.repoPath);
       if (!rawRepoPath) return formatToolResult({ error: 'repoPath is required.' }, true);
       const allowedRoot = resolveAllowedRoot(opts, rawRepoPath);
       const repoPath = canonicalizeAndAssertInRoot(rawRepoPath, allowedRoot);
 
-      const cfg = await loadProdWeldConfig(repoPath);
+      const cfg = await loadProdWeldConfig(repoPath, { trustDeclarativeJson: true, tier: 'fast' });
       const report = await runAudit({
         tier: 'fast',
         repoPath,
@@ -801,7 +1063,7 @@ export async function callMcpTool(
       const staticDir = rawStaticDir ? canonicalizeAndAssertInRoot(rawStaticDir, allowedRoot) : undefined;
       const outDir = rawOutDir ? canonicalizeAndAssertInRoot(rawOutDir, allowedRoot) : undefined;
 
-      const cfg = repoPath ? await loadProdWeldConfig(repoPath) : undefined;
+      const cfg = repoPath ? await loadProdWeldConfig(repoPath, { trustDeclarativeJson: true, tier: 'release' }) : undefined;
       const report = await runAudit({
         tier: 'release',
         repoPath,
@@ -847,9 +1109,9 @@ export async function callMcpTool(
         return path.relative(repoPath, abs).replace(/\\/g, '/');
       });
 
-      const cfg = await loadProdWeldConfig(repoPath);
       const tierRaw = asString(args.tier);
       const tier = tierRaw === 'push' ? 'push' : 'fast';
+      const cfg = await loadProdWeldConfig(repoPath, { trustDeclarativeJson: true, tier });
       const report = await runAudit({
         tier,
         repoPath,
@@ -906,7 +1168,7 @@ export async function callMcpTool(
         asStringArray(args.codemodIds) ??
         (nonRecipeCodemodIds && nonRecipeCodemodIds.length > 0 ? nonRecipeCodemodIds : undefined);
 
-      const cfg = await loadProdWeldConfig(repoPath);
+      const cfg = await loadProdWeldConfig(repoPath, { trustDeclarativeJson: true, tier: 'fast' });
       const res = await runVerifiedAutoFixWithChainZeroGate({
         repoPath,
         staticDir,
@@ -1013,7 +1275,7 @@ export async function callMcpTool(
         return path.relative(repoPath, abs).replace(/\\/g, '/');
       });
 
-      const cfg = await loadProdWeldConfig(repoPath);
+      const cfg = await loadProdWeldConfig(repoPath, { trustDeclarativeJson: true, tier: 'fast' });
       const rawPhase = asString(args.phase);
       const phase: GuardPhase =
         rawPhase === 'pre-tool' || rawPhase === 'pre-commit' || rawPhase === 'post-edit'
@@ -1194,7 +1456,7 @@ export async function callMcpTool(
       const staticDir = rawStaticDir ? canonicalizeAndAssertInRoot(rawStaticDir, allowedRoot) : undefined;
       const outDir = rawOutDir ? canonicalizeAndAssertInRoot(rawOutDir, allowedRoot) : undefined;
 
-      const cfg = repoPath ? await loadProdWeldConfig(repoPath) : undefined;
+      const cfg = repoPath ? await loadProdWeldConfig(repoPath, { trustDeclarativeJson: true, tier: 'release' }) : undefined;
       const res = await runClientPack({
         clientName,
         packageName: asString(args.packageName),
@@ -1227,7 +1489,7 @@ export async function callMcpTool(
       const allowedRoot = resolveAllowedRoot(opts, rawRepoPath);
       const repoPath = canonicalizeAndAssertInRoot(rawRepoPath, allowedRoot);
 
-      const cfg = await loadProdWeldConfig(repoPath);
+      const cfg = await loadProdWeldConfig(repoPath, { trustDeclarativeJson: true, tier: 'fast' });
       const files = collectRepoFiles(repoPath, cfg.ignoreDirs, cfg.ignoreFiles);
       const dbSchema = extractDbSchemaGraph(files);
       const appContext = buildAppContextGraphV2(files, { dbSchema });
@@ -1289,7 +1551,7 @@ export async function callMcpTool(
         );
       }
 
-      const cfg = await loadProdWeldConfig(repoPath);
+      const cfg = await loadProdWeldConfig(repoPath, { trustDeclarativeJson: true, tier: 'fast' });
       const files = collectRepoFiles(repoPath, cfg.ignoreDirs, cfg.ignoreFiles);
       const dbSchema = extractDbSchemaGraph(files);
       const appContext = buildAppContextGraphV2(files, { dbSchema });
@@ -1372,7 +1634,7 @@ export async function callMcpTool(
         );
       }
 
-      const cfg = await loadProdWeldConfig(repoPath);
+      const cfg = await loadProdWeldConfig(repoPath, { trustDeclarativeJson: true, tier: 'fast' });
       const files = collectRepoFiles(repoPath, cfg.ignoreDirs, cfg.ignoreFiles);
       const dbSchema = extractDbSchemaGraph(files);
       const appContext = buildAppContextGraphV2(files, { dbSchema });
@@ -1401,6 +1663,48 @@ export async function callMcpTool(
       });
     }
 
+    if (name === 'prodweld_verify_patch') {
+      const rawRepoPath = asString(args.repoPath);
+      if (!rawRepoPath) {
+        return formatToolResult({ error: 'repoPath is required.' }, true);
+      }
+      const allowedRoot = resolveAllowedRoot(opts, rawRepoPath);
+      const repoPath = canonicalizeAndAssertInRoot(rawRepoPath, allowedRoot);
+
+      const rawPatchFile = asString(args.patchFile);
+      const patchFile = rawPatchFile ? canonicalizeAndAssertInRoot(rawPatchFile, allowedRoot) : undefined;
+      const patchContent = typeof args.patchContent === 'string' && args.patchContent.length > 0
+        ? args.patchContent
+        : undefined;
+      const prRange = asString(args.prRange);
+      if (!patchFile && !patchContent && !prRange) {
+        return formatToolResult(
+          { error: 'Provide one of patchFile, patchContent, or prRange.' },
+          true
+        );
+      }
+
+      const rawExchangeDir = asString(args.exchangeDir);
+      const exchangeDir = rawExchangeDir ? canonicalizeAndAssertInRoot(rawExchangeDir, allowedRoot) : undefined;
+      const tierRaw = asString(args.tier);
+      const tier = tierRaw === 'push' ? 'push' : 'fast';
+
+      const result = await verifyPatchWithBreaker({
+        repoPath,
+        ...(patchFile ? { patchFile } : {}),
+        ...(patchContent !== undefined ? { patchContent } : {}),
+        ...(prRange ? { prRange } : {}),
+        ...(asString(args.reproCmd) ? { reproCmd: asString(args.reproCmd)! } : {}),
+        trustTargetScripts: asBool(args.trustTargetScripts) ?? false,
+        ...(asStringArray(args.bugClasses) ? { bugClasses: asStringArray(args.bugClasses)! } : {}),
+        tier,
+        recordExchange: asBool(args.recordExchange) ?? false,
+        ...(exchangeDir ? { exchangeDir } : {})
+      });
+
+      return formatToolResult(result, !result.ok);
+    }
+
     return formatToolResult({ error: `Unknown tool: "${name}"` }, true);
   } catch (err) {
     return formatToolResult({ error: err instanceof Error ? err.message : String(err) }, true);
@@ -1411,10 +1715,10 @@ export async function handleJsonRpcMessage(
   msg: JsonRpcRequest,
   opts?: McpCallOptions
 ): Promise<JsonRpcResponse | null> {
-  if (!msg || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg) || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
     return {
       jsonrpc: '2.0',
-      id: msg?.id ?? null,
+      id: null,
       error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request.' }
     };
   }
@@ -1422,6 +1726,14 @@ export async function handleJsonRpcMessage(
   // Notifications carry no id and expect no response
   if (msg.id === undefined) {
     return null;
+  }
+
+  if (msg.id !== null && typeof msg.id !== 'string' && typeof msg.id !== 'number') {
+    return {
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request: id must be string, number, or null.' }
+    };
   }
 
   const id = msg.id;
@@ -1449,7 +1761,7 @@ export async function handleJsonRpcMessage(
     return {
       jsonrpc: '2.0',
       id,
-      result: { tools: MCP_TOOLS }
+      result: { tools: opts?.profile === 'agent' ? MCP_AGENT_TOOLS : MCP_TOOLS }
     };
   }
 
@@ -1479,16 +1791,34 @@ export function startStdioMcpServer(
   opts?: McpCallOptions
 ): void {
   const allowedRoot = opts?.allowedRoot ?? parseAllowedRootFromArgv(process.argv);
+  const profile: McpProfile = opts?.profile ?? parseMcpProfileFromArgv(process.argv);
   let buffer = '';
   let chain = Promise.resolve();
+  let brokenPipe = false;
+
+  output.on('error', (err: NodeJS.ErrnoException) => {
+    if (err && err.code === 'EPIPE') {
+      brokenPipe = true;
+      return;
+    }
+    process.stderr.write(`[prodweld-mcp] stdout error: ${err?.message ?? String(err)}\n`);
+  });
 
   const send = (res: JsonRpcResponse) => {
-    output.write(`${JSON.stringify(res)}\n`);
+    if (brokenPipe) return;
+    try {
+      output.write(`${JSON.stringify(res)}\n`);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EPIPE') {
+        brokenPipe = true;
+      }
+    }
   };
 
   const processLine = async (rawLine: string) => {
     const line = rawLine.trim();
-    if (!line) return;
+    if (!line || brokenPipe) return;
     let parsed: JsonRpcRequest;
     try {
       parsed = JSON.parse(line) as JsonRpcRequest;
@@ -1500,8 +1830,16 @@ export function startStdioMcpServer(
       });
       return;
     }
-    const res = await handleJsonRpcMessage(parsed, { allowedRoot });
-    if (res) send(res);
+    try {
+      const res = await handleJsonRpcMessage(parsed, { allowedRoot, profile });
+      if (res) send(res);
+    } catch (err) {
+      send({
+        jsonrpc: '2.0',
+        id: typeof parsed?.id === 'string' || typeof parsed?.id === 'number' ? parsed.id : null,
+        error: { code: -32603, message: err instanceof Error ? err.message : String(err) }
+      });
+    }
   };
 
   input.setEncoding?.('utf8');

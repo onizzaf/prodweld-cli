@@ -1,6 +1,6 @@
 import path from 'node:path';
-import type { AuditFinding, ProdWeldRepoAuditor, RepoFileEntry } from '../../types.js';
-import { stripJsCommentsPreserveLines } from './lexingHelpers.js';
+import type { AuditFinding, ProdWeldRepoAuditor, RepoFileEntry } from '../../../types.js';
+import { getStrippedCode, stripJsCommentsPreserveLines } from '../lexingHelpers.js';
 
 const AUDITOR_ID = 'auditor-mutation-guard';
 const BUG_CLASS = 'auditor-negative-mutation-self-test';
@@ -14,15 +14,19 @@ const NARROW_PARSEINT_REGEX_RE =
 const SKIP_PATH_RE =
   /(?:^|\/)(?:node_modules|\.git|dist|out|coverage|fixtures|\.next|playwright-report|test-results)\//i;
 
-const AUDITOR_IMPL_RE = /\.auditor\.(?:ts|tsx|js|jsx|mts|mjs)$/i;
+const AUDITOR_IMPL_RE = /\.auditor\.(?:ts|js|mts|mjs)$/i;
 const TEST_OR_SPEC_RE = /\.(?:test|spec)\.(?:ts|tsx|js|jsx|mts|mjs)$/i;
 const DECL_FILE_RE = /\.d\.ts$/i;
 
-const AUDITOR_TEST_RE =
-  /(?:\.auditor\.test\.|(?:^|\/)[^/]*auditor[^/]*\.test\.|(?:^|\/)auditTheAuditor[^/]*\.test\.)(?:ts|tsx|js|jsx|mts|mjs)$/i;
+const EXPLICIT_AUDITOR_TEST_RE =
+  /(?:\.auditor\.test\.|(?:^|\/)auditTheAuditor[^/]*\.test\.)(?:ts|js|mts|mjs)$/i;
+const LOOSE_AUDITOR_TEST_RE =
+  /(?:^|\/)[^/]*auditor[^/]*\.test\.(?:ts|js|mts|mjs)$/i;
 
 const STANDALONE_DETECTOR_RE =
-  /(?:(?:^|\/)[^/]*auditor[^/]*|(?:^|\/)audit\/[^/]*Audit[^/]*)\.(?:ts|tsx|js|jsx|mjs)$/i;
+  /(?:(?:^|\/)[^/]*auditor[^/]*|(?:^|\/)audit\/[^/]*Audit[^/]*)\.(?:ts|js|mts|mjs)$/i;
+const DETECTOR_SEMANTICS_RE =
+  /\b(?:findings|bugClasses|checksEvaluated|hardDefects|violations|failures|runAudit|runDetector|ProdWeldRepoAuditor|ProdWeldUrlAuditor)\b/;
 
 const INFRASTRUCTURE_BASENAMES = new Set([
   'types.ts',
@@ -157,7 +161,7 @@ export function analyzeAuditorTestCoverage(rawSource: string): {
   };
 }
 
-export const auditor: ProdWeldRepoAuditor = {
+export const mutationGuardChecks: ProdWeldRepoAuditor = {
   id: AUDITOR_ID,
   scope: 'repo',
   tier: 'fast',
@@ -166,6 +170,27 @@ export const auditor: ProdWeldRepoAuditor = {
     'Verifies auto-discovered auditors and standalone audit detector suites pair with negative-mutation and clean-control self-tests rather than happy-path-only checks.',
   bugClasses: [BUG_CLASS, BUG_NARROW_PARSEINT_REGEX],
   run(ctx) {
+    // 0ms file-presence gate: skip immediately on external user repos with zero auditor/static-audit files
+    const hasRelevantAuditorFile = ctx.files.some((f) => {
+      const n = f.relPath.replace(/\\/g, '/');
+      if (SKIP_PATH_RE.test(n) || DECL_FILE_RE.test(n)) return false;
+      return (
+        AUDITOR_IMPL_RE.test(n) ||
+        EXPLICIT_AUDITOR_TEST_RE.test(n) ||
+        LOOSE_AUDITOR_TEST_RE.test(n) ||
+        STANDALONE_DETECTOR_RE.test(n) ||
+        STATIC_AUDIT_FILE_RE.test(n)
+      );
+    });
+    if (!hasRelevantAuditorFile) {
+      return {
+        status: 'SKIP_WITH_REASON',
+        checksEvaluated: 0,
+        skipReason: 'No auditor detector modules or auditor test suites found in repository.',
+        findings: []
+      };
+    }
+
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
@@ -186,7 +211,11 @@ export const auditor: ProdWeldRepoAuditor = {
         continue;
       }
 
-      if (AUDITOR_TEST_RE.test(normPath) && !INFRASTRUCTURE_BASENAMES.has(baseLower)) {
+      if (
+        (EXPLICIT_AUDITOR_TEST_RE.test(normPath) ||
+          (LOOSE_AUDITOR_TEST_RE.test(normPath) && DETECTOR_SEMANTICS_RE.test(file.readText()))) &&
+        !INFRASTRUCTURE_BASENAMES.has(baseLower)
+      ) {
         auditorTestFiles.push({ normPath, file });
         continue;
       }
@@ -194,7 +223,8 @@ export const auditor: ProdWeldRepoAuditor = {
       if (
         !TEST_OR_SPEC_RE.test(normPath) &&
         !INFRASTRUCTURE_BASENAMES.has(baseLower) &&
-        STANDALONE_DETECTOR_RE.test(normPath)
+        STANDALONE_DETECTOR_RE.test(normPath) &&
+        DETECTOR_SEMANTICS_RE.test(file.readText())
       ) {
         standaloneDetectors.push(normPath);
       }
@@ -202,10 +232,10 @@ export const auditor: ProdWeldRepoAuditor = {
       // 4. Flag static audit files matching parseInt() only for hardcoded variable names
       if (
         STATIC_AUDIT_FILE_RE.test(normPath) &&
-        !normPath.endsWith('auditorMutationGuard.auditor.ts') &&
-        !normPath.endsWith('auditorMutationGuard.auditor.test.ts')
+        !normPath.endsWith('mutationGuardChecks.ts') &&
+        !normPath.endsWith('falseGreen.auditor.test.ts')
       ) {
-        const content = stripJsCommentsPreserveLines(file.readText());
+        const content = getStrippedCode(file);
         const narrowHit = NARROW_PARSEINT_REGEX_RE.exec(content);
         if (narrowHit) {
           checksEvaluated++;

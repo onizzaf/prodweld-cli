@@ -1,6 +1,7 @@
 import dnsPromises from 'node:dns/promises';
 import net from 'node:net';
 import tls from 'node:tls';
+import { parseUrlSafe } from '../../analysis/urlParseSafe.js';
 import type { AuditFinding, ProdWeldUrlAuditor } from '../../types.js';
 
 const PROBE_TIMEOUT_MS = 4_000;
@@ -112,11 +113,7 @@ export async function defaultProbeTlsCert(hostname: string, port: number): Promi
 }
 
 function parseUrlSafely(raw: string): URL | null {
-  try {
-    return new URL(raw);
-  } catch {
-    return null;
-  }
+  return parseUrlSafe(raw);
 }
 
 function normalizeUrlHref(raw: string): string {

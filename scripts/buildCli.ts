@@ -10,11 +10,13 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 export interface BuildCliOptions {
   repoRoot?: string;
   outFile?: string;
+  opsOutFile?: string;
   syncCliPackage?: boolean;
 }
 
 export interface BuildCliResult {
   outFile: string;
+  opsOutFile?: string;
   templatesDir: string;
   uiDir?: string;
   cliPackageOutFile?: string;
@@ -45,9 +47,12 @@ function discoverAuditorFiles(auditorsRoot: string): string[] {
 
 export async function buildCli(options: BuildCliOptions = {}): Promise<BuildCliResult> {
   const repoRoot = path.resolve(options.repoRoot ?? REPO_ROOT);
-  const cliEntry = path.join(repoRoot, 'packages', 'core', 'src', 'cli.ts');
+  const publicCliEntry = path.join(repoRoot, 'packages', 'core', 'src', 'cliPublic.ts');
+  const opsCliEntry = path.join(repoRoot, 'packages', 'core', 'src', 'cli.ts');
+  const cliEntry = fs.existsSync(publicCliEntry) ? publicCliEntry : opsCliEntry;
   const outFile = path.resolve(options.outFile ?? path.join(repoRoot, 'dist', 'prodweld.mjs'));
   const outDir = path.dirname(outFile);
+  const opsOutFile = path.resolve(options.opsOutFile ?? path.join(outDir, 'prodweld-ops.mjs'));
   const auditorsRoot = path.join(repoRoot, 'packages', 'core', 'src', 'auditors');
   const bundledAuditorsTarget = path.resolve(
     repoRoot,
@@ -61,6 +66,18 @@ export async function buildCli(options: BuildCliOptions = {}): Promise<BuildCliR
 
   const auditorFiles = discoverAuditorFiles(auditorsRoot);
   const relAuditors = auditorFiles.map((absPath) => toPosix(path.relative(auditorsRoot, absPath)));
+  const cliPkgPath = path.join(repoRoot, 'packages', 'cli', 'package.json');
+  let cliVersion = '2.2.0';
+  if (fs.existsSync(cliPkgPath)) {
+    try {
+      const parsedPkg = JSON.parse(fs.readFileSync(cliPkgPath, 'utf8')) as { version?: unknown };
+      if (typeof parsedPkg.version === 'string' && parsedPkg.version.trim()) {
+        cliVersion = parsedPkg.version.trim();
+      }
+    } catch {
+      // Fallback to default version string if manifest is unreadable
+    }
+  }
 
   // Playwright and axe-core are optional runtime dependencies (loaded lazily only for live URL/browser audits).
   // TypeScript is declared as a runtime dependency of packages/cli (loaded dynamically by astHelper.ts).
@@ -117,10 +134,14 @@ export async function buildCli(options: BuildCliOptions = {}): Promise<BuildCliR
   await esbuild.build({
     entryPoints: [cliEntry],
     bundle: true,
+    minify: true,
     platform: 'node',
     format: 'esm',
-    target: 'node22',
+    target: 'node20',
     outfile: outFile,
+    define: {
+      __PRODWELD_CLI_VERSION__: JSON.stringify(cliVersion)
+    },
     banner: {
       js: '#!/usr/bin/env node'
     },
@@ -128,21 +149,42 @@ export async function buildCli(options: BuildCliOptions = {}): Promise<BuildCliR
     plugins: [bundledAuditorsPlugin]
   });
 
+  let builtOpsOutFile: string | undefined;
+  if (fs.existsSync(publicCliEntry) && fs.existsSync(opsCliEntry)) {
+    await esbuild.build({
+      entryPoints: [opsCliEntry],
+      bundle: true,
+      minify: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: opsOutFile,
+      define: {
+        __PRODWELD_CLI_VERSION__: JSON.stringify(cliVersion)
+      },
+      banner: {
+        js: '#!/usr/bin/env node'
+      },
+      external,
+      plugins: [bundledAuditorsPlugin]
+    });
+    builtOpsOutFile = opsOutFile;
+  }
+
   const srcTemplatesDir = path.join(repoRoot, 'packages', 'client-kit', 'templates');
   const dstTemplatesDir = path.join(outDir, 'templates');
   if (fs.existsSync(srcTemplatesDir)) {
     fs.rmSync(dstTemplatesDir, { recursive: true, force: true });
     fs.cpSync(srcTemplatesDir, dstTemplatesDir, { recursive: true });
   }
-  const srcSowMd = path.join(repoRoot, 'launch-kit', '05-one-page-sow-and-consent.md');
-  if (fs.existsSync(srcSowMd)) {
-    fs.mkdirSync(dstTemplatesDir, { recursive: true });
-    fs.copyFileSync(srcSowMd, path.join(dstTemplatesDir, '05-one-page-sow-and-consent.md'));
-  }
 
   const srcGuideMd = path.join(repoRoot, 'docs', 'USER_GUIDE.md');
   if (fs.existsSync(srcGuideMd)) {
     fs.copyFileSync(srcGuideMd, path.join(outDir, 'USER_GUIDE.md'));
+  }
+  const srcWeldBench = path.join(repoRoot, 'apps', 'web', 'src', 'data', 'weldBenchPublic.json');
+  if (fs.existsSync(srcWeldBench)) {
+    fs.copyFileSync(srcWeldBench, path.join(outDir, 'weldBenchPublic.json'));
   }
   const srcGuidePdf = path.join(repoRoot, 'dist', 'USER_GUIDE.pdf');
   const dstGuidePdf = path.join(outDir, 'USER_GUIDE.pdf');
@@ -197,10 +239,15 @@ export async function buildCli(options: BuildCliOptions = {}): Promise<BuildCliR
     if (fs.existsSync(dstGuideMd)) {
       fs.copyFileSync(dstGuideMd, path.join(cliPkgDist, 'USER_GUIDE.md'));
     }
+    const dstWeldBench = path.join(outDir, 'weldBenchPublic.json');
+    if (fs.existsSync(dstWeldBench)) {
+      fs.copyFileSync(dstWeldBench, path.join(cliPkgDist, 'weldBenchPublic.json'));
+    }
   }
 
   return {
     outFile,
+    ...(builtOpsOutFile ? { opsOutFile: builtOpsOutFile } : {}),
     templatesDir: dstTemplatesDir,
     ...(resolvedUiDir ? { uiDir: resolvedUiDir } : {}),
     ...(cliPackageOutFile ? { cliPackageOutFile } : {}),

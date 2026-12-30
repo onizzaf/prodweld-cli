@@ -1,4 +1,5 @@
 import type { AuditFinding, ProdWeldUrlAuditor } from '../../types.js';
+import { isCloudflareTurnstileDecoyConsoleError } from '../../analysis/consoleNoiseFilter.js';
 
 export const auditor: ProdWeldUrlAuditor = {
   id: 'runtime-errors',
@@ -21,6 +22,8 @@ export const auditor: ProdWeldUrlAuditor = {
       // Avoid double-reporting a pure favicon.ico 404 as a P0 console error
       // (it is still reported honestly below as a P2 failed-network-request).
       if (/favicon\.ico/i.test(msg)) continue;
+      const locUrl = ctx.telemetry.consoleErrorLocations?.[idx];
+      if (isCloudflareTurnstileDecoyConsoleError(msg, locUrl)) continue;
       if (onlyFavicon404 && /Failed to load resource.*404/i.test(msg)) continue;
       findings.push({
         id: `runtime-console-${idx}`,

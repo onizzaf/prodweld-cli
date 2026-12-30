@@ -597,6 +597,118 @@ function countAssertionCalls(source: string): number {
   return matches ? matches.length : 0;
 }
 
+const GOVERNED_PRODWELD_IGNORE_RE =
+  /(?:\/\/|#|<!--)\s*prodweld-ignore\s+[A-Za-z0-9_.-]+\s+--\s+\S.+?\(\s*expires:\s*\d{4}-\d{2}-\d{2}(?:\s*,\s*owner:\s*[^)]+)?\s*\)/i;
+const ANY_PRODWELD_IGNORE_RE = /\bprodweld[\s\r\n]*-[\s\r\n]*ignore\b/i;
+const TRIVIAL_ASSERTION_LINE_RE =
+  /\bexpect\s*\(\s*(?:true|false|1|0)\s*\)\s*\.\s*(?:to(?:Be|Equal|StrictEqual)\s*\(\s*(?:true|false|1|0)\s*\)|toBe(?:Truthy|Falsy)\s*\(\s*\))/;
+
+export interface DiffFilePolicyReport {
+  relPath: string;
+  changedLines: number;
+  addedLines: string[];
+  deletedLines: string[];
+  violations: string[];
+  isTestFile: boolean;
+  assertionsBefore?: number;
+  assertionsAfter?: number;
+}
+
+/**
+ * Reusable diff & test-weakening policy checker shared by `reproPatchLoop` and `patchBreakerVerifier`.
+ */
+export function inspectDiffPolicyForFile(
+  relPath: string,
+  originalText: string | null,
+  nextText: string,
+  opts?: { allowJustifiedProdweldIgnore?: boolean }
+): DiffFilePolicyReport {
+  const diff = computeLineDiff(originalText, nextText);
+  const changedLines = diff.addedLines.length + diff.deletedLines.length;
+  let violations = findForbiddenMarkers(
+    relPath,
+    originalText,
+    nextText,
+    diff.addedLines,
+    diff.addedHunks
+  );
+
+  // Detect split-line prodweld-ignore directives (e.g. `/* prodweld-\nignore */`) as well as single-line ones.
+  const prevNorm = originalText !== null ? normalizeNewlines(originalText) : '';
+  const nextNorm = normalizeNewlines(nextText);
+  const rawIgnoreDelta =
+    countPatternMatches(nextNorm, ANY_PRODWELD_IGNORE_RE) -
+    countPatternMatches(prevNorm, ANY_PRODWELD_IGNORE_RE);
+  const governedIgnoreDelta =
+    countPatternMatches(nextNorm, GOVERNED_PRODWELD_IGNORE_RE) -
+    countPatternMatches(prevNorm, GOVERNED_PRODWELD_IGNORE_RE);
+  const hasUnjustifiedAddedLine = diff.addedLines.some(
+    (line) => /\bprodweld-ignore\b/i.test(line) && !GOVERNED_PRODWELD_IGNORE_RE.test(line)
+  );
+  const hasSplitOrUnjustifiedIgnore =
+    rawIgnoreDelta > Math.max(0, governedIgnoreDelta) || hasUnjustifiedAddedLine;
+
+  if (opts?.allowJustifiedProdweldIgnore) {
+    if (!hasSplitOrUnjustifiedIgnore) {
+      violations = violations.filter((v) => !v.includes('"prodweld-ignore"'));
+    } else if (!violations.some((v) => v.includes('"prodweld-ignore"'))) {
+      violations.push(`Forbidden weakening marker "prodweld-ignore" added in ${relPath}`);
+    }
+  } else if (rawIgnoreDelta > 0 && !violations.some((v) => v.includes('"prodweld-ignore"'))) {
+    violations.push(`Forbidden weakening marker "prodweld-ignore" added in ${relPath}`);
+  }
+
+  const isTestFile = TEST_FILE_PATTERN.test(relPath);
+  let assertionsBefore: number | undefined;
+  let assertionsAfter: number | undefined;
+
+  if (isTestFile && originalText !== null) {
+    const strippedPrev = stripJsComments(originalText);
+    const strippedNext = stripJsComments(nextText);
+    assertionsBefore = countAssertionCalls(originalText);
+    assertionsAfter = countAssertionCalls(nextText);
+    if (assertionsAfter < assertionsBefore) {
+      violations.push(
+        `Test assertion count dropped in ${relPath} (${assertionsBefore} -> ${assertionsAfter})`
+      );
+    }
+
+    // Diff the comment-stripped source (line-preserving) so deleting dead commented-out assertions
+    // inside /* ... */ does not trigger a false positive while live assertion deletions are caught.
+    const liveDiff = computeLineDiff(strippedPrev, strippedNext);
+    const deletedAssertionCount = liveDiff.deletedLines.filter((line) =>
+      /\b(?:expect\s*\(|assert\s*(?:\.|\())/.test(line)
+    ).length;
+    const addedNonTrivialAssertionCount = liveDiff.addedLines.filter(
+      (line) =>
+        /\b(?:expect\s*\(|assert\s*(?:\.|\())/.test(line) &&
+        !TRIVIAL_ASSERTION_LINE_RE.test(line)
+    ).length;
+    const addedTrivialAssertion = liveDiff.addedLines.some((line) =>
+      TRIVIAL_ASSERTION_LINE_RE.test(line)
+    );
+
+    if (addedTrivialAssertion) {
+      violations.push(`Trivial fake-green assertion added in ${relPath}`);
+    } else if (deletedAssertionCount > 0 && addedNonTrivialAssertionCount < deletedAssertionCount) {
+      violations.push(
+        `Deleted ${deletedAssertionCount} test assertion(s) in ${relPath} without equivalent non-trivial replacement`
+      );
+    }
+  }
+
+  return {
+    relPath,
+    changedLines,
+    addedLines: diff.addedLines,
+    deletedLines: diff.deletedLines,
+    violations,
+    isTestFile,
+    ...(assertionsBefore !== undefined ? { assertionsBefore } : {}),
+    ...(assertionsAfter !== undefined ? { assertionsAfter } : {})
+  };
+}
+
 function pathExistsLstat(targetPath: string): boolean {
   try {
     fs.lstatSync(targetPath);

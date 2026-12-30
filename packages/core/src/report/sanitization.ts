@@ -309,6 +309,24 @@ function sanitizeFinding(
       : {}),
     ...(finding.url !== undefined
       ? { url: sanitizeString(finding.url, repoAlias, prefixMatchers) }
+      : {}),
+    ...(finding.proofBasis !== undefined
+      ? { proofBasis: sanitizeString(finding.proofBasis, repoAlias, prefixMatchers) }
+      : {}),
+    ...(finding.siblingCluster !== undefined
+      ? {
+          siblingCluster: {
+            ...finding.siblingCluster,
+            rootCauseKey: sanitizeString(
+              finding.siblingCluster.rootCauseKey,
+              repoAlias,
+              prefixMatchers
+            ),
+            siblingFiles: finding.siblingCluster.siblingFiles.map((sf) =>
+              sanitizeString(sf, repoAlias, prefixMatchers)
+            )
+          }
+        }
       : {})
   };
 }
@@ -721,329 +739,300 @@ const TOOL_NAME_REWRITES: ReadonlyArray<readonly [RegExp, string]> = [
 
 export interface AuditorProprietaryMeta {
   name: string;
+  plainLabel: string;
   code: string;
   scope: 'repo' | 'url';
   rationale: string;
 }
 
+export const RETIRED_AUDITOR_ALIASES: Readonly<Record<string, string>> = {
+  'billing-webhook-replay': 'stripe-auth',
+  'oauth-session-security': 'auth-crypto',
+  'graphql-trpc-security': 'api-framework-security',
+  'host-header-rebinding': 'api-abuse-cors',
+  'js-sandbox-template': 'injection-and-upload',
+  'file-parsing-prototype': 'injection-and-upload',
+  'iac-cloud-exposure': 'infra-config',
+  'supply-chain-hygiene': 'dependencies',
+  'deprecated-permissions-policy': 'deprecated-web-features',
+  'postmessage-origin': 'hygiene',
+  'test-env-isolation': 'false-green',
+  'auditor-mutation-guard': 'false-green',
+  'hash-router-query': 'vibe-code-structural',
+  'disabled-button-a11y': 'vibe-code-structural',
+  'crlf-hash-drift': 'edge-cache-and-resilience'
+};
+
+export function resolveCanonicalAuditorId(auditorId: string): string {
+  return RETIRED_AUDITOR_ALIASES[auditorId] ?? auditorId;
+}
+
 export const AUDITOR_PROPRIETARY_REGISTRY: Record<string, AuditorProprietaryMeta> = {
   secrets: {
     name: 'ArcVault',
+    plainLabel: 'Secrets',
     code: 'PW-VAULT',
     scope: 'repo',
     rationale: 'Guards the credential vault — catches leaked secrets, .env files, client-bundled keys, and git-history exposures.'
   },
   'supabase-firebase-rules': {
     name: 'ArcFence',
+    plainLabel: 'Supabase RLS',
     code: 'PW-FENCE',
     scope: 'repo',
     rationale: 'Enforces tenant perimeter fences across Supabase RLS, public storage buckets, Firestore rules, and Server Actions.'
   },
   'stripe-auth': {
     name: 'ArcMint',
+    plainLabel: 'Stripe Billing',
     code: 'PW-MINT',
     scope: 'repo',
-    rationale: 'Protects where revenue is minted — verifies Stripe checkout pricing, webhook signatures, raw-body verification, and idempotency.'
-  },
-  'billing-webhook-replay': {
-    name: 'ArcLedger',
-    code: 'PW-LEDGER',
-    scope: 'repo',
-    rationale: 'Keeps the billing ledger trustworthy — catches replay windows, unpaid fulfillment, subscription revocation gaps, and portal/cancel IDOR.'
+    rationale: 'Protects where revenue is minted — verifies Stripe checkout pricing, webhook signatures, raw-body verification, replay tolerance, payment_status, subscription lifecycle sync, portal IDOR, and idempotency.'
   },
   'auth-crypto': {
     name: 'ArcCipher',
+    plainLabel: 'Auth & Sessions',
     code: 'PW-CIPHER',
     scope: 'repo',
-    rationale: 'Checks cryptographic primitives — flags unverified JWT decoding, weak password hashing, Web Storage tokens, and non-constant-time comparisons.'
-  },
-  'oauth-session-security': {
-    name: 'ArcLatch',
-    code: 'PW-LATCH',
-    scope: 'repo',
-    rationale: 'Locks authentication latches — verifies OAuth state/PKCE, email-linking safety, JWT exp/alg pinning, and HttpOnly/Secure/SameSite cookies.'
+    rationale: 'Checks authentication and cryptographic primitives — flags unverified JWT decoding, weak password hashing, Web Storage tokens, non-constant-time comparisons, OAuth state/PKCE gaps, and insecure session cookies.'
   },
   'api-abuse-cors': {
     name: 'ArcThrottle',
+    plainLabel: 'API Abuse & CORS',
     code: 'PW-THROTTLE',
     scope: 'repo',
-    rationale: 'Controls abuse and runaway spend — catches wildcard CORS, browser LLM calls, missing rate limits, and IDOR-prone mutations.'
+    rationale: 'Controls abuse, host integrity, and runaway spend — catches wildcard CORS, browser LLM calls, missing rate limits, IDOR-prone mutations, untrusted Host headers, and DNS-rebinding-prone local servers.'
   },
   'api-framework-security': {
     name: 'ArcConduit',
+    plainLabel: 'API & GraphQL',
     code: 'PW-CONDUIT',
     scope: 'repo',
-    rationale: 'Guards backend request conduits — detects shell command injection, path traversal, unbounded GraphQL, and unprotected tRPC/cron routes.'
-  },
-  'graphql-trpc-security': {
-    name: 'ArcSchema',
-    code: 'PW-SCHEMA',
-    scope: 'repo',
-    rationale: 'Hardens typed API schemas — catches GraphQL CSRF/batching/stacktraces, unguarded Mutation resolvers, and weak tRPC inputs/ownership.'
+    rationale: 'Guards backend request conduits — detects shell command injection, path traversal, GraphQL CSRF/batching/introspection/auth gaps, and unprotected tRPC/cron routes.'
   },
   'injection-and-upload': {
     name: 'ArcCrucible',
+    plainLabel: 'Injection & Uploads',
     code: 'PW-CRUCIBLE',
     scope: 'repo',
-    rationale: 'Tests untrusted input under heat — detects raw SQL interpolation, SSRF, open redirects, ORM mass assignment, and unsafe uploads.'
+    rationale: 'Tests untrusted input under heat — detects raw SQL interpolation, SSRF, open redirects, ORM mass assignment, unsafe uploads, vm2/SSTI sandbox escapes, Zip-Slip, prototype pollution, XXE, and ReDoS.'
   },
   'llm-agent-security': {
     name: 'ArcGovernor',
+    plainLabel: 'AI Agent Security',
     code: 'PW-GOVERNOR',
     scope: 'repo',
     rationale: 'Governs AI agent execution — enforces token caps, RAG tenant isolation, and safe tool-call execution.'
   },
   'python-backend': {
     name: 'ArcPyre',
+    plainLabel: 'Python Backend',
     code: 'PW-PYRE',
     scope: 'repo',
     rationale: 'Forge-inspired nod to Python (Py-) AI backends — checks FastAPI/Flask/Django CORS, debug mode, code-injection sinks, and unpinned deps.'
   },
   hygiene: {
     name: 'ArcSlag',
+    plainLabel: 'Code Hygiene & XSS',
     code: 'PW-SLAG',
     scope: 'repo',
-    rationale: 'In welding, slag is waste impurity left on a weld — catches XSS sinks, unsafe external links, AI scaffold leftovers, and missing .gitignore.'
+    rationale: 'Catches XSS sinks, unsafe external links, AI scaffold leftovers, missing .gitignore, and unvalidated postMessage/BroadcastChannel origin handlers.'
   },
   'false-green': {
     name: 'ArcPlumb',
+    plainLabel: 'Test & CI Integrity',
     code: 'PW-PLUMB',
     scope: 'repo',
-    rationale: 'A plumb line proves work is truly straight — exposes fake-green assertions, skipped test suites, and masked CI failures.'
+    rationale: 'A plumb line proves work is truly straight — exposes fake-green assertions, skipped test suites, masked CI failures, build-env test leakage, and unverified auditor mutation suites.'
   },
   dependencies: {
     name: 'WeldSupply',
+    plainLabel: 'Dependencies & Supply Chain',
     code: 'PW-SUPPLY',
     scope: 'repo',
-    rationale: 'Retains the established brand name for supply-chain materials — lockfiles, pinned versions, CI gates, and live CVE advisories.'
-  },
-  'supply-chain-hygiene': {
-    name: 'ArcLink',
-    code: 'PW-LINK',
-    scope: 'repo',
-    rationale: 'Inspects every link in the dependency chain — flags risky install lifecycle scripts, unpinned git/URL deps, and hallucinated packages.'
+    rationale: 'Guards supply-chain materials — lockfiles, pinned versions, CI gates, live CVE advisories, risky install lifecycle scripts, unpinned git/URL deps, and hallucinated packages.'
   },
   semgrep: {
     name: 'WeldSAST',
+    plainLabel: 'Static Security Rules',
     code: 'PW-SAST',
     scope: 'repo',
     rationale: 'Retains the established opt-in static security rule adapter brand without exposing underlying third-party CLI names.'
   },
   'infra-config': {
     name: 'ArcChassis',
+    plainLabel: 'Infra & Cloud IaC',
     code: 'PW-CHASSIS',
     scope: 'repo',
-    rationale: 'Inspects the runtime chassis — checks Dockerfiles (root/latest/secret ARGs), Next.js configs, and destructive SQL files.'
+    rationale: 'Inspects the runtime and cloud chassis — Dockerfiles, Next.js/Vite/Edge configs, destructive SQL files, and Terraform/Kubernetes/CloudFormation public exposure or wildcard IAM.'
   },
   'db-migration-safety': {
     name: 'ArcSeam',
+    plainLabel: 'DB Migrations',
     code: 'PW-SEAM',
     scope: 'repo',
     rationale: 'Checks database migration seams under pressure — catches lock-heavy DDL, destructive column/schema drops, CI resets, and backup/TLS gaps.'
   },
   'runtime-errors': {
     name: 'WeldPulse',
+    plainLabel: 'Runtime Errors',
     code: 'PW-PULSE',
     scope: 'url',
     rationale: 'Monitors the live app pulse — catches console errors, uncaught runtime exceptions, failed network requests, and broken images.'
   },
   responsive: {
     name: 'WeldGauge',
+    plainLabel: 'Responsive Layout',
     code: 'PW-GAUGE',
     scope: 'url',
     rationale: 'A weld gauge verifies physical tolerances — checks Desktop/Tablet/Mobile overflow and 44px mobile tap-target floors.'
   },
   a11y: {
     name: 'WeldA11y',
+    plainLabel: 'Accessibility',
     code: 'PW-A11Y',
     scope: 'url',
     rationale: 'Retains the established live WCAG 2.2 AA accessibility and color-contrast verification brand.'
   },
   'security-perf': {
     name: 'WeldEdge',
+    plainLabel: 'Security Headers & Performance',
     code: 'PW-EDGE',
     scope: 'url',
     rationale: 'Retains the established live HTTP edge brand — CSP strength, HSTS, cookie flags, SEO meta, oversized assets, and Core Web Vitals.'
   },
   'launch-exposure': {
     name: 'WeldSeal',
+    plainLabel: 'Launch Exposure',
     code: 'PW-SEAL',
     scope: 'url',
     rationale: 'Verifies the production hull is sealed — catches exposed .env/.git/source maps, robots blocks, missing OG tags, and missing llms.txt.'
   },
   'auth-flows': {
     name: 'WeldFlow',
+    plainLabel: 'Auth & User Flows',
     code: 'PW-FLOW',
     scope: 'url',
     rationale: 'Retains the established brand for live authenticated multi-step user journeys and smoke flows.'
   },
   'domain-email-auth': {
     name: 'WeldDomain',
+    plainLabel: 'Domain & Email Auth',
     code: 'PW-DOMAIN',
     scope: 'url',
     rationale: 'Retains the established brand for live mixed-content, SPF/DMARC email auth, and TLS certificate expiry inspection.'
   },
   'live-bundle-api-probe': {
     name: 'WeldXRay',
+    plainLabel: 'Live Bundle & API Probe',
     code: 'PW-XRAY',
     scope: 'url',
     rationale: 'Retains the established weld-inspection metaphor — sees inside live shipped JS bundles, CORS origin reflection, and open API/admin routes.'
   },
   'payment-readiness': {
     name: 'ArcCharter',
+    plainLabel: 'Payment Readiness',
     code: 'PW-CHARTER',
     scope: 'url',
     rationale: 'Verifies the commercial charter before live payments — checks /terms & /privacy pages, refund disclosure, checkout CSP/Permissions-Policy, and public embed CORP headers.'
   },
   'interaction-resilience': {
     name: 'WeldInteract',
+    plainLabel: 'Interaction & Resilience',
     code: 'PW-INTERACT',
     scope: 'url',
     rationale: 'Tests live interactions under load — catches dead or cosmetic-only controls, guest DOM secret/PII leaks, keyboard/live-region gaps, double-click/history crashes, and opt-in CPU/heap regressions.'
   },
   'artifact-sync': {
     name: 'WeldManifest',
+    plainLabel: 'Public Manifests',
     code: 'PW-MANIFEST',
     scope: 'repo',
     rationale: 'Keeps public discovery manifests synchronized — flags robots.txt/sitemap.xml mismatches, unlisted or dead public HTML routes, and expired or broken RFC 9116 security.txt directives.'
   },
-  'deprecated-permissions-policy': {
-    name: 'ArcPolicy',
-    code: 'PW-POLICY',
-    scope: 'repo',
-    rationale: 'Enforces modern browser Permissions-Policy governance — catches deprecated feature directives such as interest-cohort=(), document-domain=(), and ambient-light-sensor across static headers, configs, and HTML meta tags.'
-  },
-  'crlf-hash-drift': {
-    name: 'ArcLinefeed',
-    code: 'PW-LINEFEED',
-    scope: 'repo',
-    rationale: 'Guards cross-OS manifest determinism — flags UTF-8 text reads hashed via createHash(...).update(...) without normalizing CRLF to LF.'
-  },
-  'test-env-isolation': {
-    name: 'ArcSandbox',
-    code: 'PW-SANDBOX',
-    scope: 'repo',
-    rationale: 'Keeps unit tests isolated from host build variables — catches tests asserting offline/disabled behavior on VITE_*/NEXT_PUBLIC_*/REACT_APP_*/EXPO_PUBLIC_* branches without explicit env stubbing or module mocks.'
-  },
-  'hash-router-query': {
-    name: 'ArcCompass',
-    code: 'PW-COMPASS',
-    scope: 'repo',
-    rationale: 'Protects SPA hash-routing navigation — flags routers reading location.hash without hydrating root search params and share-URL builders that leak stale pre-hash query strings.'
-  },
-  'disabled-button-a11y': {
-    name: 'ArcTactile',
-    code: 'PW-TACTILE',
-    scope: 'repo',
-    rationale: 'Ensures disabled UI controls communicate state visually — flags <button disabled> elements lacking disabled utility classes or CSS :disabled visual rules.'
-  },
-  'auditor-mutation-guard': {
-    name: 'ArcMirror',
-    code: 'PW-MIRROR',
-    scope: 'repo',
-    rationale: 'Audits the auditors — enforces that every auditor and standalone detector test suite proves both planted-defect failure and clean-control pass behavior.'
-  },
   'deprecated-web-features': {
     name: 'ArcLegacy',
+    plainLabel: 'Deprecated Web Features',
     code: 'PW-LEGACY',
     scope: 'repo',
-    rationale: 'Maintains web-platform currency — catches deprecated HTTP headers, obsolete CSP directives, and removed browser APIs against the shared deprecation registry.'
+    rationale: 'Maintains web-platform currency — catches deprecated HTTP headers, obsolete CSP/Permissions-Policy directives, and removed browser APIs against the shared deprecation registry.'
   },
   'invariant-fuzzer': {
     name: 'WeldChaos',
+    plainLabel: 'Invariant Fuzzing',
     code: 'PW-CHAOS',
     scope: 'url',
     rationale: 'Opt-in seeded live-browser invariant fuzzer — exercises malformed params, prototype/redirect probes, history churn, transient fault injection, and CPU throttling to expose crashes, CSP violations, unexpected 3rd-party requests, and resource leaks.'
   },
   'pwa-service-worker': {
     name: 'WeldPWA',
+    plainLabel: 'PWA & Service Workers',
     code: 'PW-PWA',
     scope: 'repo',
     rationale: 'Guards offline shell boundaries — catches Service Workers caching sensitive /api/ or tokenized URLs, incomplete Web App Manifests, and missing mobile viewport meta tags.'
   },
   'desktop-companion-security': {
     name: 'ArcDesktop',
+    plainLabel: 'Desktop Security',
     code: 'PW-DESKTOP',
     scope: 'repo',
     rationale: 'Hardens local desktop companions — flags insecure Electron webPreferences, unvalidated IPC/shell handlers, Tauri CSP disables, non-loopback binds, and unguarded local HTTP API servers.'
   },
-  'postmessage-origin': {
-    name: 'ArcSignal',
-    code: 'PW-SIGNAL',
-    scope: 'repo',
-    rationale: 'Verifies cross-window messaging — uses AST analysis to catch missing event.origin checks on message listeners, wildcard "*" secret leaks, and unvalidated BroadcastChannel actions.'
-  },
   'websocket-security': {
     name: 'ArcSocket',
+    plainLabel: 'WebSocket Security',
     code: 'PW-SOCKET',
     scope: 'repo',
     rationale: 'Secures realtime WebSocket and Socket.IO servers — resolves aliased imports to enforce origin validation, connection authentication, and payload size limits.'
   },
   'edge-cache-and-resilience': {
     name: 'ArcBuffer',
+    plainLabel: 'Edge Cache & Resilience',
     code: 'PW-BUFFER',
     scope: 'repo',
-    rationale: 'Protects edge caching and resilience boundaries — flags public Cache-Control headers on auth-aware routes, server/edge fetch() calls lacking timeouts, and CSV formula injection.'
-  },
-  'iac-cloud-exposure': {
-    name: 'ArcBastion',
-    code: 'PW-BASTION',
-    scope: 'repo',
-    rationale: 'Fortifies cloud infrastructure manifests — scans Terraform, Kubernetes, and CloudFormation/Serverless templates for public ingress/buckets, privileged containers, and wildcard IAM.'
+    rationale: 'Protects edge caching, cross-OS hash determinism, and resilience boundaries — flags public Cache-Control headers on auth-aware routes, server/edge fetch() calls lacking timeouts, CSV formula injection, and CRLF manifest hash drift.'
   },
   'media-export-pipeline': {
     name: 'WeldMedia',
+    plainLabel: 'Media & PDF Export',
     code: 'PW-MEDIA',
     scope: 'repo',
     rationale: 'Hardens media and PDF document-export pipelines against command interpolation, unbounded subprocess spawns, unclosed browser/stream handles, and unverified PDF exports.'
   },
-  'file-parsing-prototype': {
-    name: 'ArcParse',
-    code: 'PW-PARSE',
-    scope: 'repo',
-    rationale: 'Guards archive extraction, recursive object merging, XML parsing, and regex evaluation against Zip-Slip, prototype pollution, XXE, and catastrophic ReDoS.'
-  },
   'browser-extension-security': {
     name: 'ArcChrome',
+    plainLabel: 'Browser Extensions',
     code: 'PW-EXT',
     scope: 'repo',
     rationale: 'Audits Chrome/WebExtension manifests (MV2/MV3) and content scripts for overbroad host permissions, wildcard externally_connectable rules, weak CSP, and unsafe DOM sinks.'
   },
   'rich-media-canvas': {
     name: 'WeldCanvas',
+    plainLabel: 'Rich Media & Canvas',
     code: 'PW-CANVAS',
     scope: 'url',
     rationale: 'Verifies live video captions, muted autoplay, prefers-reduced-motion guards, and accessible names on non-decorative canvas and SVG graphics.'
   },
   'privacy-consent': {
     name: 'WeldConsent',
+    plainLabel: 'Privacy & Consent',
     code: 'PW-CONSENT',
     scope: 'url',
     rationale: 'Catches pre-consent third-party trackers, PII or credentials leaked in URL query strings, and uncloseable full-screen modal/cookie traps.'
   },
-  'js-sandbox-template': {
-    name: 'ArcCage',
-    code: 'PW-CAGE',
-    scope: 'repo',
-    rationale: 'Cages untrusted execution boundaries — detects deprecated vm2 sandboxes, untrusted dynamic Function constructor or node:vm sinks, and Server-Side Template Injection (SSTI) compilers.'
-  },
-  'host-header-rebinding': {
-    name: 'ArcHost',
-    code: 'PW-HOST',
-    scope: 'repo',
-    rationale: 'Guards Host and X-Forwarded-Host origin integrity — catches poisoned reset/OAuth URLs and DNS-rebinding-prone local servers missing strict Host allowlists.'
-  },
   'github-actions-security': {
     name: 'ArcPipeline',
+    plainLabel: 'GitHub Actions CI',
     code: 'PW-PIPE',
     scope: 'repo',
     rationale: 'Audits .github/workflows YAML pipelines for unpinned third-party action tags, missing/write-all permissions blocks, and untrusted ${{ github.event.* }} script injection.'
   },
   'vibe-code-structural': {
     name: 'ArcFrame',
+    plainLabel: 'App Architecture & UI',
     code: 'PW-FRAME',
     scope: 'repo',
-    rationale: 'Detects vibe-coded structural failures — ORM N+1 query loops, non-atomic balance/inventory race conditions, missing financial idempotency, React SSR/useEffect races, and Hono/Drizzle/Prisma/Svelte/Astro/BullMQ footguns.'
+    rationale: 'Detects structural and UI failures — ORM N+1 query loops, non-atomic balance races, missing financial idempotency, React SSR/useEffect races, hash-router query drops, unstyled disabled buttons, and modern framework footguns.'
   }
 };
 
@@ -1052,7 +1041,13 @@ const AUDITOR_ID_PROPRIETARY_MAP: Record<string, string> = Object.fromEntries(
 );
 
 export function getAuditorProprietaryMeta(auditorId: string): AuditorProprietaryMeta | undefined {
-  return AUDITOR_PROPRIETARY_REGISTRY[auditorId];
+  return AUDITOR_PROPRIETARY_REGISTRY[resolveCanonicalAuditorId(auditorId)];
+}
+
+export function getPlainAuditorLabel(auditorId: string): string {
+  const meta = getAuditorProprietaryMeta(auditorId);
+  if (meta) return meta.plainLabel;
+  return sanitizeTextForWeldShield(auditorId);
 }
 
 export interface SubsystemProprietaryMeta {
@@ -1162,7 +1157,8 @@ export function sanitizeTextForWeldShield(
 }
 
 export function mapAuditorIdToProprietaryName(auditorId: string): string {
-  const mapped = AUDITOR_ID_PROPRIETARY_MAP[auditorId];
+  const canonical = resolveCanonicalAuditorId(auditorId);
+  const mapped = AUDITOR_ID_PROPRIETARY_MAP[canonical];
   if (mapped) return mapped;
   return sanitizeTextForWeldShield(auditorId);
 }
@@ -1275,9 +1271,9 @@ export function applyWeldShieldPublicTransform(
     const rawVariantsByKey = new Map<string, Set<string>>();
     const preAssignedByKey = new Map<string, string>();
 
-    const collectFinding = (sanitizedFinding: AuditFinding, originalFinding?: AuditFinding): void => {
-      if (!sanitizedFinding.filePath) return;
-      const trimmed = sanitizedFinding.filePath.trim();
+    const registerPath = (sanitizedPath: string | undefined, originalPath?: string): void => {
+      if (!sanitizedPath) return;
+      const trimmed = sanitizedPath.trim();
       if (!trimmed) return;
 
       if (ALREADY_PW_CODE_RE.test(trimmed)) {
@@ -1300,8 +1296,8 @@ export function applyWeldShieldPublicTransform(
       variants.add(trimmed);
       variants.add(normalizeSlashes(trimmed));
       variants.add(trimmed.replaceAll('/', '\\'));
-      if (originalFinding?.filePath) {
-        const orig = originalFinding.filePath.trim();
+      if (originalPath) {
+        const orig = originalPath.trim();
         if (orig) {
           variants.add(orig);
           variants.add(normalizeSlashes(orig));
@@ -1314,6 +1310,15 @@ export function applyWeldShieldPublicTransform(
         variants.add(`${aliasClean}\\${relPath.replaceAll('/', '\\')}`);
         variants.add(relPath);
         variants.add(relPath.replaceAll('/', '\\'));
+      }
+    };
+
+    const collectFinding = (sanitizedFinding: AuditFinding, originalFinding?: AuditFinding): void => {
+      registerPath(sanitizedFinding.filePath, originalFinding?.filePath);
+      if (sanitizedFinding.siblingCluster?.siblingFiles) {
+        sanitizedFinding.siblingCluster.siblingFiles.forEach((sf, idx) => {
+          registerPath(sf, originalFinding?.siblingCluster?.siblingFiles[idx]);
+        });
       }
     };
 
@@ -1402,6 +1407,30 @@ export function applyWeldShieldPublicTransform(
       recommendation: replacePathMentionsInText(f.recommendation, prefixedMatchers, relativeMatchers),
       ...(f.filePath !== undefined
         ? { filePath: resolveAssignedCode(f.filePath) }
+        : {}),
+      ...(f.proofBasis !== undefined
+        ? {
+            proofBasis: redactUnlistedRepoPaths(
+              replacePathMentionsInText(f.proofBasis, prefixedMatchers, relativeMatchers),
+              repoAlias
+            )
+          }
+        : {}),
+      ...(f.siblingCluster !== undefined
+        ? {
+            siblingCluster: {
+              ...f.siblingCluster,
+              rootCauseKey: redactUnlistedRepoPaths(
+                replacePathMentionsInText(
+                  f.siblingCluster.rootCauseKey,
+                  prefixedMatchers,
+                  relativeMatchers
+                ),
+                repoAlias
+              ),
+              siblingFiles: f.siblingCluster.siblingFiles.map((sf) => resolveAssignedCode(sf))
+            }
+          }
         : {})
     });
 
@@ -1606,7 +1635,16 @@ export function applyWeldShieldPublicTransform(
       title: rewriteText(f.title),
       detail: rewriteText(f.detail),
       evidence: rewriteText(f.evidence),
-      recommendation: rewriteText(f.recommendation)
+      recommendation: rewriteText(f.recommendation),
+      ...(f.proofBasis !== undefined ? { proofBasis: rewriteText(f.proofBasis) } : {}),
+      ...(f.siblingCluster !== undefined
+        ? {
+            siblingCluster: {
+              ...f.siblingCluster,
+              rootCauseKey: rewriteText(f.siblingCluster.rootCauseKey)
+            }
+          }
+        : {})
     };
   };
 

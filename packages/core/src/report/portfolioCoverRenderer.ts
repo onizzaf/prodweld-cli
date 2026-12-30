@@ -315,7 +315,7 @@ export async function renderPortfolioCoverPng(opts: CoverOptions): Promise<strin
     </div>
     <div class="foot">
       <span><strong>${esc(brand)}</strong> · Deterministic Hardening Sprint</span>
-      <span class="telemetry-pill brand">48–72H FIXED PRICE · CI GATE</span>
+      <span class="telemetry-pill brand">2–3 DAYS (MON–THU) · CI GATE</span>
     </div>
   </div>
 </body></html>`

@@ -2,6 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { findCallExpressions, parseSourceFile } from '../analysis/astHelper.js';
+import { classifyGapLane } from '../exchange/gapLaneRouter.js';
+import type { RuleGapProposal } from '../exchange/schema.js';
+import { AUDITOR_PROPRIETARY_REGISTRY } from '../report/sanitization.js';
 import { runReproPatchLoop } from './reproPatchLoop.js';
 import { adjudicateReportFindings } from '../runner/findingAdjudicator.js';
 import type { AuditFinding, AuditTier, FindingSeverity, RepoFileEntry } from '../types.js';
@@ -18,6 +21,12 @@ export interface ResearchDiffSignal {
   vulnerableCode: string;
   fixedCode: string;
   unifiedDiff?: string;
+  /** Optional existing target auditor ID for upgrade-first synthesis (from gapLaneRouter). */
+  targetAuditorId?: string;
+  /** Optional existing proprietary brand name matching targetAuditorId. */
+  targetProprietaryName?: string;
+  /** False when no concrete AST sink call could be extracted from a gap proposal (blocks synthetic toy-stub promotion). */
+  hasConcreteAstSink?: boolean;
 }
 
 export interface ClusteredResearchTopic {
@@ -27,6 +36,9 @@ export interface ClusteredResearchTopic {
   ruleFamily: string;
   bugClass: string;
   severity: FindingSeverity;
+  targetAuditorId?: string;
+  targetProprietaryName?: string;
+  hasConcreteAstSink: boolean;
   signals: ResearchDiffSignal[];
 }
 
@@ -54,14 +66,23 @@ export interface SynthesizedAuditorBundle {
   bugClass: string;
   ruleFamily: string;
   severity: FindingSeverity;
+  synthesisTargetMode: 'upgrade-existing' | 'new-auditor';
+  targetAuditorId?: string;
+  ruleSnippet?: string;
+  pairedTestStub?: string;
   auditorSource: string;
   testSource: string;
   familyRegistrationLine: string;
   complianceRegistrationLine: string;
   codemodCandidate?: SynthesizedCodemodCandidate;
   gateResult: {
+    hasConcreteAstSink: boolean;
     trapCaught: boolean;
     cleanControlZeroFp: boolean;
+    ud01LocalScopePassed: boolean;
+    benchMessyZeroFp: boolean;
+    benchMessyFpCount: number;
+    benchMessyFilesChecked: number;
     arbiterConfirmed: boolean;
     promotionReady: boolean;
     reasons: string[];
@@ -72,6 +93,18 @@ export interface ResearchSynthesizeOptions {
   signals: readonly ResearchDiffSignal[];
   outDir?: string;
   writeFiles?: boolean;
+  /** Synthesis mode: 'upgrade-first' emits targeted rule snippets + paired test stubs for existing auditors; 'standalone' forces new auditor source; 'auto' (default) upgrades whenever targetAuditorId is present. */
+  mode?: 'auto' | 'upgrade-first' | 'standalone';
+  /** Optional explicit existing auditor ID override for upgrade-first mode. */
+  targetAuditorId?: string;
+  /** Optional explicit proprietary brand name override. */
+  targetProprietaryName?: string;
+  /** Verify candidate detector emits 0 FPs against offline bench:messy clean controls (default: true). */
+  verifyBenchMessy?: boolean;
+  /** Optional override directory for bench:messy fixtures. */
+  benchMessyDir?: string;
+  /** Optional in-memory clean-control corpus files for deterministic bench:messy FP testing. */
+  cleanControlCorpusFiles?: readonly RepoFileEntry[];
   /** Opt-in Stage 3b: synthesize & verify a deterministic candidate codemod gated by isolated reproPatchLoop/verifiedFixRunner semantics. */
   synthesizeCodemod?: boolean;
   /** Strictly opt-in BYO-LLM adapter (reads env PRODWELD_SYNTHESIS_API_URL / API_KEY when enabled). */
@@ -85,6 +118,78 @@ export interface ResearchSynthesizeOptions {
 
 const KNOWN_GUARD_RE =
   /\b(?:sanitize|escape|encode|validate|verify|allowlist|allowedHosts|timingSafeEqual|basename|startsWith|AbortSignal|requireAuth|permissions|\$transaction|hasOwn)[A-Za-z0-9_]*/gi;
+
+const SKIP_SINK_CALLEES = new Set(['expect', 'console.log', 'String', 'Number', 'Boolean', 'Array']);
+
+/** Strip JS/TS single-line and block comments while preserving string literals so comment prose never acts as a code guard. */
+function stripCommentsPreservingStrings(code: string): string {
+  let out = '';
+  let i = 0;
+  const len = code.length;
+  while (i < len) {
+    const ch = code[i]!;
+    const next = code[i + 1];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      while (i < len) {
+        const c = code[i]!;
+        out += c;
+        if (c === '\\' && i + 1 < len) {
+          out += code[i + 1]!;
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (c === quote) break;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < len && code[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < len && !(code[i] === '*' && code[i + 1] === '/')) i += 1;
+      i = Math.min(len, i + 2);
+      out += ' ';
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/** Extract a concrete sink callee name from a TS CallExpression, supporting chained calls like `res.status(200).send(html)`. */
+function extractSinkCalleeName(ts: any, sourceFile: any, callNode: any): string | null {
+  const expr = callNode.expression;
+  const rawExpr = expr.getText(sourceFile).replace(/\s+/g, '');
+  if (rawExpr && /^[A-Za-z0-9_.$]+$/.test(rawExpr)) {
+    KNOWN_GUARD_RE.lastIndex = 0;
+    if (!SKIP_SINK_CALLEES.has(rawExpr) && !KNOWN_GUARD_RE.test(rawExpr)) {
+      return rawExpr;
+    }
+    return null;
+  }
+  // Chained call expression: e.g. `res.status(200).send(html)` -> terminal property `send`
+  if (ts.isPropertyAccessExpression(expr) && expr.name && ts.isIdentifier(expr.name)) {
+    const terminalName = expr.name.text;
+    KNOWN_GUARD_RE.lastIndex = 0;
+    if (
+      terminalName &&
+      /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(terminalName) &&
+      !SKIP_SINK_CALLEES.has(terminalName) &&
+      !KNOWN_GUARD_RE.test(terminalName)
+    ) {
+      return terminalName;
+    }
+  }
+  return null;
+}
 
 function toKebab(raw: string): string {
   return raw
@@ -110,6 +215,101 @@ export function toCanonicalArcBrandName(auditorId: string): string {
 }
 
 /**
+ * Adapter: converts an `audit-exchange/v1` RuleGapProposal into a concrete
+ * ResearchDiffSignal, resolving upgrade-first `targetAuditorId` via `gapLaneRouter.ts`.
+ */
+export function ruleGapProposalToResearchSignal(
+  gap: RuleGapProposal,
+  overrides?: { targetAuditorId?: string; targetProprietaryName?: string }
+): ResearchDiffSignal {
+  const lane = classifyGapLane(gap);
+  const targetAuditorId = overrides?.targetAuditorId ?? lane.recommendedTargetAuditorId;
+  const targetProprietaryName =
+    overrides?.targetProprietaryName ??
+    lane.recommendedTargetProprietaryName ??
+    (targetAuditorId ? AUDITOR_PROPRIETARY_REGISTRY[targetAuditorId]?.name : undefined);
+
+  const bugClass = lane.suggestedBugClass || toKebab(gap.suggestedRuleId || gap.ruleFamily);
+  const ruleFamily = toKebab(gap.ruleFamily || bugClass);
+  const framework = targetAuditorId ?? ruleFamily.split('-')[0] ?? 'web';
+
+  // Extract a real non-guard AST CallExpression sink from sanitizedExample; never silently promote a fake stub sink
+  let detectedSink = '';
+  let detectedSinkCallText = '';
+  const example = gap.sanitizedExample.trim();
+  const exampleNoComments = stripCommentsPreservingStrings(example);
+  const parsed = parseSourceFile('example.ts', example);
+  if (parsed) {
+    const { ts, sourceFile } = parsed;
+    const visit = (node: any): void => {
+      if (detectedSink) return;
+      if (ts.isCallExpression(node)) {
+        const candidate = extractSinkCalleeName(ts, sourceFile, node);
+        if (candidate) {
+          detectedSink = candidate;
+          detectedSinkCallText = node.getText(sourceFile).trim();
+          return;
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sourceFile);
+  }
+  const hasConcreteAstSink = Boolean(detectedSink);
+  const sink = detectedSink || `${kebabToCamel(bugClass)}Sink`;
+  const guardMatch = exampleNoComments.match(KNOWN_GUARD_RE);
+  const guardToken = guardMatch?.[0] ?? 'validateInput';
+  const usesAwait = /\bawait\b/.test(exampleNoComments);
+  const asyncKw = usesAwait ? 'async ' : '';
+  const exampleAlreadyFunction = /\b(?:export\s+)?(?:async\s+)?function\b/.test(exampleNoComments);
+
+  let vulnerableCode: string;
+  let fixedCode: string;
+  if (hasConcreteAstSink && example) {
+    KNOWN_GUARD_RE.lastIndex = 0;
+    const sinkCallContainsGuard =
+      Boolean(detectedSinkCallText) && KNOWN_GUARD_RE.test(stripCommentsPreservingStrings(detectedSinkCallText));
+    const rawSinkExpr =
+      detectedSinkCallText && !sinkCallContainsGuard
+        ? detectedSinkCallText
+        : `${sink.includes('.') ? sink : sink}(input)`;
+    if (guardMatch) {
+      // sanitizedExample shows the guarded pattern: preserve it as fixedCode and strip guard for vulnerableCode
+      fixedCode = exampleAlreadyFunction
+        ? example
+        : `export ${asyncKw}function handleCleanControl(res: any, input: any) {\n  ${example}\n}`;
+      vulnerableCode = `export ${asyncKw}function handlePlantedDefect(res: any, input: any) {\n  const raw = ${usesAwait ? 'await ' : ''}${rawSinkExpr};\n  return raw;\n}`;
+    } else {
+      // sanitizedExample shows the defective pattern: preserve it as vulnerableCode and wrap with local guard in fixedCode
+      vulnerableCode = exampleAlreadyFunction
+        ? example
+        : `export ${asyncKw}function handlePlantedDefect(res: any, input: any) {\n  ${example}\n}`;
+      const fixedSinkCall = sink.includes('.') ? `${sink}(safe)` : `${sink}(safe)`;
+      fixedCode = `export ${asyncKw}function handleCleanControl(res: any, input: any) {\n  const safe = ${guardToken}(input);\n  return ${fixedSinkCall};\n}`;
+    }
+  } else {
+    vulnerableCode = `export function handlePlantedDefect(input: any) {\n  return ${sink}(input);\n}`;
+    fixedCode = `export function handleCleanControl(input: any) {\n  const safe = ${guardToken}(input);\n  return ${sink}(safe);\n}`;
+  }
+
+  return {
+    id: gap.gapId,
+    title: gap.title,
+    framework,
+    sink,
+    ruleFamily,
+    bugClass,
+    severity: gap.severity,
+    tier: 'fast',
+    vulnerableCode,
+    fixedCode,
+    hasConcreteAstSink,
+    ...(targetAuditorId ? { targetAuditorId } : {}),
+    ...(targetProprietaryName ? { targetProprietaryName } : {})
+  };
+}
+
+/**
  * Stage 1: Cluster incoming signals by concrete (framework, sink) pair.
  */
 export function clusterResearchSignals(
@@ -129,11 +329,23 @@ export function clusterResearchSignals(
         ruleFamily: toKebab(sig.ruleFamily),
         bugClass: toKebab(sig.bugClass),
         severity: sig.severity,
+        hasConcreteAstSink: sig.hasConcreteAstSink !== false,
+        ...(sig.targetAuditorId ? { targetAuditorId: sig.targetAuditorId } : {}),
+        ...(sig.targetProprietaryName ? { targetProprietaryName: sig.targetProprietaryName } : {}),
         signals: []
       };
       map.set(key, cluster);
     }
     cluster.signals.push(sig);
+    if (sig.hasConcreteAstSink === false) {
+      cluster.hasConcreteAstSink = false;
+    }
+    if (!cluster.targetAuditorId && sig.targetAuditorId) {
+      cluster.targetAuditorId = sig.targetAuditorId;
+    }
+    if (!cluster.targetProprietaryName && sig.targetProprietaryName) {
+      cluster.targetProprietaryName = sig.targetProprietaryName;
+    }
     if (sig.severity === 'P0') cluster.severity = 'P0';
     else if (sig.severity === 'P1' && cluster.severity === 'P2') cluster.severity = 'P1';
   }
@@ -158,9 +370,18 @@ export function analyzeVulnFixDiff(
     const { ts, sourceFile } = vulnParsed;
     const visit = (node: any): void => {
       if (ts.isCallExpression(node)) {
-        const text = node.expression.getText(sourceFile).replace(/\s+/g, '');
-        if (text && !['String', 'Number', 'Boolean', 'Array', 'console.log'].includes(text)) {
-          sinkCallees.add(text);
+        // Do not add intermediate fluent chain receivers (e.g. `res.status(200)` in `res.status(200).send(html)`)
+        const isChainReceiver =
+          node.parent &&
+          ts.isPropertyAccessExpression(node.parent) &&
+          node.parent.expression === node &&
+          node.parent.parent &&
+          ts.isCallExpression(node.parent.parent);
+        if (!isChainReceiver) {
+          const candidate = extractSinkCalleeName(ts, sourceFile, node);
+          if (candidate) {
+            sinkCallees.add(candidate);
+          }
         }
       }
       ts.forEachChild(node, visit);
@@ -169,10 +390,12 @@ export function analyzeVulnFixDiff(
   }
 
   const vulnGuards = new Set(
-    [...rep.vulnerableCode.matchAll(KNOWN_GUARD_RE)].map((m) => m[0]!.toLowerCase())
+    [...stripCommentsPreservingStrings(rep.vulnerableCode).matchAll(KNOWN_GUARD_RE)].map((m) =>
+      m[0]!.toLowerCase()
+    )
   );
   const fixedGuards = new Set<string>();
-  for (const m of rep.fixedCode.matchAll(KNOWN_GUARD_RE)) {
+  for (const m of stripCommentsPreservingStrings(rep.fixedCode).matchAll(KNOWN_GUARD_RE)) {
     const tok = m[0]!;
     if (!vulnGuards.has(tok.toLowerCase())) {
       fixedGuards.add(tok);
@@ -188,7 +411,184 @@ export function analyzeVulnFixDiff(
   };
 }
 
-function runCandidateDetectorInMemory(
+let cachedTsModule: any = null;
+function getCachedTs(): any {
+  if (!cachedTsModule) {
+    cachedTsModule = parseSourceFile('_.ts', '')?.ts ?? null;
+  }
+  return cachedTsModule;
+}
+
+function isFunctionLikeNode(ts: any, node: any): boolean {
+  return (
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isConstructorDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node)
+  );
+}
+
+function containsEarlyExitStatement(ts: any, node: any): boolean {
+  if (!node) return false;
+  if (
+    ts.isReturnStatement(node) ||
+    ts.isThrowStatement(node) ||
+    ts.isContinueStatement(node) ||
+    ts.isBreakStatement(node)
+  ) {
+    return true;
+  }
+  if (ts.isBlock(node) && Array.isArray(node.statements)) {
+    return node.statements.some((st: any) => containsEarlyExitStatement(ts, st));
+  }
+  return false;
+}
+
+/**
+ * UD-01-safe local-scope guard check: evaluates whether a specific AST CallExpression
+ * is protected by `guardRe` inside its own enclosing statement / block / function
+ * neighborhood rather than file-wide, so a safe sibling function, prior safe call,
+ * or unrelated non-exiting conditional branch never masks an unguarded sink in the same file.
+ */
+export function isCallGuardedInLocalScope(
+  callNode: any,
+  guardRe: RegExp | null,
+  allSinkCallNodes: readonly any[] = []
+): boolean {
+  if (!guardRe || !callNode) return false;
+  const sourceFile = typeof callNode.getSourceFile === 'function' ? callNode.getSourceFile() : undefined;
+  if (!sourceFile) return false;
+  const ts = getCachedTs();
+  if (!ts) return false;
+
+  const callText: string = callNode.getText(sourceFile);
+  if (guardRe.test(callText)) return true;
+
+  // Collect identifier names used inside this call's arguments
+  const argIdentifiers = new Set<string>();
+  const collectIdents = (n: any): void => {
+    if (ts.isIdentifier(n)) {
+      argIdentifiers.add(n.text);
+    }
+    ts.forEachChild(n, collectIdents);
+  };
+  if (Array.isArray(callNode.arguments)) {
+    for (const arg of callNode.arguments) {
+      collectIdents(arg);
+    }
+  }
+
+  // Walk ancestors up to enclosing function boundary, collecting statement-block frames along the way
+  const blockFrames: Array<{ statements: any[]; currentStmt: any }> = [];
+  let leafStatement: any = null;
+  let enclosingScope: any = null;
+  let cursor = callNode.parent;
+  let prevChild = callNode;
+
+  while (cursor) {
+    if (!leafStatement && ts.isStatement(cursor)) {
+      leafStatement = cursor;
+    }
+    if (ts.isIfStatement(cursor) && cursor.expression) {
+      if (guardRe.test(cursor.expression.getText(sourceFile))) {
+        return true;
+      }
+    }
+    if (
+      (ts.isBlock(cursor) || ts.isCaseClause(cursor) || ts.isDefaultClause(cursor) || ts.isSourceFile(cursor)) &&
+      Array.isArray(cursor.statements) &&
+      ts.isStatement(prevChild)
+    ) {
+      blockFrames.push({ statements: cursor.statements, currentStmt: prevChild });
+    }
+    if (isFunctionLikeNode(ts, cursor)) {
+      enclosingScope = cursor;
+      break;
+    }
+    prevChild = cursor;
+    cursor = cursor.parent;
+  }
+
+  // Check the immediate leaf statement (e.g. `return execSink(sanitize(x));` or `const r = guard() && execSink(x);`)
+  if (leafStatement && !ts.isBlock(leafStatement) && !ts.isIfStatement(leafStatement) && !ts.isTryStatement(leafStatement)) {
+    if (guardRe.test(leafStatement.getText(sourceFile))) {
+      return true;
+    }
+  }
+
+  const callStart = callNode.getStart(sourceFile);
+
+  // Inspect preceding statements in each enclosing block frame (innermost -> enclosing function body)
+  for (const frame of blockFrames) {
+    const stmtIdx = frame.statements.indexOf(frame.currentStmt);
+    if (stmtIdx <= 0) continue;
+
+    // Nearest preceding statement containing another matched sink call in this same block
+    let prevSinkStmtIdx = -1;
+    for (let i = 0; i < stmtIdx; i++) {
+      const st = frame.statements[i];
+      const stStart = st.getStart(sourceFile);
+      const stEnd = st.getEnd();
+      const hasOtherSink = allSinkCallNodes.some((other) => {
+        if (other === callNode) return false;
+        const oStart = other.getStart(sourceFile);
+        return oStart >= stStart && oStart <= stEnd && oStart < callStart;
+      });
+      if (hasOtherSink) {
+        prevSinkStmtIdx = i;
+      }
+    }
+
+    for (let i = 0; i < stmtIdx; i++) {
+      const st = frame.statements[i];
+      const stText: string = st.getText(sourceFile);
+      if (!guardRe.test(stText)) continue;
+
+      // 1. Variable declaration or direct assignment binding an identifier passed to THIS call
+      if (ts.isVariableStatement(st) && st.declarationList?.declarations) {
+        for (const decl of st.declarationList.declarations) {
+          if (ts.isIdentifier(decl.name) && argIdentifiers.has(decl.name.text)) {
+            return true;
+          }
+        }
+      }
+      if (
+        ts.isExpressionStatement(st) &&
+        ts.isBinaryExpression(st.expression) &&
+        ts.isIdentifier(st.expression.left) &&
+        argIdentifiers.has(st.expression.left.text)
+      ) {
+        return true;
+      }
+
+      // 2. Guard clause strictly between previous sink and this sink inside the same enclosing function
+      if (enclosingScope && i > prevSinkStmtIdx) {
+        // Early-exit guard: `if (!validate(x)) return/throw;`
+        if (ts.isIfStatement(st)) {
+          const condText = st.expression ? st.expression.getText(sourceFile) : '';
+          const exits =
+            containsEarlyExitStatement(ts, st.thenStatement) ||
+            containsEarlyExitStatement(ts, st.elseStatement);
+          if (exits && guardRe.test(condText)) {
+            return true;
+          }
+          continue;
+        }
+        // Standalone guard call statement (e.g. `requireAuth(req);` or `await verifySession(ctx);`)
+        if (ts.isExpressionStatement(st)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+export function runCandidateDetectorInMemory(
   auditorId: string,
   bugClass: string,
   severity: FindingSeverity,
@@ -210,38 +610,107 @@ function runCandidateDetectorInMemory(
     if (!code) continue;
     const calls = findCallExpressions(code, analysis.sinkCallees, file.relPath);
     if (calls.length === 0) continue;
-    if (guardRe && guardRe.test(code)) continue;
-    const hit = calls[0]!;
-    findings.push({
-      id: `${auditorId}-${file.relPath}-${hit.line}`,
-      auditorId,
-      bugClass,
-      severity,
-      title,
-      detail: `AST sink "${hit.callee}" invoked without required guard (${analysis.guardTokens.join(', ') || 'explicit validation'}).`,
-      evidence: hit.text.slice(0, 140),
-      filePath: file.relPath,
-      line: hit.line,
-      recommendation: `Guard "${hit.callee}" with ${analysis.guardTokens[0] ?? 'explicit validation'} before invoking it on untrusted input.`
-    });
+    const allNodes = calls.map((c) => c.node).filter(Boolean);
+    for (const hit of calls) {
+      if (guardRe && isCallGuardedInLocalScope(hit.node, guardRe, allNodes)) {
+        continue;
+      }
+      findings.push({
+        id: `${auditorId}-${file.relPath}-${hit.line}`,
+        auditorId,
+        bugClass,
+        severity,
+        title,
+        detail: `AST sink "${hit.callee}" invoked without required guard (${analysis.guardTokens.join(', ') || 'explicit validation'}).`,
+        evidence: hit.text.slice(0, 140),
+        filePath: file.relPath,
+        line: hit.line,
+        recommendation: `Guard "${hit.callee}" with ${analysis.guardTokens[0] ?? 'explicit validation'} before invoking it on untrusted input.`
+      });
+    }
   }
   return findings;
 }
 
+const BENCH_MESSY_SKIP_DIRS = new Set([
+  'node_modules',
+  '.git',
+  '.next',
+  '.svelte-kit',
+  '.astro',
+  'dist',
+  'out',
+  'build'
+]);
+
+function collectBenchMessyCleanFiles(benchMessyDir?: string): RepoFileEntry[] {
+  const rootDir = benchMessyDir
+    ? path.resolve(benchMessyDir)
+    : path.resolve(process.cwd(), 'fixtures', 'bench-messy');
+  if (!fs.existsSync(rootDir)) return [];
+  const entries: RepoFileEntry[] = [];
+  const stack: string[] = [rootDir];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    for (const dirent of fs.readdirSync(cur, { withFileTypes: true })) {
+      const full = path.join(cur, dirent.name);
+      if (dirent.isDirectory()) {
+        if (!BENCH_MESSY_SKIP_DIRS.has(dirent.name)) {
+          stack.push(full);
+        }
+        continue;
+      }
+      if (!dirent.isFile() || !/\.(?:ts|tsx|js|jsx|mjs|cjs)$/i.test(dirent.name)) continue;
+      const content = fs.readFileSync(full, 'utf8');
+      entries.push({
+        relPath: path.relative(rootDir, full).replace(/\\/g, '/'),
+        absPath: full,
+        sizeBytes: Buffer.byteLength(content, 'utf8'),
+        readText: () => content
+      });
+    }
+  }
+  return entries.sort((a, b) => a.relPath.localeCompare(b.relPath));
+}
+
+function buildUd01MixedScopeFixture(analysis: DiffAnalysisResult): string {
+  const safeBody = analysis.cleanControlFixture
+    .replace(/\bexport\s+(?:default\s+)?/g, '')
+    .replace(/\bfunction\s+([A-Za-z0-9_$]+)/, 'function safeSiblingControl');
+  const vulnBody = analysis.vulnerableFixture
+    .replace(/\bexport\s+(?:default\s+)?/g, '')
+    .replace(/\bfunction\s+([A-Za-z0-9_$]+)/, 'function unguardedSiblingTrap');
+  return `// UD-01 call-scoped guard isolation fixture\n${safeBody}\n\n${vulnBody}\n`;
+}
+
 /**
  * Stages 3 & 4: Synthesize AST-first candidate auditor + paired trap/clean tests + registrations,
- * then gate via WeldBench (100% trap catch / 0% FP) + WeldArbiter adjudication.
+ * then gate via WeldBench (100% trap catch / 0% FP) + UD-01 call-scope check + bench:messy 0-FP + WeldArbiter.
  */
 export async function runResearchSynthesisPipeline(
   opts: ResearchSynthesizeOptions
 ): Promise<SynthesizedAuditorBundle[]> {
   const clusters = clusterResearchSignals(opts.signals);
   const bundles: SynthesizedAuditorBundle[] = [];
+  const shouldVerifyBenchMessy = opts.verifyBenchMessy !== false;
+  const benchMessyFiles = shouldVerifyBenchMessy
+    ? (opts.cleanControlCorpusFiles ?? collectBenchMessyCleanFiles(opts.benchMessyDir))
+    : [];
 
   for (const cluster of clusters) {
     const analysis = analyzeVulnFixDiff(cluster);
-    const auditorId = toKebab(`${cluster.framework}-${cluster.ruleFamily}`).slice(0, 48);
-    const proprietaryBrandName = toCanonicalArcBrandName(auditorId);
+    const hasConcreteAstSink = cluster.hasConcreteAstSink && analysis.sinkCallees.length > 0;
+    const resolvedTargetId =
+      opts.mode === 'standalone'
+        ? undefined
+        : (opts.targetAuditorId ?? cluster.targetAuditorId);
+    const isUpgradeMode = Boolean(resolvedTargetId) || opts.mode === 'upgrade-first';
+    const auditorId = resolvedTargetId ?? toKebab(`${cluster.framework}-${cluster.ruleFamily}`).slice(0, 48);
+    const proprietaryBrandName =
+      (resolvedTargetId ? AUDITOR_PROPRIETARY_REGISTRY[resolvedTargetId]?.name : undefined) ??
+      opts.targetProprietaryName ??
+      cluster.targetProprietaryName ??
+      toCanonicalArcBrandName(auditorId);
     const baseName = kebabToCamel(auditorId);
     const title = cluster.signals[0]!.title;
     const tier: AuditTier = cluster.signals[0]!.tier ?? 'fast';
@@ -280,6 +749,42 @@ export async function runResearchSynthesisPipeline(
       cleanFiles
     );
 
+    const mixedScopeCode = buildUd01MixedScopeFixture(analysis);
+    const mixedScopeFindings = runCandidateDetectorInMemory(
+      auditorId,
+      cluster.bugClass,
+      cluster.severity,
+      title,
+      analysis,
+      [
+        {
+          relPath: 'src/ud01MixedScope.ts',
+          absPath: '/virtual/src/ud01MixedScope.ts',
+          sizeBytes: mixedScopeCode.length,
+          readText: () => mixedScopeCode
+        }
+      ]
+    );
+    // In mixedScopeCode, safeSiblingControl must NOT be masked/flagged while unguardedSiblingTrap MUST be caught
+    const ud01LocalScopePassed =
+      trapFindings.length > 0 &&
+      cleanFindings.length === 0 &&
+      mixedScopeFindings.length === trapFindings.length;
+
+    const benchMessyFindings =
+      shouldVerifyBenchMessy && benchMessyFiles.length > 0
+        ? runCandidateDetectorInMemory(
+            auditorId,
+            cluster.bugClass,
+            cluster.severity,
+            title,
+            analysis,
+            benchMessyFiles
+          )
+        : [];
+    const benchMessyFpCount = benchMessyFindings.length;
+    const benchMessyZeroFp = benchMessyFpCount === 0;
+
     const arbiterRes = adjudicateReportFindings({
       findings: trapFindings,
       results: [
@@ -302,18 +807,101 @@ export async function runResearchSynthesisPipeline(
     const cleanControlZeroFp = cleanFindings.length === 0;
     const arbiterConfirmed = arbiterRes.confirmedFindings.length > 0 && arbiterRes.overturnedFindings.length === 0;
     const reasons: string[] = [];
+    if (!hasConcreteAstSink) {
+      reasons.push('No concrete AST sink extracted from signal; synthetic toy-stub promotion blocked.');
+    }
     if (!trapCaught) reasons.push('Planted-defect trap was not detected by synthesized AST rule.');
     if (!cleanControlZeroFp) reasons.push(`Clean FP control triggered ${cleanFindings.length} false positive(s).`);
+    if (trapCaught && cleanControlZeroFp && !ud01LocalScopePassed) {
+      reasons.push('UD-01 call-scoped guard isolation check failed on mixed guarded/unguarded sibling fixture.');
+    }
+    if (!benchMessyZeroFp) {
+      reasons.push(`bench:messy clean-control verification triggered ${benchMessyFpCount} false positive(s).`);
+    }
     if (trapCaught && !arbiterConfirmed) reasons.push('WeldArbiter overturned synthesized trap finding.');
 
-    const promotionReady = trapCaught && cleanControlZeroFp && arbiterConfirmed;
+    const promotionReady =
+      hasConcreteAstSink &&
+      trapCaught &&
+      cleanControlZeroFp &&
+      ud01LocalScopePassed &&
+      benchMessyZeroFp &&
+      arbiterConfirmed;
 
     const guardRegexLiteral =
       analysis.guardTokens.length > 0
         ? `/${analysis.guardTokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')}/i`
         : 'null';
+    const escapedTitle = title.replaceAll("'", "\\'");
+
+    const ruleSnippet = `// Targeted upgrade snippet for ${proprietaryBrandName} (${auditorId}) — bugClass: '${cluster.bugClass}'
+// Add '${cluster.bugClass}' to bugClasses[] and invoke check${kebabToCamel(`-${cluster.bugClass}`)}(file, code, findings) in run(ctx).
+import { findCallExpressions } from '../../analysis/astHelper.js';
+import { isCallGuardedInLocalScope } from '../../loops/researchSynthesizer.js';
+import type { AuditFinding, RepoFileEntry } from '../../types.js';
+
+const SINK_CALLEES_${cluster.bugClass.replace(/[^a-z0-9]/gi, '_').toUpperCase()} = ${JSON.stringify(analysis.sinkCallees)} as const;
+const GUARD_RE_${cluster.bugClass.replace(/[^a-z0-9]/gi, '_').toUpperCase()}: RegExp | null = ${guardRegexLiteral};
+
+export function check${kebabToCamel(`-${cluster.bugClass}`)}(
+  file: RepoFileEntry,
+  code: string,
+  findings: AuditFinding[]
+): void {
+  const calls = findCallExpressions(code, SINK_CALLEES_${cluster.bugClass.replace(/[^a-z0-9]/gi, '_').toUpperCase()}, file.relPath);
+  const allNodes = calls.map((c) => c.node).filter(Boolean);
+  for (const hit of calls) {
+    if (GUARD_RE_${cluster.bugClass.replace(/[^a-z0-9]/gi, '_').toUpperCase()} && isCallGuardedInLocalScope(hit.node, GUARD_RE_${cluster.bugClass.replace(/[^a-z0-9]/gi, '_').toUpperCase()}, allNodes)) {
+      continue;
+    }
+    findings.push({
+      id: \`${auditorId}-${cluster.bugClass}-\${file.relPath}-\${hit.line}\`,
+      auditorId: '${auditorId}',
+      bugClass: '${cluster.bugClass}',
+      severity: '${cluster.severity}',
+      title: '${escapedTitle}',
+      detail: \`AST sink "\${hit.callee}" invoked without local-scope guard.\`,
+      evidence: hit.text.slice(0, 140),
+      filePath: file.relPath,
+      line: hit.line,
+      recommendation: 'Apply the verified sanitizer/guard inside the enclosing function scope before invoking this sink.'
+    });
+  }
+}
+`;
+
+    const pairedTestStub = `// Paired ArcMirror negative-mutation (FAIL) + clean-control (PASS) test stub for ${proprietaryBrandName} (${auditorId})
+import { describe, it, expect } from 'vitest';
+import { auditor } from './${baseName}.auditor.js';
+
+describe('${auditorId} — ${cluster.bugClass}', () => {
+  it('catches planted ${cluster.bugClass} defect (FAIL)', async () => {
+    const out = await auditor.run({
+      scope: 'repo',
+      repoRoot: '.',
+      files: [{ relPath: 'src/plantedTrap.ts', absPath: '/src/plantedTrap.ts', sizeBytes: 120, readText: () => ${JSON.stringify(analysis.vulnerableFixture)} }],
+      ignoreDirs: [],
+      ignoreFiles: []
+    });
+    expect(out.status).toBe('FAIL');
+    expect(out.findings.some((f) => f.bugClass === '${cluster.bugClass}')).toBe(true);
+  });
+
+  it('passes clean ${cluster.bugClass} control with zero findings (PASS)', async () => {
+    const out = await auditor.run({
+      scope: 'repo',
+      repoRoot: '.',
+      files: [{ relPath: 'src/cleanControl.ts', absPath: '/src/cleanControl.ts', sizeBytes: 120, readText: () => ${JSON.stringify(analysis.cleanControlFixture)} }],
+      ignoreDirs: [],
+      ignoreFiles: []
+    });
+    expect(out.findings.filter((f) => f.bugClass === '${cluster.bugClass}')).toEqual([]);
+  });
+});
+`;
 
     const auditorSource = `import { findCallExpressions } from '../../analysis/astHelper.js';
+import { isCallGuardedInLocalScope } from '../../loops/researchSynthesizer.js';
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
 
 const SINK_CALLEES = ${JSON.stringify(analysis.sinkCallees)} as const;
@@ -323,7 +911,7 @@ export const auditor: ProdWeldRepoAuditor = {
   id: '${auditorId}',
   scope: 'repo',
   tier: '${tier}',
-  displayName: '${proprietaryBrandName} — ${title.replaceAll("'", "\\'")}',
+  displayName: '${proprietaryBrandName} — ${escapedTitle}',
   description: 'Synthesized AST-first auditor for ${cluster.framework} (${cluster.bugClass}) via WeldRatchet.',
   bugClasses: ['${cluster.bugClass}'],
   run(ctx) {
@@ -336,20 +924,22 @@ export const auditor: ProdWeldRepoAuditor = {
       checksEvaluated++;
       const calls = findCallExpressions(code, SINK_CALLEES, file.relPath);
       if (calls.length === 0) continue;
-      if (GUARD_RE && GUARD_RE.test(code)) continue;
-      const hit = calls[0]!;
-      findings.push({
-        id: \`${auditorId}-\${file.relPath}-\${hit.line}\`,
-        auditorId: '${auditorId}',
-        bugClass: '${cluster.bugClass}',
-        severity: '${cluster.severity}',
-        title: '${title.replaceAll("'", "\\'")}',
-        detail: \`AST sink "\${hit.callee}" invoked without required guard.\`,
-        evidence: hit.text.slice(0, 140),
-        filePath: file.relPath,
-        line: hit.line,
-        recommendation: 'Apply the verified sanitizer/guard pattern before calling this sink.'
-      });
+      const allNodes = calls.map((c) => c.node).filter(Boolean);
+      for (const hit of calls) {
+        if (GUARD_RE && isCallGuardedInLocalScope(hit.node, GUARD_RE, allNodes)) continue;
+        findings.push({
+          id: \`${auditorId}-\${file.relPath}-\${hit.line}\`,
+          auditorId: '${auditorId}',
+          bugClass: '${cluster.bugClass}',
+          severity: '${cluster.severity}',
+          title: '${escapedTitle}',
+          detail: \`AST sink "\${hit.callee}" invoked without required local-scope guard.\`,
+          evidence: hit.text.slice(0, 140),
+          filePath: file.relPath,
+          line: hit.line,
+          recommendation: 'Apply the verified sanitizer/guard pattern before calling this sink.'
+        });
+      }
     }
     return {
       status: findings.some((f) => f.severity === 'P0' || f.severity === 'P1') ? 'FAIL' : 'PASS',
@@ -465,14 +1055,22 @@ describe('${baseName}.auditor (synthesized)', () => {
       bugClass: cluster.bugClass,
       ruleFamily: cluster.ruleFamily,
       severity: cluster.severity,
+      synthesisTargetMode: isUpgradeMode ? 'upgrade-existing' : 'new-auditor',
+      ...(resolvedTargetId ? { targetAuditorId: resolvedTargetId } : {}),
+      ...(isUpgradeMode ? { ruleSnippet, pairedTestStub } : {}),
       auditorSource,
       testSource,
       familyRegistrationLine: `  '${cluster.bugClass}': '${cluster.ruleFamily}',`,
       complianceRegistrationLine: `  '${cluster.bugClass}': { owasp: 'A03:2021 Injection', soc2: 'CC6.1' },`,
       ...(codemodCandidate ? { codemodCandidate } : {}),
       gateResult: {
+        hasConcreteAstSink,
         trapCaught,
         cleanControlZeroFp,
+        ud01LocalScopePassed,
+        benchMessyZeroFp,
+        benchMessyFpCount,
+        benchMessyFilesChecked: benchMessyFiles.length,
         arbiterConfirmed,
         promotionReady,
         reasons
@@ -481,23 +1079,47 @@ describe('${baseName}.auditor (synthesized)', () => {
 
     if (opts.writeFiles && opts.outDir && promotionReady) {
       fs.mkdirSync(opts.outDir, { recursive: true });
-      fs.writeFileSync(path.join(opts.outDir, `${baseName}.auditor.ts`), auditorSource, 'utf8');
-      fs.writeFileSync(path.join(opts.outDir, `${baseName}.auditor.test.ts`), testSource, 'utf8');
-      fs.writeFileSync(
-        path.join(opts.outDir, `${baseName}.registration.json`),
-        `${JSON.stringify(
-          {
-            auditorId,
-            bugClass: cluster.bugClass,
-            familyRegistrationLine: bundle.familyRegistrationLine,
-            complianceRegistrationLine: bundle.complianceRegistrationLine,
-            gateResult: bundle.gateResult
-          },
-          null,
-          2
-        )}\n`,
-        'utf8'
-      );
+      if (isUpgradeMode) {
+        const snippetBase = `${baseName}--${kebabToCamel(cluster.bugClass)}`;
+        fs.writeFileSync(path.join(opts.outDir, `${snippetBase}.rule-snippet.ts`), ruleSnippet, 'utf8');
+        fs.writeFileSync(path.join(opts.outDir, `${snippetBase}.test-stub.ts`), pairedTestStub, 'utf8');
+        fs.writeFileSync(
+          path.join(opts.outDir, `${snippetBase}.registration.json`),
+          `${JSON.stringify(
+            {
+              synthesisTargetMode: 'upgrade-existing',
+              targetAuditorId: resolvedTargetId ?? auditorId,
+              proprietaryBrandName,
+              bugClass: cluster.bugClass,
+              familyRegistrationLine: bundle.familyRegistrationLine,
+              complianceRegistrationLine: bundle.complianceRegistrationLine,
+              gateResult: bundle.gateResult
+            },
+            null,
+            2
+          )}\n`,
+          'utf8'
+        );
+      } else {
+        fs.writeFileSync(path.join(opts.outDir, `${baseName}.auditor.ts`), auditorSource, 'utf8');
+        fs.writeFileSync(path.join(opts.outDir, `${baseName}.auditor.test.ts`), testSource, 'utf8');
+        fs.writeFileSync(
+          path.join(opts.outDir, `${baseName}.registration.json`),
+          `${JSON.stringify(
+            {
+              synthesisTargetMode: 'new-auditor',
+              auditorId,
+              bugClass: cluster.bugClass,
+              familyRegistrationLine: bundle.familyRegistrationLine,
+              complianceRegistrationLine: bundle.complianceRegistrationLine,
+              gateResult: bundle.gateResult
+            },
+            null,
+            2
+          )}\n`,
+          'utf8'
+        );
+      }
     }
 
     bundles.push(bundle);

@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { stripJsoncCommentsAndTrailingCommas } from '../runner/jsoncLite.js';
 import type { FindingSeverity, OsvSymbolHint, RepoFileEntry } from '../types.js';
 import rawSymbolSeeds from './vulnerableSymbolSeeds.json' with { type: 'json' };
 
@@ -539,45 +540,6 @@ function parsePyprojectToml(
       }
     }
   }
-}
-
-function stripJsoncCommentsAndTrailingCommas(raw: string): string {
-  let out = '';
-  let inString = false;
-  let escaped = false;
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i]!;
-    const next = raw[i + 1];
-    if (inString) {
-      out += ch;
-      if (escaped) {
-        escaped = false;
-      } else if (ch === '\\') {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      out += ch;
-      continue;
-    }
-    if (ch === '/' && next === '/') {
-      while (i < raw.length && raw[i] !== '\n') i++;
-      if (i < raw.length) out += '\n';
-      continue;
-    }
-    if (ch === '/' && next === '*') {
-      i += 2;
-      while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
-      i += 1;
-      continue;
-    }
-    out += ch;
-  }
-  return out.replace(/,\s*([}\]])/g, '$1');
 }
 
 function parseBunLock(

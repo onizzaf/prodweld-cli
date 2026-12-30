@@ -1,5 +1,5 @@
-import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
-import { findLineNumber, stripJsCommentsPreserveLines } from './lexingHelpers.js';
+import type { AuditFinding, ProdWeldRepoAuditor } from '../../../types.js';
+import { findLineNumber, getStrippedCode } from '../lexingHelpers.js';
 
 const AUDITOR_ID = 'js-sandbox-template';
 const BUG_VM2 = 'vm2-sandbox-escape-usage';
@@ -93,7 +93,7 @@ function firstTopLevelArg(callParen: string): string {
   return inner.trim();
 }
 
-export const auditor: ProdWeldRepoAuditor = {
+export const jsSandboxTemplateChecks: ProdWeldRepoAuditor = {
   id: AUDITOR_ID,
   scope: 'repo',
   tier: 'fast',
@@ -145,7 +145,7 @@ export const auditor: ProdWeldRepoAuditor = {
       const raw = file.readText();
       if (!raw.trim()) continue;
       checksEvaluated++;
-      const clean = stripJsCommentsPreserveLines(raw);
+      const clean = getStrippedCode(file);
       const taintedVars = extractTaintedIdentifiers(clean);
 
       const vm2Hit = VM2_IMPORT_RE.exec(clean);

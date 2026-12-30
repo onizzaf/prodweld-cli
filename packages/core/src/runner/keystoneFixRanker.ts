@@ -69,10 +69,7 @@ export function rankKeystoneFixesWithTelemetry(
   maxItems = 5,
   opts?: { appContext?: ArcContextGraphV2 | AppContextGraph; graph?: SecurityGraphV4Result }
 ): { keystones: KeystoneFixRecommendationV2[]; solverMode: SecurityGraphV4Stats['solverMode'] } {
-  if (
-    (findings.length === 0 && (!opts?.graph || opts.graph.nodes.length === 0)) ||
-    maxItems <= 0
-  ) {
+  if (findings.length === 0 || maxItems <= 0) {
     return {
       keystones: [],
       solverMode: opts?.graph?.stats.solverMode ?? 'dominator-min-cut'
@@ -104,10 +101,9 @@ export function rankKeystoneFixes(
   maxItems = 5,
   opts?: { appContext?: ArcContextGraphV2 | AppContextGraph; graph?: SecurityGraphV4Result }
 ): KeystoneFixRecommendation[] {
-  if (findings.length === 0 && (!opts?.graph || opts.graph.nodes.length === 0)) {
+  if (findings.length === 0 || maxItems <= 0) {
     return [];
   }
-  if (maxItems <= 0) return [];
   if (opts?.appContext || opts?.graph) {
     return solveMinCutKeystones({
       findings,
@@ -326,9 +322,9 @@ export function rankKeystoneFixes(
 
     const agentPrompt =
       exploitCount > 0 && corroboratedCount > 0
-        ? `Fix ${best.target} to break ${exploitCount} compound chain(s) (${chainTitles.join('; ')} — ${chainNames.join(', ')}), resolve ${corroboratedCount} corroborated root cause(s) (${corroboratedTitles.join('; ')}), and clear ${sortedFindingIds.length} finding(s) [${uniqueBugClasses.join(', ')}]. Required steps: ${uniqueSteps.join(' ')} Keep edits minimal, add a regression test proving the attack path is blocked, and re-run ProdWeld verification.`
+        ? `Fix ${best.target} to break ${exploitCount} compound chain(s) (${chainTitles.join('; ')}), resolve ${corroboratedCount} corroborated root cause(s) (${corroboratedTitles.join('; ')}), and clear ${sortedFindingIds.length} finding(s) [${uniqueBugClasses.join(', ')}]. Required steps: ${uniqueSteps.join(' ')} Keep edits minimal, add a regression test proving the attack path is blocked, and re-run ProdWeld verification.`
         : exploitCount > 0
-          ? `Fix ${best.target} to break ${exploitCount} compound chain(s) (${chainTitles.join('; ')} — ${chainNames.join(', ')}) and resolve ${sortedFindingIds.length} finding(s) [${uniqueBugClasses.join(', ')}]. Required steps: ${uniqueSteps.join(' ')} Keep edits minimal, add a regression test proving the attack path is blocked, and re-run ProdWeld verification.`
+          ? `Fix ${best.target} to break ${exploitCount} compound chain(s) (${chainTitles.join('; ')}) and resolve ${sortedFindingIds.length} finding(s) [${uniqueBugClasses.join(', ')}]. Required steps: ${uniqueSteps.join(' ')} Keep edits minimal, add a regression test proving the attack path is blocked, and re-run ProdWeld verification.`
           : corroboratedCount > 0
             ? `Fix ${corroboratedCount} corroborated root cause(s) in ${best.target} (${corroboratedTitles.join('; ')}) to resolve ${sortedFindingIds.length} corroborated finding(s) [${uniqueBugClasses.join(', ')}] in 1 coordinated edit. Required steps: ${uniqueSteps.join(' ')} Keep edits minimal, add a regression test, and re-run ProdWeld verification.`
             : `Fix ${sortedFindingIds.length} ${best.highestSeverity} finding(s) [${uniqueBugClasses.join(', ')}] in ${best.target}. Required steps: ${uniqueSteps.join(' ')} Keep edits minimal and re-run ProdWeld verification.`;
@@ -349,9 +345,9 @@ export function rankKeystoneFixes(
 
     const summary =
       exploitCount > 0 && corroboratedCount > 0
-        ? `Fixing ${best.target} breaks ${exploitCount} Forge chain${exploitCount === 1 ? '' : 's'} (${chainNames.join(', ')}), resolves ${corroboratedCount} corroborated root cause${corroboratedCount === 1 ? '' : 's'}, and clears ${sortedFindingIds.length} finding${sortedFindingIds.length === 1 ? '' : 's'}.`
+        ? `Fixing ${best.target} breaks ${exploitCount} exploit chain${exploitCount === 1 ? '' : 's'} (${chainTitles.join('; ')}), resolves ${corroboratedCount} corroborated root cause${corroboratedCount === 1 ? '' : 's'}, and clears ${sortedFindingIds.length} finding${sortedFindingIds.length === 1 ? '' : 's'}.`
         : exploitCount > 0
-          ? `Fixing ${best.target} breaks ${exploitCount} Forge chain${exploitCount === 1 ? '' : 's'} (${chainNames.join(', ')}) and resolves ${sortedFindingIds.length} finding${sortedFindingIds.length === 1 ? '' : 's'}.`
+          ? `Fixing ${best.target} breaks ${exploitCount} exploit chain${exploitCount === 1 ? '' : 's'} (${chainTitles.join('; ')}) and resolves ${sortedFindingIds.length} finding${sortedFindingIds.length === 1 ? '' : 's'}.`
           : corroboratedCount > 0
             ? `Fixing ${best.target} resolves ${corroboratedCount} corroborated root cause${corroboratedCount === 1 ? '' : 's'} (1 coordinated fix clears ${sortedFindingIds.length} finding${sortedFindingIds.length === 1 ? '' : 's'}).`
             : `Fixing ${best.target} resolves ${sortedFindingIds.length} finding${sortedFindingIds.length === 1 ? '' : 's'} (highest severity ${best.highestSeverity}).`;

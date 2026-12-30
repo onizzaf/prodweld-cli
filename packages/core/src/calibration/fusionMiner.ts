@@ -220,6 +220,105 @@ export function mineFusionProposalsFromDir(
 }
 
 /**
+ * End-to-end evolution runner helper: mines candidate Forge* fusion proposals from a
+ * directory of AuditReports and gates every candidate through `evaluateAndPromoteFusionProposals`
+ * strictly on `dev-tune` cases (never `held-out-blind`), returning both evaluated proposals
+ * and promotion/rejection telemetry.
+ */
+export function mineAndEvaluateFusionProposalsFromDir(
+  dirPath: string,
+  opts: MineFusionOptions & { cleanControlReports?: readonly AuditReport[] } = {}
+): {
+  reportsScanned: number;
+  proposals: FusionChainProposal[];
+  evaluated: FusionProposalGateResult[];
+  promotedProposals: FusionChainProposal[];
+  rejectedProposals: FusionChainProposal[];
+} {
+  if (opts.split === 'held-out-blind') {
+    throw new Error(
+      'FUSION_MINER_SPLIT_ISOLATION_VIOLATION: fusionMiner must operate strictly on dev-tune data, never held-out-blind.'
+    );
+  }
+  const files = collectJsonFilesRecursive(dirPath);
+  const reports: AuditReport[] = [];
+  for (const file of files) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+      if (isAuditReportShape(parsed)) {
+        if (opts.splitByTargetLabel?.get(parsed.target?.label) === 'held-out-blind') {
+          continue;
+        }
+        reports.push(parsed);
+      }
+    } catch {
+      // Skip non-JSON or unrelated metadata files cleanly.
+    }
+  }
+
+  const mined = mineFusionProposalsFromReports(reports, { ...opts, split: 'dev-tune' });
+  if (mined.length === 0) {
+    return {
+      reportsScanned: reports.length,
+      proposals: [],
+      evaluated: [],
+      promotedProposals: [],
+      rejectedProposals: []
+    };
+  }
+
+  const devTuneCases: FusionDevTuneCase[] = reports.map((report) => {
+    const hasHigh = report.findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
+    return {
+      report,
+      expectedPositive: hasHigh || report.summary.status === 'FAIL',
+      expectedChainPositive: hasHigh
+    };
+  });
+
+  for (const cleanReport of opts.cleanControlReports ?? []) {
+    devTuneCases.push({
+      report: cleanReport,
+      expectedPositive: false,
+      expectedChainPositive: false
+    });
+  }
+
+  // Ensure at least one negative baseline control exists so Youden J is always well-defined
+  if (!devTuneCases.some((c) => !c.expectedPositive)) {
+    const template = reports[0]!;
+    devTuneCases.push({
+      report: {
+        ...template,
+        target: { label: 'synthetic-clean-control' },
+        findings: [],
+        compoundChains: []
+      },
+      expectedPositive: false,
+      expectedChainPositive: false
+    });
+  }
+
+  const evaluated = evaluateAndPromoteFusionProposals({
+    proposals: mined,
+    devTuneCases,
+    split: 'dev-tune'
+  });
+
+  const proposals = evaluated.map((e) => e.proposal);
+  const promotedProposals = evaluated.filter((e) => e.promoted).map((e) => e.proposal);
+  const rejectedProposals = evaluated.filter((e) => !e.promoted).map((e) => e.proposal);
+
+  return {
+    reportsScanned: reports.length,
+    proposals,
+    evaluated,
+    promotedProposals,
+    rejectedProposals
+  };
+}
+
+/**
  * FusionMiner v2 Precision Gate: evaluates mined candidate fusion rules strictly on
  * dev-tune cases and promotes ONLY proposals achieving ΔYouden J >= 0 and ΔChain F1 >= 0
  * with Wilson 95% CIs disclosed.

@@ -1,10 +1,11 @@
-import { extractDbSchemaGraph } from '../../analysis/schemaExtractor.js';
-import type { ArcContextGraphV2, AuditFinding, DbTableSchema, ProdWeldRepoAuditor } from '../../types.js';
+import { extractDbSchemaGraph } from '../../../analysis/schemaExtractor.js';
+import type { ArcContextGraphV2, AuditFinding, DbTableSchema, ProdWeldRepoAuditor } from '../../../types.js';
 import {
   extractDelimitedWindow,
   findLineNumber,
-  stripJsCommentsPreserveLines
-} from './lexingHelpers.js';
+  getStrippedCode
+} from '../lexingHelpers.js';
+import { isProdWeldInternalCheckModule } from '../mergedAuditorHelper.js';
 
 const AUDITOR_ID = 'graphql-trpc-security';
 const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
@@ -131,7 +132,7 @@ function walkTrpcProcedureChain(code: string, startAfterProcIdx: number): Chaine
   return calls;
 }
 
-export const auditor: ProdWeldRepoAuditor = {
+export const graphqlTrpcSecurityChecks: ProdWeldRepoAuditor = {
   id: AUDITOR_ID,
   scope: 'repo',
   tier: 'fast',
@@ -207,7 +208,9 @@ export const auditor: ProdWeldRepoAuditor = {
 
       const text = file.readText();
       if (!text) continue;
-      const code = stripJsCommentsPreserveLines(text);
+      if (isProdWeldInternalCheckModule(normPath, text)) continue;
+      if (!GRAPHQL_RELEVANT_RE.test(text) && !TRPC_RELEVANT_RE.test(text)) continue;
+      const code = getStrippedCode(file);
 
       const isGql = GRAPHQL_RELEVANT_RE.test(code);
       const isTrpc = TRPC_RELEVANT_RE.test(code);

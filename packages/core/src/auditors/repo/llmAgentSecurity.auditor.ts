@@ -5,6 +5,7 @@ import {
   detectHiddenUnicodeInText
 } from '../../analysis/mcpManifestLock.js';
 import type { ArcContextGraphV2, AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
+import { getStrippedCode, stripJsCommentsPreserveLines } from './lexingHelpers.js';
 
 const AUDITOR_ID = 'llm-agent-security';
 const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
@@ -26,7 +27,7 @@ const TENANT_FILTER_RE =
   /\b(?:tenantId|tenant_id|userId|user_id|ownerId|owner_id|orgId|org_id|organizationId|organization_id|namespace|filter|where)\b/i;
 
 // 3. Unsafe agent tool execution
-const TOOL_CALL_CONTEXT_RE = /\b(?:tool_calls?|toolCalls?|function_calls?|functionCalls?)\b/;
+const TOOL_CALL_CONTEXT_RE = /\b(?:tool_calls?|toolCalls?|function_calls?|functionCalls?|handleToolCalls)\b/;
 const DANGEROUS_TOOL_SINK_RE = /(?:\b(?:exec|execSync|eval)\s*\(|\bnew\s+Function\s*\(|\$queryRawUnsafe\s*\()/g;
 const CHILD_PROCESS_RECEIVER_RE = /\b(?:cp|childProcess|child_process|proc|shell)\s*\.\s*$/;
 const TOOL_ARG_REF_RE =
@@ -294,7 +295,10 @@ function detectMissingRagTenantFilter(text: string): { index: number; evidence: 
   return null;
 }
 
-function detectUnsafeToolExecution(text: string): { index: number; evidence: string } | null {
+function detectUnsafeToolExecution(
+  text: string,
+  getStripped?: () => string
+): { index: number; evidence: string } | null {
   if (!hasNonCommentMatch(text, TOOL_CALL_CONTEXT_RE)) return null;
 
   DANGEROUS_TOOL_SINK_RE.lastIndex = 0;
@@ -317,6 +321,36 @@ function detectUnsafeToolExecution(text: string): { index: number; evidence: str
         index: m.index,
         evidence: `${m[0]}${win.slice(1)}`.replace(/\s+/g, ' ').slice(0, 140)
       };
+    }
+  }
+
+  // Unvalidated LLM-chosen MCP / agentic tool dispatch (`mcp.callTool({ name: toolName, arguments: toolArgs })`
+  // or `composio.provider.handleToolCalls(...)`) without a tool allowlist, tool-arg schema validation, or human approval gate.
+  if (text.includes('callTool') || text.includes('handleToolCalls')) {
+    const MCP_DYNAMIC_CALL_RE = /\b(?:mcp|client|mcpClient)\.callTool\s*\(|\bhandleToolCalls\s*\(/g;
+    const TOOL_DISPATCH_GUARD_RE =
+      /\b(?:ALLOWED_TOOLS|TOOL_ALLOWLIST|allowlist|allowedTools|requireConfirmation|requireHumanApproval|askForConfirmation|approvalToken)\b/i;
+    const TOOL_ARG_SCHEMA_GUARD_RE =
+      /\b(?:toolSchema|toolSchemas|argSchema|argsSchema|toolInputSchema)[\s\S]{0,40}\.(?:safeParse|parse)\s*\(|\.(?:safeParse|parse)\s*\(\s*(?:toolArgs|toolInput|parsedArgs|toolCall\.arguments|call\.arguments|args)\b/i;
+    const codeNoComments = getStripped ? getStripped() : stripJsCommentsPreserveLines(text);
+    if (!TOOL_DISPATCH_GUARD_RE.test(codeNoComments)) {
+      MCP_DYNAMIC_CALL_RE.lastIndex = 0;
+      let dm: RegExpExecArray | null;
+      while ((dm = MCP_DYNAMIC_CALL_RE.exec(codeNoComments)) !== null) {
+        const openIdx = dm.index + dm[0].length - 1;
+        const win = extractCallWindow(codeNoComments, openIdx, 260);
+        const localScope = codeNoComments.slice(Math.max(0, dm.index - 400), Math.min(codeNoComments.length, dm.index + 260));
+        if (TOOL_ARG_SCHEMA_GUARD_RE.test(localScope)) continue;
+        if (
+          /handleToolCalls\s*\(/.test(dm[0]) ||
+          /\b(?:toolName|toolCall|toolArgs|JSON\.parse)\b|\b(?:call|fn|function|action)\.name\b/.test(win)
+        ) {
+          return {
+            index: dm.index,
+            evidence: `${dm[0]}${win.slice(1)}`.replace(/\s+/g, ' ').slice(0, 140)
+          };
+        }
+      }
     }
   }
   return null;
@@ -529,7 +563,7 @@ export const auditor: ProdWeldRepoAuditor = {
       }
 
       // 3. Unsafe agent tool execution
-      const toolHit = detectUnsafeToolExecution(text);
+      const toolHit = detectUnsafeToolExecution(text, () => getStrippedCode(file));
       if (toolHit) {
         findings.push({
           id: `llm-unsafe-tool-execution-${normPath}`,

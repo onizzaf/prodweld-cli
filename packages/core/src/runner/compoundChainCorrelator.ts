@@ -169,7 +169,7 @@ export function resolveBugFamily(finding: AuditFinding): string {
   if (bc === 'live-bundle-secret-leak') return 'secret-exposure';
   if (bc === 'mass-assignment-orm-write') return 'mass-assignment';
   if (bc === 'security-theater-stub') {
-    if (/\b(?:webhook|stripe|billing|checkout|payment|hmac|svix|x-hub)\b/.test(detailBlob)) {
+    if (/\b(?:webhook|stripe|billing|checkout|payment|svix|x-hub)\b/.test(detailBlob)) {
       return 'webhook-verification';
     }
     return 'api-auth-guard';
@@ -557,7 +557,20 @@ const SEMANTIC_CHAIN_RULES: readonly SemanticChainRule[] = [
     chainType: 'billing-fraud-fusion',
     title: 'Billing Fraud & Checkout Integrity Chain',
     severity: 'P0',
-    bucketA: (x) => isAnyFamily(x, BILLING_FAMILIES),
+    bucketA: (x) =>
+      isAnyFamily(x, BILLING_FAMILIES) &&
+      (x.finding.bugClass === 'unverified-stripe-webhook' ||
+        x.finding.bugClass === 'client-controlled-price-amount' ||
+        x.finding.bugClass === 'billing-price-tampering' ||
+        x.finding.bugClass === 'stripe-checkout-unverified-payment-status' ||
+        x.finding.bugClass === 'stripe-billing-portal-or-cancel-idor' ||
+        x.finding.bugClass === 'webhook-missing-idempotency' ||
+        x.finding.bugClass === 'webhook-parsed-json-before-verify' ||
+        x.finding.bugClass === 'non-atomic-balance-race' ||
+        x.finding.bugClass === 'mutation-missing-idempotency' ||
+        /stripe|billing|checkout|payment|webhook|invoice|subscription/i.test(
+          `${x.finding.bugClass} ${x.finding.filePath ?? ''} ${x.finding.url ?? ''} ${x.finding.title}`
+        )),
     bucketB: (x) => isAnyFamily(x, BILLING_AMPLIFIER_FAMILIES),
     impactSummary: (names, features) =>
       `${names.join(' + ')} expose unverified payment or webhook flows alongside authorization/edge gaps — impacting ${features.join(', ')} and enabling spoofed fulfillment or revenue loss.`,
@@ -2024,19 +2037,6 @@ function selectPairAcrossBuckets(
 ): IndexedFinding[] | null {
   if (aList.length === 0 || bList.length === 0) return null;
 
-  const hasEdgeBugClass =
-    aList.some((x) => x.finding.bugClass.startsWith('edge-')) ||
-    bList.some((x) => x.finding.bugClass.startsWith('edge-'));
-  if (!hasEdgeBugClass) {
-    const aAuditors = new Set(aList.map((x) => x.finding.auditorId));
-    if (aAuditors.size === 1) {
-      const onlyA = aList[0]!.finding.auditorId;
-      if (bList.every((y) => y.finding.auditorId === onlyA)) {
-        return null;
-      }
-    }
-  }
-
   const sortBySev = (list: readonly IndexedFinding[]) =>
     [...list].sort((x, y) => {
       const s = SEVERITY_RANK[x.finding.severity] - SEVERITY_RANK[y.finding.severity];
@@ -2047,7 +2047,7 @@ function selectPairAcrossBuckets(
   const sortedA = sortBySev(aList);
   const sortedB = sortBySev(bList);
 
-  // Prefer pairing two distinct auditors whenever available (requiring at least one P0/P1 anchor).
+  // 1. Prefer pairing two distinct auditors whenever available (requiring at least one P0/P1 anchor).
   for (const a of sortedA) {
     for (const b of sortedB) {
       if (a.finding.id === b.finding.id) continue;
@@ -2069,7 +2069,31 @@ function selectPairAcrossBuckets(
     }
   }
 
-  // Fallback for compact edge scans where distinct edge checks share one auditorId.
+  // 2. Consolidated domain auditors: allow pairing two distinct rule families / bug classes
+  // inside the same merged auditor (e.g. stripe-auth webhook + replay, auth-crypto JWT + OAuth,
+  // hygiene XSS + postMessage) so scanner consolidation retains 100% compound chain recall.
+  for (const a of sortedA) {
+    for (const b of sortedB) {
+      if (a.finding.id === b.finding.id) continue;
+      if (!hasActionableSeverityPair(a, b)) continue;
+      if (a.family !== b.family && a.finding.bugClass !== b.finding.bugClass) {
+        const picked: IndexedFinding[] = [a, b];
+        const usedIds = new Set([a.finding.id, b.finding.id]);
+        const usedFamilies = new Set([a.family, b.family]);
+        for (const extra of [...sortedA, ...sortedB]) {
+          if (picked.length >= 4) break;
+          if (usedIds.has(extra.finding.id)) continue;
+          if (usedFamilies.has(extra.family)) continue;
+          usedIds.add(extra.finding.id);
+          usedFamilies.add(extra.family);
+          picked.push(extra);
+        }
+        return picked;
+      }
+    }
+  }
+
+  // 3. Fallback for compact edge scans where distinct edge checks share one auditorId.
   for (const a of sortedA) {
     for (const b of sortedB) {
       if (a.finding.id === b.finding.id) continue;
@@ -2404,6 +2428,31 @@ export function correlateCompoundChains(
       : undefined;
     const chainId = `chain-hotspot-${fnv1aHex(`${scopeKey}::${sig}`)}`;
 
+    const NON_EXPLOIT_UI_HYGIENE_BUGS = new Set([
+      'conditional-aria-live-mount',
+      'lazy-chunk-missing-transient-retry',
+      'js-smooth-scroll-reduced-motion',
+      'unstyled-disabled-button',
+      'blind-comma-strip-numeric-parser',
+      'unchecked-clipboard-copy-feedback',
+      'collapsed-download-error-feedback',
+      'unvalidated-200-binary-download',
+      'mobile-desktop-interaction-hint',
+      'mobile-workspace-fold-starvation',
+      'locale-toggle-header-desync',
+      'accessibility-wcag',
+      'responsive-layout'
+    ]);
+    const hasSecurityExploitFinding = representatives.some(
+      (r) =>
+        !NON_EXPLOIT_UI_HYGIENE_BUGS.has(r.finding.bugClass) &&
+        r.family !== 'accessibility-wcag' &&
+        r.family !== 'accessibility-touch-target' &&
+        r.family !== 'accessibility-disabled-state' &&
+        r.family !== 'accessibility-reduced-motion' &&
+        r.family !== 'responsive-layout'
+    );
+
     if (isCorroborated && minLine) {
       chains.push(
         buildChainFromMatches(
@@ -2416,6 +2465,25 @@ export function correlateCompoundChains(
           (names, features) =>
             `Single root cause corroborated by ${distinctAuditors.length} auditors (${names.join(' + ')}) at "${displayScope}:${minLine}" — 1 coordinated fix resolves all alerts across ${features.join(', ')}.`,
           `Fix the single root cause at "${displayScope}:${minLine}" once — 1 coordinated fix resolves all ${distinctAuditors.length} auditor alerts.`,
+          opts,
+          liveEdgeWeaknesses.length > 0,
+          'corroborated-root-cause',
+          undefined,
+          precomputed
+        )
+      );
+    } else if (!hasSecurityExploitFinding) {
+      chains.push(
+        buildChainFromMatches(
+          chainId,
+          'hotspot-convergence-fusion',
+          `Co-located Fix Hotspot (${displayScope})`,
+          severity === 'P0' ? 'P1' : severity,
+          representatives,
+          displayScope,
+          (names, features) =>
+            `${names.join(' + ')} share "${displayScope}" — batch these UX/hygiene fixes together across ${features.join(', ')} (not a security exploit chain).`,
+          `Batch these ${distinctAuditors.length} co-located UX/hygiene fixes in "${displayScope}" in a single PR.`,
           opts,
           liveEdgeWeaknesses.length > 0,
           'corroborated-root-cause',

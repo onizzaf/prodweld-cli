@@ -1,107 +1,24 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { findUnsafeDomHtmlAssignments } from '../../analysis/astHelper.js';
+import { stripHtmlCommentsPreserveLines } from '../../analysis/cspPolicyAnalyzer.js';
 import { getImportedSanitizersForFile } from '../../runner/appContextGraph.js';
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
+import { postmessageOriginChecks } from './checks/postmessageOriginChecks.js';
+import { findLineNumber, getStrippedCode } from './lexingHelpers.js';
+import { isProdWeldInternalCheckModule, mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
 
 const XSS_SINK_RE = new RegExp(`(?:${'dangerouslySetInnerHTML'}|(?<!\\.)\\beval\\s*\\(|\\b(?:window|globalThis|self)\\.eval\\s*\\(|new\\s+Function\\s*\\()`);
 const CANONICAL_JSON_LD_JSX_RE =
   /<script\b[^>]*\btype\s*=\s*["']application\/ld\+json["'][^>]*dangerouslySetInnerHTML\s*=\s*\{\{\s*__html\s*:\s*JSON\.stringify\s*\(/gi;
+// Canonical shadcn/ui <ChartStyle> component generating scoped CSS custom properties (--color-*) from static THEMES map.
+// Never exempts DB/user-driven CSS (<style dangerouslySetInnerHTML={{ __html: page.custom_css }} />) or HTML sinks.
+const CANONICAL_SHADCN_CHART_STYLE_RE =
+  /<style\b[^>]*dangerouslySetInnerHTML\s*=\s*\{\{\s*__html\s*:\s*Object\.entries\s*\(\s*THEMES\s*\)[\s\S]{0,600}?\[data-chart=[\s\S]{0,400}?--color-[\s\S]{0,300}?\}\}\s*\/>/gi;
 const SKIP_HYGIENE_FILE_RE =
   /\.(?:md|test\.[a-z]+|spec\.[a-z]+|stor(?:y|ies)\.[a-z]+|auditor\.[a-z]+|min\.js|bundle\.js)$/i;
 const BLANK_LINK_RE = /<a\b[^>]*target=["']_blank["'][^>]*>/gi;
 const PLACEHOLDER_RE = new RegExp(`(?:${'lorem ipsum'}|${'YOUR_API_KEY_HERE'}|${'REPLACE_WITH_REAL_KEY'})`, 'i');
-
-function findLineNumber(content: string, index: number): number {
-  let line = 1;
-  for (let i = 0; i < index; i++) {
-    if (content.charCodeAt(i) === 10) line++;
-  }
-  return line;
-}
-
-/**
- * Masks comments with spaces while preserving line breaks (`\r`/`\n`) and string literals
- * so commented-out mentions (e.g. `// avoid eval\n(`) never trigger `XSS_SINK_RE` or mask
- * real executable sinks later in the file.
- */
-function stripCommentsPreserveLines(content: string, isHtml: boolean): string {
-  if (isHtml) {
-    return content.replace(/<!--[\s\S]*?(?:-->|$)/g, (m) => m.replace(/[^\r\n]/g, ' '));
-  }
-
-  let out = '';
-  let i = 0;
-  const len = content.length;
-  let state: 'code' | 'single' | 'double' | 'template' | 'lineComment' | 'blockComment' = 'code';
-
-  while (i < len) {
-    const ch = content[i]!;
-    const next = content[i + 1];
-
-    if (state === 'code') {
-      if (ch === '/' && next === '/') {
-        state = 'lineComment';
-        out += '  ';
-        i += 2;
-        continue;
-      }
-      if (ch === '/' && next === '*') {
-        state = 'blockComment';
-        out += '  ';
-        i += 2;
-        continue;
-      }
-      if (ch === "'") state = 'single';
-      else if (ch === '"') state = 'double';
-      else if (ch === '`') state = 'template';
-      out += ch;
-      i++;
-      continue;
-    }
-
-    if (state === 'lineComment') {
-      if (ch === '\r' || ch === '\n') {
-        state = 'code';
-        out += ch;
-      } else {
-        out += ' ';
-      }
-      i++;
-      continue;
-    }
-
-    if (state === 'blockComment') {
-      if (ch === '*' && next === '/') {
-        state = 'code';
-        out += '  ';
-        i += 2;
-        continue;
-      }
-      out += ch === '\r' || ch === '\n' ? ch : ' ';
-      i++;
-      continue;
-    }
-
-    // Inside single, double, or template string literal
-    if (ch === '\\' && next !== undefined) {
-      out += ch + next;
-      i += 2;
-      continue;
-    }
-    if (
-      (state === 'single' && ch === "'") ||
-      (state === 'double' && ch === '"') ||
-      (state === 'template' && ch === '`')
-    ) {
-      state = 'code';
-    }
-    out += ch;
-    i++;
-  }
-
-  return out;
-}
 
 export const auditor: ProdWeldRepoAuditor = {
   id: 'hygiene',
@@ -109,8 +26,14 @@ export const auditor: ProdWeldRepoAuditor = {
   tier: 'fast',
   displayName: 'ArcSlag — Code Hygiene & XSS Sink Auditor',
   description: 'Flags XSS sinks, unsafe target="_blank" links, leftover AI placeholders, and missing .gitignore protection.',
-  bugClasses: ['xss-sink', 'unsafe-external-link', 'ai-scaffold-leftover', 'missing-gitignore'],
-  run(ctx) {
+  bugClasses: [
+    'xss-sink',
+    'unsafe-external-link',
+    'ai-scaffold-leftover',
+    'missing-gitignore',
+    ...postmessageOriginChecks.bugClasses
+  ],
+  async run(ctx) {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
@@ -170,14 +93,22 @@ export const auditor: ProdWeldRepoAuditor = {
       checksEvaluated++;
       const text = file.readText();
       if (!text) continue;
+      if (isProdWeldInternalCheckModule(file.relPath.replace(/\\/g, '/'), text)) continue;
 
-      // Exempt canonical JSON-LD `<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(...) }}>`
-      const textWithoutJsonLd = text.replace(CANONICAL_JSON_LD_JSX_RE, (m) =>
-        m.replace(/[^\r\n]/g, ' ')
-      );
       const isHtml = lower.endsWith('.html');
-      const textWithoutComments = stripCommentsPreserveLines(textWithoutJsonLd, isHtml);
-      const xssMatch = XSS_SINK_RE.exec(textWithoutComments);
+      const hasDangerously = text.includes('dangerouslySetInnerHTML');
+      const hasPotentialXssSink =
+        hasDangerously || text.includes('eval') || text.includes('Function');
+      let xssMatch: RegExpExecArray | null = null;
+      if (hasPotentialXssSink) {
+        const stripped = isHtml ? stripHtmlCommentsPreserveLines(text) : getStrippedCode(file);
+        const textWithoutSafeInline = hasDangerously
+          ? stripped
+              .replace(CANONICAL_JSON_LD_JSX_RE, (m) => m.replace(/[^\r\n]/g, ' '))
+              .replace(CANONICAL_SHADCN_CHART_STYLE_RE, (m) => m.replace(/[^\r\n]/g, ' '))
+          : stripped;
+        xssMatch = XSS_SINK_RE.exec(textWithoutSafeInline);
+      }
       const importedSanitizers = getImportedSanitizersForFile(file.relPath, ctx.appContext);
       const domSinkHits = !isHtml && /\.(?:ts|tsx|js|jsx|mjs)$/.test(lower)
         ? findUnsafeDomHtmlAssignments(text, file.relPath, importedSanitizers)
@@ -199,21 +130,24 @@ export const auditor: ProdWeldRepoAuditor = {
         });
       }
 
-      for (const linkMatch of text.matchAll(BLANK_LINK_RE)) {
-        if (!/noopener/i.test(linkMatch[0])) {
-          const idx = linkMatch.index ?? 0;
-          findings.push({
-            id: `hygiene-blank-${file.relPath}-${idx}`,
-            auditorId: 'hygiene',
-            bugClass: 'unsafe-external-link',
-            severity: 'P2',
-            title: `External link missing rel="noopener noreferrer" in ${file.relPath}`,
-            detail: 'Links with target="_blank" should include rel="noopener noreferrer" to protect opener context.',
-            evidence: linkMatch[0].slice(0, 90),
-            filePath: file.relPath,
-            line: findLineNumber(text, idx),
-            recommendation: 'Add rel="noopener noreferrer" to the anchor element.'
-          });
+      if (/_blank/i.test(text)) {
+        for (const linkMatch of text.matchAll(BLANK_LINK_RE)) {
+          // Per HTML Living Standard, rel="noreferrer" implies rel="noopener".
+          if (!/\b(?:noopener|noreferrer)\b/i.test(linkMatch[0])) {
+            const idx = linkMatch.index ?? 0;
+            findings.push({
+              id: `hygiene-blank-${file.relPath}-${idx}`,
+              auditorId: 'hygiene',
+              bugClass: 'unsafe-external-link',
+              severity: 'P2',
+              title: `External link missing rel="noopener noreferrer" in ${file.relPath}`,
+              detail: 'Links with target="_blank" should include rel="noopener noreferrer" to protect opener context.',
+              evidence: linkMatch[0].slice(0, 90),
+              filePath: file.relPath,
+              line: findLineNumber(text, idx),
+              recommendation: 'Add rel="noopener noreferrer" to the anchor element.'
+            });
+          }
         }
       }
 
@@ -235,11 +169,19 @@ export const auditor: ProdWeldRepoAuditor = {
     }
 
     const hasFail = findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
-    return {
-      status: hasFail ? 'FAIL' : 'PASS',
+    const hostOut = {
+      status: (hasFail ? 'FAIL' : 'PASS') as 'FAIL' | 'PASS',
       checksEvaluated: Math.max(checksEvaluated, 1),
       ...(skippedBugClasses.length > 0 ? { skippedBugClasses } : {}),
       findings
     };
+    const pmOut = await postmessageOriginChecks.run(ctx);
+    return mergeRepoAuditorOutputs('hygiene', [
+      {
+        output: hostOut,
+        bugClasses: ['xss-sink', 'unsafe-external-link', 'ai-scaffold-leftover', 'missing-gitignore']
+      },
+      { output: pmOut, bugClasses: postmessageOriginChecks.bugClasses }
+    ]);
   }
 };

@@ -1,11 +1,12 @@
-import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
+import type { AuditFinding, ProdWeldRepoAuditor } from '../../../types.js';
 import {
   extractDelimitedWindow,
   extractEnclosingScope,
   findLineNumber,
   splitTopLevelArgs,
-  stripJsCommentsPreserveLines
-} from './lexingHelpers.js';
+  getStrippedCode
+} from '../lexingHelpers.js';
+import { isProdWeldInternalCheckModule } from '../mergedAuditorHelper.js';
 
 const AUDITOR_ID = 'oauth-session-security';
 const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
@@ -81,7 +82,7 @@ function extractFluentChain(code: string, startAfterFirstCloseIdx: number): stri
   return code.slice(startAfterFirstCloseIdx, pos);
 }
 
-export const auditor: ProdWeldRepoAuditor = {
+export const oauthSessionSecurityChecks: ProdWeldRepoAuditor = {
   id: AUDITOR_ID,
   scope: 'repo',
   tier: 'fast',
@@ -107,7 +108,8 @@ export const auditor: ProdWeldRepoAuditor = {
 
       const text = file.readText();
       if (!text) continue;
-      const code = stripJsCommentsPreserveLines(text);
+      if (isProdWeldInternalCheckModule(normPath, text)) continue;
+      const code = getStrippedCode(file);
       checksEvaluated++;
 
       // 1. OAuth 2.0 missing state / PKCE
@@ -262,12 +264,18 @@ export const auditor: ProdWeldRepoAuditor = {
       }
 
       if (!jwtHardeningHit) {
+        const importsJose = /(?:from\s+|require\s*\(\s*)['"]jose(?:\/[^'"]*)?['"]/.test(code);
         JWT_VERIFY_CALL_RE.lastIndex = 0;
         let vm: RegExpExecArray | null;
         while ((vm = JWT_VERIFY_CALL_RE.exec(code)) !== null) {
           const openIdx = vm.index + vm[0].length - 1;
           const win = extractDelimitedWindow(code, openIdx, '(', ')', 500);
           const args = splitTopLevelArgs(win);
+          // Single-argument `jwtVerify(token)` when file does not import `jose` is a local helper wrapper
+          // (whose underlying `jwt.verify(..., { algorithms: [...] })` is audited in its own module).
+          if (/^jwtVerify\s*\($/.test(vm[0]) && !importsJose && args.length < 2) {
+            continue;
+          }
           const optionsArg = args[2] ?? '';
           let resolvedOpts = optionsArg;
           let resolvedLocally = false;

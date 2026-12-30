@@ -39,21 +39,30 @@ function resolveSafeTargetRepo(report: AuditReport, cwdOption?: string): string 
     return rawRepo.replaceAll('\\', '/');
   }
 
-  const cwd = path.resolve(cwdOption ?? process.cwd());
-  const resolvedRepo = path.resolve(cwd, rawRepo);
-  const rel = path.relative(cwd, resolvedRepo);
+  const isWinRepoPath = /^[A-Za-z]:[\\/]/.test(rawRepo) || /^\\\\/.test(rawRepo);
+  const rawCwd = cwdOption ?? process.cwd();
+  const isWinCwd = /^[A-Za-z]:[\\/]/.test(rawCwd) || /^\\\\/.test(rawCwd);
+
+  if (isWinRepoPath && !isWinCwd) {
+    return path.win32.basename(rawRepo.replace(/[\\/]+$/, '')) || 'repo';
+  }
+
+  const pmod = isWinRepoPath && isWinCwd ? path.win32 : path;
+  const cwd = pmod.resolve(rawCwd);
+  const resolvedRepo = pmod.resolve(cwd, rawRepo);
+  const rel = pmod.relative(cwd, resolvedRepo);
   const isInsideCwd =
     rel === '' ||
     (rel !== '..' &&
-      !rel.startsWith(`..${path.sep}`) &&
+      !rel.startsWith(`..${pmod.sep}`) &&
       !rel.startsWith('../') &&
-      !path.isAbsolute(rel));
+      !pmod.isAbsolute(rel));
 
   if (isInsideCwd) {
     return rel === '' ? '.' : rel.replaceAll('\\', '/');
   }
 
-  return path.basename(resolvedRepo) || 'repo';
+  return pmod.basename(resolvedRepo) || 'repo';
 }
 
 function extractExchangeSubject(finding: AuditFinding): string {

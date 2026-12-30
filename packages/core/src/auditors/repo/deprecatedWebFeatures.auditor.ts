@@ -1,9 +1,12 @@
 import path from 'node:path';
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
+import { deprecatedPermissionsPolicyChecks } from './checks/deprecatedPermissionsPolicyChecks.js';
+import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
 import {
   analyzeMetaCsp,
   analyzeReportToHeader,
   extractMetaCspTags,
+  parseHtmlAttr,
   stripHtmlCommentsPreserveLines
 } from '../../analysis/cspPolicyAnalyzer.js';
 import {
@@ -15,6 +18,7 @@ import {
 import {
   extractDelimitedWindow,
   findLineNumber,
+  getStrippedCode,
   stripJsCommentsPreserveLines
 } from './lexingHelpers.js';
 
@@ -34,6 +38,7 @@ const BROWSER_CODE_RE = /\.(?:ts|tsx|js|jsx|mjs)$/i;
 
 interface HeaderBlock {
   headers: Record<string, string>;
+  headerLines?: Record<string, number>;
   line: number;
   contextLabel: string;
 }
@@ -100,16 +105,23 @@ function extractHeadersFromJsonConfig(text: string): HeaderBlock[] {
       const r = rule as { source?: unknown; headers?: unknown };
       if (!Array.isArray(r.headers)) continue;
       const headersObj: Record<string, string> = {};
+      const headerLines: Record<string, number> = {};
       for (const h of r.headers) {
         if (!h || typeof h !== 'object' || Array.isArray(h)) continue;
         const entry = h as { key?: unknown; value?: unknown };
         if (typeof entry.key === 'string' && typeof entry.value === 'string') {
           headersObj[entry.key] = entry.value;
+          const escKey = entry.key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const keyMatch = new RegExp(`["']${escKey}["']`, 'i').exec(text);
+          if (keyMatch) {
+            headerLines[entry.key.toLowerCase()] = findLineNumber(text, keyMatch.index);
+          }
         }
       }
       if (Object.keys(headersObj).length > 0) {
         blocks.push({
           headers: headersObj,
+          headerLines,
           line: 1,
           contextLabel: typeof r.source === 'string' ? `${labelPrefix}:${r.source}` : labelPrefix
         });
@@ -200,13 +212,6 @@ function extractHeadersFromNginxConf(text: string): HeaderBlock[] {
   return matchedAny ? [{ headers, line: firstLine, contextLabel: 'nginx add_header' }] : [];
 }
 
-function parseHtmlAttr(attrs: string, attrName: string): string | undefined {
-  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
-  const m = re.exec(attrs);
-  if (!m) return undefined;
-  return (m[1] ?? m[2] ?? m[3] ?? '').trim();
-}
-
 function extractHeadersFromHtml(text: string): HeaderBlock[] {
   const stripped = stripHtmlCommentsPreserveLines(text);
   const headers: Record<string, string> = {};
@@ -240,6 +245,7 @@ function extractHeadersFromHtml(text: string): HeaderBlock[] {
 
 function extractHeadersFromJsTs(strippedCode: string, originalText: string): HeaderBlock[] {
   const headers: Record<string, string> = {};
+  const headerLines: Record<string, number> = {};
   let firstLine = 1;
   let matchedAny = false;
 
@@ -249,11 +255,15 @@ function extractHeadersFromJsTs(strippedCode: string, originalText: string): Hea
     if (!trimmedName || !trimmedVal) return;
     // Permissions-Policy is owned exclusively by deprecated-permissions-policy
     if (trimmedName.toLowerCase() === 'permissions-policy') return;
+    const exactLine = findLineNumber(originalText, index);
     if (!matchedAny) {
-      firstLine = findLineNumber(originalText, index);
+      firstLine = exactLine;
       matchedAny = true;
     }
     headers[trimmedName] = trimmedVal;
+    if (!(trimmedName.toLowerCase() in headerLines)) {
+      headerLines[trimmedName.toLowerCase()] = exactLine;
+    }
   };
 
   for (const m of strippedCode.matchAll(HEADER_SETTER_CALL_RE)) {
@@ -267,7 +277,8 @@ function extractHeadersFromJsTs(strippedCode: string, originalText: string): Hea
     for (const kv of objWindow.matchAll(OBJECT_HEADER_PAIR_RE)) {
       const name = kv[2] ?? kv[3] ?? '';
       const val = kv[5] ?? '';
-      recordHeader(name, val, braceIdx + (kv.index ?? 0));
+      const nameOffset = name ? kv[0].indexOf(name) : 0;
+      recordHeader(name, val, braceIdx + (kv.index ?? 0) + Math.max(0, nameOffset));
     }
   }
 
@@ -282,10 +293,11 @@ function extractHeadersFromJsTs(strippedCode: string, originalText: string): Hea
   for (const nkv of strippedCode.matchAll(NEXTJS_KEY_VALUE_HEADER_RE)) {
     const name = nkv[2] ?? nkv[8] ?? '';
     const val = nkv[4] ?? nkv[6] ?? '';
-    recordHeader(name, val, nkv.index ?? 0);
+    const nameOffset = name ? nkv[0].indexOf(name) : 0;
+    recordHeader(name, val, (nkv.index ?? 0) + Math.max(0, nameOffset));
   }
 
-  return matchedAny ? [{ headers, line: firstLine, contextLabel: 'JS/TS HTTP header config' }] : [];
+  return matchedAny ? [{ headers, headerLines, line: firstLine, contextLabel: 'JS/TS HTTP header config' }] : [];
 }
 
 function getHeaderCaseInsensitive(headers: Record<string, string>, target: string): string | undefined {
@@ -319,6 +331,7 @@ function evaluateHeaderBlocks(
       const dedupKey = `header::${entry.header}`;
       if (seenKeys.has(dedupKey)) continue;
       seenKeys.add(dedupKey);
+      const headerLine = block.headerLines?.[entry.header.toLowerCase()] ?? block.line;
 
       findings.push({
         id: `deprecated-http-header-${relPath}-${entry.header}`,
@@ -327,9 +340,9 @@ function evaluateHeaderBlocks(
         severity: entry.severity,
         title: `Deprecated HTTP header "${entry.header}" in ${relPath}`,
         detail: `${entry.reason} (${block.contextLabel}).`,
-        evidence: `${entry.header} configured in ${relPath} (line ${block.line})`,
+        evidence: `${entry.header} configured in ${relPath} (line ${headerLine})`,
         filePath: relPath,
-        line: block.line,
+        line: headerLine,
         recommendation: entry.replacement
       });
     }
@@ -437,9 +450,10 @@ export const auditor: ProdWeldRepoAuditor = {
   bugClasses: [
     'deprecated-http-header-or-csp',
     'deprecated-browser-api',
-    'meta-csp-ignored-directive'
+    'meta-csp-ignored-directive',
+    ...deprecatedPermissionsPolicyChecks.bugClasses
   ],
-  run(ctx) {
+  async run(ctx) {
     const registry = getDeprecatedWebFeatures();
     const browserApiMatchers = compileBrowserApiMatchers(registry.browserApis);
     const findings: AuditFinding[] = [];
@@ -461,7 +475,7 @@ export const auditor: ProdWeldRepoAuditor = {
       else if (NGINX_CONF_RE.test(normPath)) blocks = extractHeadersFromNginxConf(file.readText());
       else if (/^next\.config\.(?:js|mjs|cjs|ts)$/i.test(base)) {
         const raw = file.readText();
-        blocks = extractHeadersFromJsTs(stripJsCommentsPreserveLines(raw), raw);
+        blocks = extractHeadersFromJsTs(getStrippedCode(file), raw);
       }
       for (const b of blocks) {
         for (const [k, v] of Object.entries(b.headers)) {
@@ -566,7 +580,7 @@ export const auditor: ProdWeldRepoAuditor = {
           );
         }
       } else if (isJsTs) {
-        const stripped = stripJsCommentsPreserveLines(text);
+        const stripped = getStrippedCode(file);
         evaluateHeaderBlocks(normPath, extractHeadersFromJsTs(stripped, text), findings);
         if (BROWSER_CODE_RE.test(normPath)) {
           scanBrowserApisInCode(
@@ -582,20 +596,31 @@ export const auditor: ProdWeldRepoAuditor = {
       }
     }
 
-    if (checksEvaluated === 0) {
-      return {
-        status: 'SKIP_WITH_REASON',
-        checksEvaluated: 0,
-        skipReason: 'No web header config, HTML, or JS/TS source files found in repository.',
-        findings: []
-      };
-    }
-
     const hasFail = findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
-    return {
-      status: hasFail ? 'FAIL' : 'PASS',
-      checksEvaluated,
-      findings
-    };
+    const hostOut =
+      checksEvaluated === 0
+        ? {
+            status: 'SKIP_WITH_REASON' as const,
+            checksEvaluated: 0,
+            skipReason: 'No web header config, HTML, or JS/TS source files found in repository.',
+            findings: [] as AuditFinding[]
+          }
+        : {
+            status: (hasFail ? 'FAIL' : 'PASS') as 'FAIL' | 'PASS',
+            checksEvaluated,
+            findings
+          };
+    const ppOut = await deprecatedPermissionsPolicyChecks.run(ctx);
+    return mergeRepoAuditorOutputs(AUDITOR_ID, [
+      {
+        output: hostOut,
+        bugClasses: [
+          'deprecated-http-header-or-csp',
+          'deprecated-browser-api',
+          'meta-csp-ignored-directive'
+        ]
+      },
+      { output: ppOut, bugClasses: deprecatedPermissionsPolicyChecks.bugClasses }
+    ]);
   }
 };

@@ -31,6 +31,16 @@ export function evaluateUnindictedGate(input: UnindictedGateInput): CoverageWarn
   if (input.hasRepoTarget && input.scannedFiles <= 0) {
     details.push('Repository target was configured, but scannedFiles is 0.');
   }
+  if (
+    input.hasRepoTarget &&
+    !input.hasUrlTarget &&
+    input.scopeCoverage &&
+    input.scopeCoverage.inLaneAppFileCount === 0 &&
+    input.scopeCoverage.universalSchemaIacFileCount === 0 &&
+    input.scopeCoverage.outOfLaneAppFileCount === 0
+  ) {
+    details.push('Repository contains 0 supported application, schema, IaC, or source files.');
+  }
   if (input.hasUrlTarget && input.routesProbed <= 0) {
     details.push('URL/static target was configured, but routesProbed is 0.');
   }

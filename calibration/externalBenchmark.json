@@ -3,13 +3,13 @@
   "engine": "WeldBench External",
   "mode": "offline-replay",
   "manifestVersion": "weldbench-external-v2",
-  "generatedAt": "2026-12-28T21:05:25.655Z",
+  "generatedAt": "2026-12-30T01:16:34.929Z",
   "metrics": {
-    "totalCases": 100,
-    "tp": 100,
+    "totalCases": 132,
+    "tp": 132,
     "fn": 0,
     "fp": 0,
-    "tn": 100,
+    "tn": 132,
     "tpr": 1,
     "fpr": 0,
     "precision": 1,
@@ -18,34 +18,34 @@
     "youdenJ": 1,
     "tprCi95": {
       "point": 1,
-      "low": 0.963007,
+      "low": 0.971721,
       "high": 1,
-      "successes": 100,
-      "trials": 100
+      "successes": 132,
+      "trials": 132
     },
     "fprCi95": {
       "point": 0,
       "low": 0,
-      "high": 0.036993,
+      "high": 0.028279,
       "successes": 0,
-      "trials": 100
+      "trials": 132
     },
     "precisionCi95": {
       "point": 1,
-      "low": 0.963007,
+      "low": 0.971721,
       "high": 1,
-      "successes": 100,
-      "trials": 100
+      "successes": 132,
+      "trials": 132
     },
-    "latencyP95Ms": 25,
+    "latencyP95Ms": 1428,
     "splitMetrics": {
       "devTune": {
-        "tp": 70,
+        "tp": 91,
         "fn": 0,
         "fp": 0,
-        "tn": 70,
-        "totalPositive": 70,
-        "totalNegative": 70,
+        "tn": 91,
+        "totalPositive": 91,
+        "totalNegative": 91,
         "tpr": 1,
         "fpr": 0,
         "precision": 1,
@@ -54,33 +54,33 @@
         "youdenJ": 1,
         "tprCi95": {
           "point": 1,
-          "low": 0.947977,
+          "low": 0.959496,
           "high": 1,
-          "successes": 70,
-          "trials": 70
+          "successes": 91,
+          "trials": 91
         },
         "fprCi95": {
           "point": 0,
           "low": 0,
-          "high": 0.052023,
+          "high": 0.040504,
           "successes": 0,
-          "trials": 70
+          "trials": 91
         },
         "precisionCi95": {
           "point": 1,
-          "low": 0.947977,
+          "low": 0.959496,
           "high": 1,
-          "successes": 70,
-          "trials": 70
+          "successes": 91,
+          "trials": 91
         }
       },
       "heldOutBlind": {
-        "tp": 30,
+        "tp": 41,
         "fn": 0,
         "fp": 0,
-        "tn": 30,
-        "totalPositive": 30,
-        "totalNegative": 30,
+        "tn": 41,
+        "totalPositive": 41,
+        "totalNegative": 41,
         "tpr": 1,
         "fpr": 0,
         "precision": 1,
@@ -89,35 +89,35 @@
         "youdenJ": 1,
         "tprCi95": {
           "point": 1,
-          "low": 0.886487,
+          "low": 0.914332,
           "high": 1,
-          "successes": 30,
-          "trials": 30
+          "successes": 41,
+          "trials": 41
         },
         "fprCi95": {
           "point": 0,
           "low": 0,
-          "high": 0.113513,
+          "high": 0.085668,
           "successes": 0,
-          "trials": 30
+          "trials": 41
         },
         "precisionCi95": {
           "point": 1,
-          "low": 0.886487,
+          "low": 0.914332,
           "high": 1,
-          "successes": 30,
-          "trials": 30
+          "successes": 41,
+          "trials": 41
         }
       }
     },
     "perAuditorMetrics": {
-      "api-abuse-and-cors": {
-        "tp": 2,
+      "a11y": {
+        "tp": 1,
         "fn": 0,
         "fp": 0,
-        "tn": 2,
-        "totalPositive": 2,
-        "totalNegative": 2,
+        "tn": 1,
+        "totalPositive": 1,
+        "totalNegative": 1,
         "tpr": 1,
         "fpr": 0,
         "precision": 1,
@@ -126,33 +126,68 @@
         "youdenJ": 1,
         "tprCi95": {
           "point": 1,
-          "low": 0.34238,
+          "low": 0.206549,
           "high": 1,
-          "successes": 2,
-          "trials": 2
+          "successes": 1,
+          "trials": 1
         },
         "fprCi95": {
           "point": 0,
           "low": 0,
-          "high": 0.65762,
+          "high": 0.793451,
           "successes": 0,
-          "trials": 2
+          "trials": 1
         },
         "precisionCi95": {
           "point": 1,
-          "low": 0.34238,
+          "low": 0.206549,
           "high": 1,
-          "successes": 2,
-          "trials": 2
+          "successes": 1,
+          "trials": 1
+        }
+      },
+      "api-abuse-cors": {
+        "tp": 3,
+        "fn": 0,
+        "fp": 0,
+        "tn": 3,
+        "totalPositive": 3,
+        "totalNegative": 3,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.438503,
+          "high": 1,
+          "successes": 3,
+          "trials": 3
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.561497,
+          "successes": 0,
+          "trials": 3
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.438503,
+          "high": 1,
+          "successes": 3,
+          "trials": 3
         }
       },
       "api-framework-security": {
-        "tp": 12,
+        "tp": 16,
         "fn": 0,
         "fp": 0,
-        "tn": 12,
-        "totalPositive": 12,
-        "totalNegative": 12,
+        "tn": 16,
+        "totalPositive": 16,
+        "totalNegative": 16,
         "tpr": 1,
         "fpr": 0,
         "precision": 1,
@@ -161,33 +196,68 @@
         "youdenJ": 1,
         "tprCi95": {
           "point": 1,
-          "low": 0.757506,
+          "low": 0.806392,
           "high": 1,
-          "successes": 12,
-          "trials": 12
+          "successes": 16,
+          "trials": 16
         },
         "fprCi95": {
           "point": 0,
           "low": 0,
-          "high": 0.242494,
+          "high": 0.193608,
           "successes": 0,
-          "trials": 12
+          "trials": 16
         },
         "precisionCi95": {
           "point": 1,
-          "low": 0.757506,
+          "low": 0.806392,
           "high": 1,
-          "successes": 12,
-          "trials": 12
+          "successes": 16,
+          "trials": 16
+        }
+      },
+      "artifact-sync": {
+        "tp": 1,
+        "fn": 0,
+        "fp": 0,
+        "tn": 1,
+        "totalPositive": 1,
+        "totalNegative": 1,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.793451,
+          "successes": 0,
+          "trials": 1
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
         }
       },
       "auth-crypto": {
-        "tp": 7,
+        "tp": 11,
         "fn": 0,
         "fp": 0,
-        "tn": 7,
-        "totalPositive": 7,
-        "totalNegative": 7,
+        "tn": 11,
+        "totalPositive": 11,
+        "totalNegative": 11,
         "tpr": 1,
         "fpr": 0,
         "precision": 1,
@@ -196,24 +266,94 @@
         "youdenJ": 1,
         "tprCi95": {
           "point": 1,
-          "low": 0.64567,
+          "low": 0.741167,
           "high": 1,
-          "successes": 7,
-          "trials": 7
+          "successes": 11,
+          "trials": 11
         },
         "fprCi95": {
           "point": 0,
           "low": 0,
-          "high": 0.35433,
+          "high": 0.258833,
           "successes": 0,
-          "trials": 7
+          "trials": 11
         },
         "precisionCi95": {
           "point": 1,
-          "low": 0.64567,
+          "low": 0.741167,
           "high": 1,
-          "successes": 7,
-          "trials": 7
+          "successes": 11,
+          "trials": 11
+        }
+      },
+      "auth-flows": {
+        "tp": 1,
+        "fn": 0,
+        "fp": 0,
+        "tn": 1,
+        "totalPositive": 1,
+        "totalNegative": 1,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.793451,
+          "successes": 0,
+          "trials": 1
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        }
+      },
+      "browser-extension-security": {
+        "tp": 1,
+        "fn": 0,
+        "fp": 0,
+        "tn": 1,
+        "totalPositive": 1,
+        "totalNegative": 1,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.793451,
+          "successes": 0,
+          "trials": 1
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
         }
       },
       "db-migration-safety": {
@@ -251,13 +391,13 @@
           "trials": 1
         }
       },
-      "edge-cache-and-resilience": {
-        "tp": 7,
+      "dependencies": {
+        "tp": 2,
         "fn": 0,
         "fp": 0,
-        "tn": 7,
-        "totalPositive": 7,
-        "totalNegative": 7,
+        "tn": 2,
+        "totalPositive": 2,
+        "totalNegative": 2,
         "tpr": 1,
         "fpr": 0,
         "precision": 1,
@@ -266,33 +406,173 @@
         "youdenJ": 1,
         "tprCi95": {
           "point": 1,
-          "low": 0.64567,
+          "low": 0.34238,
           "high": 1,
-          "successes": 7,
-          "trials": 7
+          "successes": 2,
+          "trials": 2
         },
         "fprCi95": {
           "point": 0,
           "low": 0,
-          "high": 0.35433,
+          "high": 0.65762,
           "successes": 0,
-          "trials": 7
+          "trials": 2
         },
         "precisionCi95": {
           "point": 1,
-          "low": 0.64567,
+          "low": 0.34238,
           "high": 1,
-          "successes": 7,
-          "trials": 7
+          "successes": 2,
+          "trials": 2
+        }
+      },
+      "deprecated-web-features": {
+        "tp": 2,
+        "fn": 0,
+        "fp": 0,
+        "tn": 2,
+        "totalPositive": 2,
+        "totalNegative": 2,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.34238,
+          "high": 1,
+          "successes": 2,
+          "trials": 2
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.65762,
+          "successes": 0,
+          "trials": 2
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.34238,
+          "high": 1,
+          "successes": 2,
+          "trials": 2
+        }
+      },
+      "desktop-companion-security": {
+        "tp": 1,
+        "fn": 0,
+        "fp": 0,
+        "tn": 1,
+        "totalPositive": 1,
+        "totalNegative": 1,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.793451,
+          "successes": 0,
+          "trials": 1
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        }
+      },
+      "domain-email-auth": {
+        "tp": 1,
+        "fn": 0,
+        "fp": 0,
+        "tn": 1,
+        "totalPositive": 1,
+        "totalNegative": 1,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.793451,
+          "successes": 0,
+          "trials": 1
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        }
+      },
+      "edge-cache-and-resilience": {
+        "tp": 8,
+        "fn": 0,
+        "fp": 0,
+        "tn": 8,
+        "totalPositive": 8,
+        "totalNegative": 8,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.675592,
+          "high": 1,
+          "successes": 8,
+          "trials": 8
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.324408,
+          "successes": 0,
+          "trials": 8
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.675592,
+          "high": 1,
+          "successes": 8,
+          "trials": 8
         }
       },
       "false-green": {
-        "tp": 4,
+        "tp": 6,
         "fn": 0,
         "fp": 0,
-        "tn": 4,
-        "totalPositive": 4,
-        "totalNegative": 4,
+        "tn": 6,
+        "totalPositive": 6,
+        "totalNegative": 6,
         "tpr": 1,
         "fpr": 0,
         "precision": 1,
@@ -301,59 +581,24 @@
         "youdenJ": 1,
         "tprCi95": {
           "point": 1,
-          "low": 0.510109,
+          "low": 0.609666,
           "high": 1,
-          "successes": 4,
-          "trials": 4
+          "successes": 6,
+          "trials": 6
         },
         "fprCi95": {
           "point": 0,
           "low": 0,
-          "high": 0.489891,
+          "high": 0.390334,
           "successes": 0,
-          "trials": 4
+          "trials": 6
         },
         "precisionCi95": {
           "point": 1,
-          "low": 0.510109,
+          "low": 0.609666,
           "high": 1,
-          "successes": 4,
-          "trials": 4
-        }
-      },
-      "file-parsing-prototype": {
-        "tp": 3,
-        "fn": 0,
-        "fp": 0,
-        "tn": 3,
-        "totalPositive": 3,
-        "totalNegative": 3,
-        "tpr": 1,
-        "fpr": 0,
-        "precision": 1,
-        "f1": 1,
-        "mcc": 1,
-        "youdenJ": 1,
-        "tprCi95": {
-          "point": 1,
-          "low": 0.438503,
-          "high": 1,
-          "successes": 3,
-          "trials": 3
-        },
-        "fprCi95": {
-          "point": 0,
-          "low": 0,
-          "high": 0.561497,
-          "successes": 0,
-          "trials": 3
-        },
-        "precisionCi95": {
-          "point": 1,
-          "low": 0.438503,
-          "high": 1,
-          "successes": 3,
-          "trials": 3
+          "successes": 6,
+          "trials": 6
         }
       },
       "github-actions-security": {
@@ -391,13 +636,13 @@
           "trials": 4
         }
       },
-      "graphql-trpc-security": {
-        "tp": 4,
+      "hygiene": {
+        "tp": 2,
         "fn": 0,
         "fp": 0,
-        "tn": 4,
-        "totalPositive": 4,
-        "totalNegative": 4,
+        "tn": 2,
+        "totalPositive": 2,
+        "totalNegative": 2,
         "tpr": 1,
         "fpr": 0,
         "precision": 1,
@@ -406,27 +651,97 @@
         "youdenJ": 1,
         "tprCi95": {
           "point": 1,
-          "low": 0.510109,
+          "low": 0.34238,
           "high": 1,
-          "successes": 4,
-          "trials": 4
+          "successes": 2,
+          "trials": 2
         },
         "fprCi95": {
           "point": 0,
           "low": 0,
-          "high": 0.489891,
+          "high": 0.65762,
           "successes": 0,
-          "trials": 4
+          "trials": 2
         },
         "precisionCi95": {
           "point": 1,
-          "low": 0.510109,
+          "low": 0.34238,
           "high": 1,
-          "successes": 4,
-          "trials": 4
+          "successes": 2,
+          "trials": 2
         }
       },
-      "hygiene": {
+      "infra-config": {
+        "tp": 5,
+        "fn": 0,
+        "fp": 0,
+        "tn": 5,
+        "totalPositive": 5,
+        "totalNegative": 5,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.565518,
+          "high": 1,
+          "successes": 5,
+          "trials": 5
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.434482,
+          "successes": 0,
+          "trials": 5
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.565518,
+          "high": 1,
+          "successes": 5,
+          "trials": 5
+        }
+      },
+      "injection-and-upload": {
+        "tp": 14,
+        "fn": 0,
+        "fp": 0,
+        "tn": 14,
+        "totalPositive": 14,
+        "totalNegative": 14,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.784689,
+          "high": 1,
+          "successes": 14,
+          "trials": 14
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.215311,
+          "successes": 0,
+          "trials": 14
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.784689,
+          "high": 1,
+          "successes": 14,
+          "trials": 14
+        }
+      },
+      "interaction-resilience": {
         "tp": 1,
         "fn": 0,
         "fp": 0,
@@ -461,13 +776,13 @@
           "trials": 1
         }
       },
-      "infra-config": {
-        "tp": 4,
+      "invariant-fuzzer": {
+        "tp": 1,
         "fn": 0,
         "fp": 0,
-        "tn": 4,
-        "totalPositive": 4,
-        "totalNegative": 4,
+        "tn": 1,
+        "totalPositive": 1,
+        "totalNegative": 1,
         "tpr": 1,
         "fpr": 0,
         "precision": 1,
@@ -476,33 +791,33 @@
         "youdenJ": 1,
         "tprCi95": {
           "point": 1,
-          "low": 0.510109,
+          "low": 0.206549,
           "high": 1,
-          "successes": 4,
-          "trials": 4
+          "successes": 1,
+          "trials": 1
         },
         "fprCi95": {
           "point": 0,
           "low": 0,
-          "high": 0.489891,
+          "high": 0.793451,
           "successes": 0,
-          "trials": 4
+          "trials": 1
         },
         "precisionCi95": {
           "point": 1,
-          "low": 0.510109,
+          "low": 0.206549,
           "high": 1,
-          "successes": 4,
-          "trials": 4
+          "successes": 1,
+          "trials": 1
         }
       },
-      "injection-and-upload": {
-        "tp": 10,
+      "launch-exposure": {
+        "tp": 1,
         "fn": 0,
         "fp": 0,
-        "tn": 10,
-        "totalPositive": 10,
-        "totalNegative": 10,
+        "tn": 1,
+        "totalPositive": 1,
+        "totalNegative": 1,
         "tpr": 1,
         "fpr": 0,
         "precision": 1,
@@ -511,24 +826,59 @@
         "youdenJ": 1,
         "tprCi95": {
           "point": 1,
-          "low": 0.722467,
+          "low": 0.206549,
           "high": 1,
-          "successes": 10,
-          "trials": 10
+          "successes": 1,
+          "trials": 1
         },
         "fprCi95": {
           "point": 0,
           "low": 0,
-          "high": 0.277533,
+          "high": 0.793451,
           "successes": 0,
-          "trials": 10
+          "trials": 1
         },
         "precisionCi95": {
           "point": 1,
-          "low": 0.722467,
+          "low": 0.206549,
           "high": 1,
-          "successes": 10,
-          "trials": 10
+          "successes": 1,
+          "trials": 1
+        }
+      },
+      "live-bundle-api-probe": {
+        "tp": 1,
+        "fn": 0,
+        "fp": 0,
+        "tn": 1,
+        "totalPositive": 1,
+        "totalNegative": 1,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.793451,
+          "successes": 0,
+          "trials": 1
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
         }
       },
       "llm-agent-security": {
@@ -566,13 +916,13 @@
           "trials": 4
         }
       },
-      "oauth-session-security": {
-        "tp": 4,
+      "media-export-pipeline": {
+        "tp": 1,
         "fn": 0,
         "fp": 0,
-        "tn": 4,
-        "totalPositive": 4,
-        "totalNegative": 4,
+        "tn": 1,
+        "totalPositive": 1,
+        "totalNegative": 1,
         "tpr": 1,
         "fpr": 0,
         "precision": 1,
@@ -581,27 +931,97 @@
         "youdenJ": 1,
         "tprCi95": {
           "point": 1,
-          "low": 0.510109,
+          "low": 0.206549,
           "high": 1,
-          "successes": 4,
-          "trials": 4
+          "successes": 1,
+          "trials": 1
         },
         "fprCi95": {
           "point": 0,
           "low": 0,
-          "high": 0.489891,
+          "high": 0.793451,
           "successes": 0,
-          "trials": 4
+          "trials": 1
         },
         "precisionCi95": {
           "point": 1,
-          "low": 0.510109,
+          "low": 0.206549,
           "high": 1,
-          "successes": 4,
-          "trials": 4
+          "successes": 1,
+          "trials": 1
         }
       },
-      "postmessage-origin": {
+      "payment-readiness": {
+        "tp": 1,
+        "fn": 0,
+        "fp": 0,
+        "tn": 1,
+        "totalPositive": 1,
+        "totalNegative": 1,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.793451,
+          "successes": 0,
+          "trials": 1
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        }
+      },
+      "privacy-consent": {
+        "tp": 1,
+        "fn": 0,
+        "fp": 0,
+        "tn": 1,
+        "totalPositive": 1,
+        "totalNegative": 1,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.793451,
+          "successes": 0,
+          "trials": 1
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        }
+      },
+      "pwa-service-worker": {
         "tp": 1,
         "fn": 0,
         "fp": 0,
@@ -671,6 +1091,111 @@
           "trials": 2
         }
       },
+      "responsive": {
+        "tp": 1,
+        "fn": 0,
+        "fp": 0,
+        "tn": 1,
+        "totalPositive": 1,
+        "totalNegative": 1,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.793451,
+          "successes": 0,
+          "trials": 1
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        }
+      },
+      "rich-media-canvas": {
+        "tp": 1,
+        "fn": 0,
+        "fp": 0,
+        "tn": 1,
+        "totalPositive": 1,
+        "totalNegative": 1,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.793451,
+          "successes": 0,
+          "trials": 1
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        }
+      },
+      "runtime-errors": {
+        "tp": 1,
+        "fn": 0,
+        "fp": 0,
+        "tn": 1,
+        "totalPositive": 1,
+        "totalNegative": 1,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.793451,
+          "successes": 0,
+          "trials": 1
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        }
+      },
       "secrets": {
         "tp": 6,
         "fn": 0,
@@ -706,13 +1231,13 @@
           "trials": 6
         }
       },
-      "stripe-auth": {
-        "tp": 5,
+      "security-perf": {
+        "tp": 1,
         "fn": 0,
         "fp": 0,
-        "tn": 5,
-        "totalPositive": 5,
-        "totalNegative": 5,
+        "tn": 1,
+        "totalPositive": 1,
+        "totalNegative": 1,
         "tpr": 1,
         "fpr": 0,
         "precision": 1,
@@ -721,24 +1246,94 @@
         "youdenJ": 1,
         "tprCi95": {
           "point": 1,
-          "low": 0.565518,
+          "low": 0.206549,
           "high": 1,
-          "successes": 5,
-          "trials": 5
+          "successes": 1,
+          "trials": 1
         },
         "fprCi95": {
           "point": 0,
           "low": 0,
-          "high": 0.434482,
+          "high": 0.793451,
           "successes": 0,
-          "trials": 5
+          "trials": 1
         },
         "precisionCi95": {
           "point": 1,
-          "low": 0.565518,
+          "low": 0.206549,
           "high": 1,
-          "successes": 5,
-          "trials": 5
+          "successes": 1,
+          "trials": 1
+        }
+      },
+      "semgrep": {
+        "tp": 1,
+        "fn": 0,
+        "fp": 0,
+        "tn": 1,
+        "totalPositive": 1,
+        "totalNegative": 1,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.793451,
+          "successes": 0,
+          "trials": 1
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.206549,
+          "high": 1,
+          "successes": 1,
+          "trials": 1
+        }
+      },
+      "stripe-auth": {
+        "tp": 6,
+        "fn": 0,
+        "fp": 0,
+        "tn": 6,
+        "totalPositive": 6,
+        "totalNegative": 6,
+        "tpr": 1,
+        "fpr": 0,
+        "precision": 1,
+        "f1": 1,
+        "mcc": 1,
+        "youdenJ": 1,
+        "tprCi95": {
+          "point": 1,
+          "low": 0.609666,
+          "high": 1,
+          "successes": 6,
+          "trials": 6
+        },
+        "fprCi95": {
+          "point": 0,
+          "low": 0,
+          "high": 0.390334,
+          "successes": 0,
+          "trials": 6
+        },
+        "precisionCi95": {
+          "point": 1,
+          "low": 0.609666,
+          "high": 1,
+          "successes": 6,
+          "trials": 6
         }
       },
       "supabase-firebase-rules": {
@@ -777,12 +1372,12 @@
         }
       },
       "vibe-code-structural": {
-        "tp": 14,
+        "tp": 16,
         "fn": 0,
         "fp": 0,
-        "tn": 14,
-        "totalPositive": 14,
-        "totalNegative": 14,
+        "tn": 16,
+        "totalPositive": 16,
+        "totalNegative": 16,
         "tpr": 1,
         "fpr": 0,
         "precision": 1,
@@ -791,24 +1386,24 @@
         "youdenJ": 1,
         "tprCi95": {
           "point": 1,
-          "low": 0.784689,
+          "low": 0.806392,
           "high": 1,
-          "successes": 14,
-          "trials": 14
+          "successes": 16,
+          "trials": 16
         },
         "fprCi95": {
           "point": 0,
           "low": 0,
-          "high": 0.215311,
+          "high": 0.193608,
           "successes": 0,
-          "trials": 14
+          "trials": 16
         },
         "precisionCi95": {
           "point": 1,
-          "low": 0.784689,
+          "low": 0.806392,
           "high": 1,
-          "successes": 14,
-          "trials": 14
+          "successes": 16,
+          "trials": 16
         }
       },
       "websocket-security": {
@@ -863,7 +1458,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 377
+      "latencyMs": 414
     },
     {
       "id": "ext-xss-dom-02",
@@ -879,7 +1474,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 25
+      "latencyMs": 26
     },
     {
       "id": "ext-open-redirect-03",
@@ -895,13 +1490,13 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 26
+      "latencyMs": 30
     },
     {
       "id": "ext-cors-wildcard-04",
       "suite": "owasp-juice-shop",
       "split": "dev-tune",
-      "auditorClass": "api-abuse-and-cors",
+      "auditorClass": "api-abuse-cors",
       "title": "OWASP Juice Shop — Multi-file Permissive Wildcard CORS Header",
       "reference": "OWASP Juice Shop server.ts CORS middleware",
       "vulnerableCaught": true,
@@ -911,7 +1506,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 20
+      "latencyMs": 25
     },
     {
       "id": "ext-cmd-exec-05",
@@ -927,7 +1522,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 21
+      "latencyMs": 25
     },
     {
       "id": "ext-ssrf-fetch-06",
@@ -943,7 +1538,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 27
+      "latencyMs": 25
     },
     {
       "id": "ext-timing-compare-07",
@@ -959,7 +1554,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 25
+      "latencyMs": 27
     },
     {
       "id": "ext-hardcoded-secret-08",
@@ -975,7 +1570,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 18
+      "latencyMs": 26
     },
     {
       "id": "ext-path-traversal-09",
@@ -991,7 +1586,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 19
+      "latencyMs": 28
     },
     {
       "id": "ext-jwt-decode-10",
@@ -1007,7 +1602,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 22
+      "latencyMs": 26
     },
     {
       "id": "fp-trap-nextjs16-server-action-11",
@@ -1023,7 +1618,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 28
+      "latencyMs": 30
     },
     {
       "id": "fp-trap-nextjs16-proxy-matcher-12",
@@ -1039,7 +1634,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 23
+      "latencyMs": 29
     },
     {
       "id": "fp-trap-supabase-rls-chronological-13",
@@ -1055,7 +1650,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 22
+      "latencyMs": 30
     },
     {
       "id": "fp-trap-supabase-getsession-vs-getuser-14",
@@ -1071,7 +1666,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 23
+      "latencyMs": 32
     },
     {
       "id": "fp-trap-hono-route-inheritance-15",
@@ -1087,7 +1682,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 19
+      "latencyMs": 27
     },
     {
       "id": "fp-trap-hono-dynamic-cors-16",
@@ -1103,7 +1698,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 19
+      "latencyMs": 34
     },
     {
       "id": "fp-trap-prisma6-omit-dto-17",
@@ -1119,7 +1714,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 21
+      "latencyMs": 29
     },
     {
       "id": "fp-trap-prisma6-nplusone-18",
@@ -1135,7 +1730,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 24
+      "latencyMs": 28
     },
     {
       "id": "fp-trap-drizzle-multiline-where-19",
@@ -1151,7 +1746,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 22
+      "latencyMs": 29
     },
     {
       "id": "fp-trap-drizzle-tagged-sql-20",
@@ -1167,7 +1762,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 21
+      "latencyMs": 26
     },
     {
       "id": "fp-trap-express-mount-order-21",
@@ -1183,13 +1778,13 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 19
+      "latencyMs": 25
     },
     {
       "id": "fp-trap-express-scoped-ratelimit-22",
       "suite": "framework-fp-traps",
       "split": "dev-tune",
-      "auditorClass": "api-abuse-and-cors",
+      "auditorClass": "api-abuse-cors",
       "title": "Express FP Trap — route-scoped rateLimit(/public) not protecting /api/login vs global rateLimit",
       "reference": "Blueprint §7.2 Express rateLimit",
       "vulnerableCaught": true,
@@ -1199,7 +1794,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 20
+      "latencyMs": 25
     },
     {
       "id": "fp-trap-fastapi-depends-cors-23",
@@ -1215,7 +1810,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 17
+      "latencyMs": 23
     },
     {
       "id": "fp-trap-fastapi-docstring-eval-24",
@@ -1231,7 +1826,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 15
+      "latencyMs": 20
     },
     {
       "id": "f0-fetch-json-25",
@@ -1247,7 +1842,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 20
+      "latencyMs": 24
     },
     {
       "id": "f0-fetch-json-26",
@@ -1263,7 +1858,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 18
+      "latencyMs": 24
     },
     {
       "id": "f0-api-html-404-27",
@@ -1279,7 +1874,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 19
+      "latencyMs": 24
     },
     {
       "id": "f0-api-html-404-28",
@@ -1295,7 +1890,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 19
+      "latencyMs": 25
     },
     {
       "id": "f0-reserved-healthz-29",
@@ -1311,7 +1906,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 19
+      "latencyMs": 23
     },
     {
       "id": "f0-reserved-healthz-30",
@@ -1327,7 +1922,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 19
+      "latencyMs": 22
     },
     {
       "id": "f0-clipboard-feedback-31",
@@ -1343,7 +1938,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 19
+      "latencyMs": 24
     },
     {
       "id": "f0-clipboard-feedback-32",
@@ -1359,7 +1954,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 17
+      "latencyMs": 20
     },
     {
       "id": "f0-smooth-scroll-33",
@@ -1375,7 +1970,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 17
+      "latencyMs": 22
     },
     {
       "id": "f0-smooth-scroll-34",
@@ -1391,7 +1986,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 18
+      "latencyMs": 22
     },
     {
       "id": "f0-aria-live-35",
@@ -1407,7 +2002,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 19
+      "latencyMs": 28
     },
     {
       "id": "f0-aria-live-36",
@@ -1423,7 +2018,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 18
+      "latencyMs": 26
     },
     {
       "id": "f0-useeffect-clobber-37",
@@ -1439,7 +2034,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 20
+      "latencyMs": 25
     },
     {
       "id": "f0-useeffect-clobber-38",
@@ -1455,7 +2050,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 18
+      "latencyMs": 22
     },
     {
       "id": "f0-api-error-nostore-39",
@@ -1471,7 +2066,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 21
+      "latencyMs": 23
     },
     {
       "id": "f0-api-error-nostore-40",
@@ -1487,7 +2082,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 19
+      "latencyMs": 21
     },
     {
       "id": "cov-secrets-committed-env-41",
@@ -1503,7 +2098,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 17
+      "latencyMs": 22
     },
     {
       "id": "cov-secrets-client-bundle-42",
@@ -1519,7 +2114,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 17
+      "latencyMs": 21
     },
     {
       "id": "cov-secrets-log-leak-43",
@@ -1535,7 +2130,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 17
+      "latencyMs": 23
     },
     {
       "id": "cov-secrets-aws-key-44",
@@ -1551,7 +2146,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 16
+      "latencyMs": 23
     },
     {
       "id": "cov-secrets-stripe-key-45",
@@ -1567,7 +2162,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 17
+      "latencyMs": 21
     },
     {
       "id": "cov-crypto-md5-46",
@@ -1583,7 +2178,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 21
+      "latencyMs": 24
     },
     {
       "id": "cov-crypto-localstorage-47",
@@ -1599,7 +2194,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 19
+      "latencyMs": 21
     },
     {
       "id": "cov-crypto-sha1-48",
@@ -1615,7 +2210,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 18
+      "latencyMs": 24
     },
     {
       "id": "cov-crypto-timing-hmac-49",
@@ -1631,7 +2226,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 20
+      "latencyMs": 21
     },
     {
       "id": "cov-crypto-jwt-decode-50",
@@ -1647,7 +2242,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 17
+      "latencyMs": 21
     },
     {
       "id": "cov-inj-sqli-knex-51",
@@ -1663,7 +2258,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 16
+      "latencyMs": 20
     },
     {
       "id": "cov-inj-ssrf-axios-52",
@@ -1679,7 +2274,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 16
+      "latencyMs": 21
     },
     {
       "id": "cov-inj-redirect-53",
@@ -1695,7 +2290,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 16
+      "latencyMs": 20
     },
     {
       "id": "cov-inj-upload-54",
@@ -1711,7 +2306,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 15
+      "latencyMs": 21
     },
     {
       "id": "cov-inj-prefix-trav-55",
@@ -1727,7 +2322,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 17
+      "latencyMs": 24
     },
     {
       "id": "cov-inj-sqli-pg-56",
@@ -1743,7 +2338,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 15
+      "latencyMs": 21
     },
     {
       "id": "cov-apifw-cmd-spawn-57",
@@ -1759,7 +2354,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 16
+      "latencyMs": 21
     },
     {
       "id": "cov-apifw-fs-trav-58",
@@ -1775,7 +2370,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 19
+      "latencyMs": 21
     },
     {
       "id": "cov-apifw-gql-introspection-59",
@@ -1791,7 +2386,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 16
+      "latencyMs": 21
     },
     {
       "id": "cov-apifw-cron-auth-60",
@@ -1807,7 +2402,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 17
+      "latencyMs": 23
     },
     {
       "id": "cov-apifw-cmd-exec-61",
@@ -1823,7 +2418,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 17
+      "latencyMs": 23
     },
     {
       "id": "cov-stripe-unverified-62",
@@ -1839,7 +2434,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 20
+      "latencyMs": 28
     },
     {
       "id": "cov-stripe-tls-63",
@@ -1855,7 +2450,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 15
+      "latencyMs": 22
     },
     {
       "id": "cov-stripe-price-64",
@@ -1871,7 +2466,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 17
+      "latencyMs": 22
     },
     {
       "id": "cov-stripe-idempotency-65",
@@ -1887,7 +2482,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 19
+      "latencyMs": 25
     },
     {
       "id": "cov-stripe-json-before-verify-66",
@@ -1903,13 +2498,13 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 16
+      "latencyMs": 25
     },
     {
       "id": "cov-oauth-state-67",
       "suite": "repo-auditor-coverage",
       "split": "dev-tune",
-      "auditorClass": "oauth-session-security",
+      "auditorClass": "auth-crypto",
       "title": "oauth-session-security — oauth-missing-state-or-pkce",
       "reference": "WeldBench External v2 (oauth-session-security)",
       "vulnerableCaught": true,
@@ -1919,13 +2514,13 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 17
+      "latencyMs": 23
     },
     {
       "id": "cov-oauth-jwt-alg-68",
       "suite": "repo-auditor-coverage",
       "split": "dev-tune",
-      "auditorClass": "oauth-session-security",
+      "auditorClass": "auth-crypto",
       "title": "oauth-session-security — jwt-missing-expiration-or-alg-pinning",
       "reference": "WeldBench External v2 (oauth-session-security)",
       "vulnerableCaught": true,
@@ -1935,13 +2530,13 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 17
+      "latencyMs": 23
     },
     {
       "id": "cov-oauth-cookie-flags-69",
       "suite": "repo-auditor-coverage",
       "split": "dev-tune",
-      "auditorClass": "oauth-session-security",
+      "auditorClass": "auth-crypto",
       "title": "oauth-session-security — session-cookie-unsafe-options",
       "reference": "WeldBench External v2 (oauth-session-security)",
       "vulnerableCaught": true,
@@ -1951,13 +2546,13 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 16
+      "latencyMs": 25
     },
     {
       "id": "cov-oauth-wildcard-redir-70",
       "suite": "repo-auditor-coverage",
       "split": "held-out-blind",
-      "auditorClass": "oauth-session-security",
+      "auditorClass": "auth-crypto",
       "title": "oauth-session-security — oauth-wildcard-redirect-uri",
       "reference": "WeldBench External v2 (oauth-session-security)",
       "vulnerableCaught": true,
@@ -1967,7 +2562,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 15
+      "latencyMs": 24
     },
     {
       "id": "cov-fg-trivial-71",
@@ -1983,7 +2578,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 16
+      "latencyMs": 22
     },
     {
       "id": "cov-fg-skipped-72",
@@ -1999,7 +2594,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 15
+      "latencyMs": 20
     },
     {
       "id": "cov-fg-masked-ci-73",
@@ -2015,7 +2610,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 13
+      "latencyMs": 17
     },
     {
       "id": "cov-fg-empty-test-74",
@@ -2031,7 +2626,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 14
+      "latencyMs": 20
     },
     {
       "id": "cov-gha-unpinned-75",
@@ -2047,7 +2642,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 14
+      "latencyMs": 20
     },
     {
       "id": "cov-gha-perms-76",
@@ -2063,7 +2658,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 12
+      "latencyMs": 19
     },
     {
       "id": "cov-gha-script-inj-77",
@@ -2079,7 +2674,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 13
+      "latencyMs": 21
     },
     {
       "id": "cov-gha-write-all-78",
@@ -2095,13 +2690,13 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 14
+      "latencyMs": 24
     },
     {
       "id": "cov-gql-batch-csrf-79",
       "suite": "repo-auditor-coverage",
       "split": "dev-tune",
-      "auditorClass": "graphql-trpc-security",
+      "auditorClass": "api-framework-security",
       "title": "graphql-trpc-security — graphql-batching-or-csrf-unprotected",
       "reference": "WeldBench External v2 (graphql-trpc-security)",
       "vulnerableCaught": true,
@@ -2111,13 +2706,13 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 16
+      "latencyMs": 23
     },
     {
       "id": "cov-gql-mutation-auth-80",
       "suite": "repo-auditor-coverage",
       "split": "dev-tune",
-      "auditorClass": "graphql-trpc-security",
+      "auditorClass": "api-framework-security",
       "title": "graphql-trpc-security — graphql-resolver-missing-auth-guard",
       "reference": "WeldBench External v2 (graphql-trpc-security)",
       "vulnerableCaught": true,
@@ -2127,13 +2722,29 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 19
+      "latencyMs": 24
     },
     {
       "id": "cov-trpc-idor-81",
       "suite": "repo-auditor-coverage",
       "split": "dev-tune",
-      "auditorClass": "graphql-trpc-security",
+      "auditorClass": "api-framework-security",
+      "title": "graphql-trpc-security — trpc-missing-input-validation-or-idor",
+      "reference": "WeldBench External v2 (graphql-trpc-security)",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "trpc-missing-input-validation-or-idor"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 26
+    },
+    {
+      "id": "cov-trpc-weak-input-82",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "api-framework-security",
       "title": "graphql-trpc-security — trpc-missing-input-validation-or-idor",
       "reference": "WeldBench External v2 (graphql-trpc-security)",
       "vulnerableCaught": true,
@@ -2144,22 +2755,6 @@
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
       "latencyMs": 22
-    },
-    {
-      "id": "cov-trpc-weak-input-82",
-      "suite": "repo-auditor-coverage",
-      "split": "held-out-blind",
-      "auditorClass": "graphql-trpc-security",
-      "title": "graphql-trpc-security — trpc-missing-input-validation-or-idor",
-      "reference": "WeldBench External v2 (graphql-trpc-security)",
-      "vulnerableCaught": true,
-      "fixedClean": true,
-      "matchedBugClasses": [
-        "trpc-missing-input-validation-or-idor"
-      ],
-      "missedBugClasses": [],
-      "falsePositiveBugClasses": [],
-      "latencyMs": 19
     },
     {
       "id": "cov-llm-max-tokens-83",
@@ -2175,7 +2770,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 20
+      "latencyMs": 22
     },
     {
       "id": "cov-llm-max-steps-84",
@@ -2191,7 +2786,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 19
+      "latencyMs": 21
     },
     {
       "id": "cov-mcp-shell-true-85",
@@ -2207,7 +2802,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 21
+      "latencyMs": 25
     },
     {
       "id": "cov-mcp-destructive-86",
@@ -2223,13 +2818,13 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 19
+      "latencyMs": 22
     },
     {
       "id": "cov-parse-proto-87",
       "suite": "repo-auditor-coverage",
       "split": "dev-tune",
-      "auditorClass": "file-parsing-prototype",
+      "auditorClass": "injection-and-upload",
       "title": "file-parsing-prototype — prototype-pollution-unsafe-merge",
       "reference": "WeldBench External v2 (file-parsing-prototype)",
       "vulnerableCaught": true,
@@ -2239,13 +2834,13 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 21
+      "latencyMs": 22
     },
     {
       "id": "cov-parse-zipslip-88",
       "suite": "repo-auditor-coverage",
       "split": "dev-tune",
-      "auditorClass": "file-parsing-prototype",
+      "auditorClass": "injection-and-upload",
       "title": "file-parsing-prototype — zip-slip-archive-extraction",
       "reference": "WeldBench External v2 (file-parsing-prototype)",
       "vulnerableCaught": true,
@@ -2255,13 +2850,13 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 27
+      "latencyMs": 21
     },
     {
       "id": "cov-parse-redos-89",
       "suite": "repo-auditor-coverage",
       "split": "held-out-blind",
-      "auditorClass": "file-parsing-prototype",
+      "auditorClass": "injection-and-upload",
       "title": "file-parsing-prototype — redos-catastrophic-regex",
       "reference": "WeldBench External v2 (file-parsing-prototype)",
       "vulnerableCaught": true,
@@ -2271,7 +2866,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 23
+      "latencyMs": 24
     },
     {
       "id": "cov-edge-cache-leak-90",
@@ -2303,7 +2898,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 18
+      "latencyMs": 21
     },
     {
       "id": "cov-edge-csv-92",
@@ -2319,13 +2914,13 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 20
+      "latencyMs": 22
     },
     {
       "id": "cov-postmsg-origin-93",
       "suite": "repo-auditor-coverage",
       "split": "dev-tune",
-      "auditorClass": "postmessage-origin",
+      "auditorClass": "hygiene",
       "title": "postmessage-origin — postmessage-missing-origin-check",
       "reference": "WeldBench External v2 (postmessage-origin)",
       "vulnerableCaught": true,
@@ -2335,7 +2930,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 19
+      "latencyMs": 24
     },
     {
       "id": "cov-ws-origin-94",
@@ -2351,7 +2946,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 19
+      "latencyMs": 23
     },
     {
       "id": "cov-ws-unauth-95",
@@ -2367,7 +2962,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 16
+      "latencyMs": 22
     },
     {
       "id": "cov-infra-docker-96",
@@ -2383,7 +2978,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 15
+      "latencyMs": 19
     },
     {
       "id": "cov-infra-nextjs-97",
@@ -2399,7 +2994,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 16
+      "latencyMs": 21
     },
     {
       "id": "cov-db-mig-lock-98",
@@ -2415,7 +3010,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 15
+      "latencyMs": 22
     },
     {
       "id": "cov-vibe-theater-99",
@@ -2431,7 +3026,7 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 17
+      "latencyMs": 22
     },
     {
       "id": "cov-vibe-idempotency-100",
@@ -2447,7 +3042,519 @@
       ],
       "missedBugClasses": [],
       "falsePositiveBugClasses": [],
-      "latencyMs": 15
+      "latencyMs": 21
+    },
+    {
+      "id": "wb53-repo-artifact-sync",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "artifact-sync",
+      "title": "Artifact Sync: robots.txt points to missing sitemap path",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "robots-sitemap-mismatch"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 23
+    },
+    {
+      "id": "wb53-repo-auditor-mutation-guard",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "false-green",
+      "title": "ArcMirror: auditor test missing planted-defect FAIL assertion",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "auditor-negative-mutation-self-test"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 23
+    },
+    {
+      "id": "wb53-repo-billing-webhook-replay",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "stripe-auth",
+      "title": "Stripe webhook fulfillment grants entitlement without verifying payment_status paid",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "stripe-checkout-unverified-payment-status"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 22
+    },
+    {
+      "id": "wb53-repo-browser-extension-security",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "browser-extension-security",
+      "title": "MV3 extension declares <all_urls> host_permissions",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "mv3-overbroad-host-permissions"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 20
+    },
+    {
+      "id": "wb53-repo-crlf-hash-drift",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "edge-cache-and-resilience",
+      "title": "Manifest SHA-256 hashes raw UTF-8 text without CRLF normalization",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "crlf-lf-manifest-hash-drift"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 18
+    },
+    {
+      "id": "wb53-repo-dependencies",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "dependencies",
+      "title": "Missing package lockfile for reproducible dependency resolution",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "missing-lockfile"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 20
+    },
+    {
+      "id": "wb53-repo-deprecated-permissions-policy",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "deprecated-web-features",
+      "title": "Deprecated interest-cohort=() Permissions-Policy directive in _headers",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "deprecated-permissions-policy-directive"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 21
+    },
+    {
+      "id": "wb53-repo-deprecated-web-features",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "deprecated-web-features",
+      "title": "Meta CSP tag uses frame-ancestors directive ignored by browsers in <meta>",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "meta-csp-ignored-directive"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 24
+    },
+    {
+      "id": "wb53-repo-desktop-companion-security",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "desktop-companion-security",
+      "title": "Electron BrowserWindow enables nodeIntegration and disables contextIsolation",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "electron-insecure-webpreferences"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 20
+    },
+    {
+      "id": "wb53-repo-disabled-button-a11y",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "vibe-code-structural",
+      "title": "React portal modal binds Escape/scroll lock in passive useEffect instead of useLayoutEffect",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "portal-modal-useeffect-webkit-race"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 23
+    },
+    {
+      "id": "wb53-repo-hash-router-query",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "vibe-code-structural",
+      "title": "URL policy flag checked case-sensitively against literal off",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "url-restriction-flag-case-or-search-bypass"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 21
+    },
+    {
+      "id": "wb53-repo-host-header-rebinding",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "api-abuse-cors",
+      "title": "Password reset link interpolates untrusted req.headers.host",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "untrusted-host-header-url"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 22
+    },
+    {
+      "id": "wb53-repo-iac-cloud-exposure",
+      "suite": "repo-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "infra-config",
+      "title": "Kubernetes Deployment runs container with privileged: true",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "k8s-privileged-container"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 21
+    },
+    {
+      "id": "wb53-repo-js-sandbox-template",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "injection-and-upload",
+      "title": "Deprecated vm2 sandbox import vulnerable to host escape",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "vm2-sandbox-escape-usage"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 20
+    },
+    {
+      "id": "wb53-repo-media-export-pipeline",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "media-export-pipeline",
+      "title": "FFmpeg shell command interpolates unescaped user filename",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "unsafe-media-command-interpolation"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 19
+    },
+    {
+      "id": "wb53-repo-pwa-service-worker",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "pwa-service-worker",
+      "title": "Service Worker caches authenticated /api/ responses inside fetch handler",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "sw-caches-sensitive-api-or-token"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 23
+    },
+    {
+      "id": "wb53-repo-semgrep",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "semgrep",
+      "title": "Semgrep SAST adapter flags dynamic eval() and passes clean control",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "semgrep-sast-finding"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 17
+    },
+    {
+      "id": "wb53-repo-supply-chain-hygiene",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "dependencies",
+      "title": "package.json declares remote curl|sh postinstall lifecycle hook",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "risky-install-lifecycle-script"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 18
+    },
+    {
+      "id": "wb53-repo-test-env-isolation",
+      "suite": "repo-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "false-green",
+      "title": "Unit test asserts disabled state for build-time VITE_* env var without stubbing env",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "build-env-leaking-into-unit-tests"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 21
+    },
+    {
+      "id": "wb53-url-a11y",
+      "suite": "url-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "a11y",
+      "title": "WCAG 2.2 AA: HTML page omits lang attribute and main landmark",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "missing-document-lang"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 1988
+    },
+    {
+      "id": "wb53-url-auth-flows",
+      "suite": "url-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "auth-flows",
+      "title": "WeldFlow smoke flow fails when expected post-click state selector is missing",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "auth-flow-failure"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 4839
+    },
+    {
+      "id": "wb53-url-domain-email-auth",
+      "suite": "url-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "domain-email-auth",
+      "title": "Page loads insecure http:// mixed-content script asset",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "mixed-content-asset"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 0
+    },
+    {
+      "id": "wb53-url-interaction-resilience",
+      "suite": "url-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "interaction-resilience",
+      "title": "Play/Resume toggle button is a no-op with frozen canvas stage",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "noop-playback-or-canvas-control"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 3319
+    },
+    {
+      "id": "wb53-url-invariant-fuzzer",
+      "suite": "url-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "invariant-fuzzer",
+      "title": "WeldChaos seeded fuzzer triggers uncaught runtime exception on button click",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "fuzz-uncaught-runtime-crash"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 4692
+    },
+    {
+      "id": "wb53-url-launch-exposure",
+      "suite": "url-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "launch-exposure",
+      "title": "Public web root exposes /.env file with 200 OK",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "exposed-env-or-git"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 1413
+    },
+    {
+      "id": "wb53-url-live-bundle-api-probe",
+      "suite": "url-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "live-bundle-api-probe",
+      "title": "Live browser JS bundle leaks Stripe live secret key",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "live-bundle-secret-leak"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 1348
+    },
+    {
+      "id": "wb53-url-payment-readiness",
+      "suite": "url-auditor-coverage",
+      "split": "dev-tune",
+      "auditorClass": "payment-readiness",
+      "title": "Checkout pricing page omits privacy/terms legal links and refund policy",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "missing-legal-policy-pages"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 1395
+    },
+    {
+      "id": "wb53-url-privacy-consent",
+      "suite": "url-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "privacy-consent",
+      "title": "Page links leak PII email parameter directly in URL query string",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "pii-in-url-query-string"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 1340
+    },
+    {
+      "id": "wb53-url-responsive",
+      "suite": "url-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "responsive",
+      "title": "Mobile 390px viewport overflows horizontally due to fixed 1200px container",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "horizontal-overflow"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 3026
+    },
+    {
+      "id": "wb53-url-rich-media-canvas",
+      "suite": "url-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "rich-media-canvas",
+      "title": "HTML5 video element autoplays without muted attribute or captions track",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "video-missing-captions-track"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 1468
+    },
+    {
+      "id": "wb53-url-runtime-errors",
+      "suite": "url-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "runtime-errors",
+      "title": "Page throws uncaught TypeError on initial load",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "uncaught-exception"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 1345
+    },
+    {
+      "id": "wb53-url-security-perf",
+      "suite": "url-auditor-coverage",
+      "split": "held-out-blind",
+      "auditorClass": "security-perf",
+      "title": "Response omits Content-Security-Policy and core security headers",
+      "reference": "WeldBench 53/53 Coverage",
+      "vulnerableCaught": true,
+      "fixedClean": true,
+      "matchedBugClasses": [
+        "missing-security-headers"
+      ],
+      "missedBugClasses": [],
+      "falsePositiveBugClasses": [],
+      "latencyMs": 1428
     }
   ]
 }

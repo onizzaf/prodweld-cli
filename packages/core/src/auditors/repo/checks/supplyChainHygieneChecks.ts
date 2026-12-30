@@ -1,4 +1,4 @@
-import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
+import type { AuditFinding, ProdWeldRepoAuditor } from '../../../types.js';
 
 const RISKY_SCRIPT_KEYS = ['preinstall', 'install', 'postinstall', 'prepublish'] as const;
 const RISKY_SCRIPT_CMD_RE =
@@ -349,84 +349,88 @@ export async function checkHallucinatedDependenciesOnline(
   return { findings, checksEvaluated };
 }
 
-export const auditor: ProdWeldRepoAuditor = {
-  id: 'supply-chain-hygiene',
-  scope: 'repo',
-  tier: 'push',
-  displayName: 'ArcLink — Supply-Chain Lifecycle & Hallucinated Package Auditor',
-  description: 'Detects risky npm install lifecycle hooks, unpinned git/URL dependencies, and (with --online) AI-hallucinated non-existent npm packages.',
-  bugClasses: [
-    'risky-install-lifecycle-script',
-    'unpinned-git-or-url-dependency',
-    'hallucinated-dependency-package'
-  ],
-  async run(ctx) {
-    const findings: AuditFinding[] = [];
-    let checksEvaluated = 0;
+export function createSupplyChainHygieneChecks(opts?: SupplyChainCheckOptions): ProdWeldRepoAuditor {
+  return {
+    id: 'supply-chain-hygiene',
+    scope: 'repo',
+    tier: 'push',
+    displayName: 'ArcLink — Supply-Chain Lifecycle & Hallucinated Package Auditor',
+    description: 'Detects risky npm install lifecycle hooks, unpinned git/URL dependencies, and (with --online) AI-hallucinated non-existent npm packages.',
+    bugClasses: [
+      'risky-install-lifecycle-script',
+      'unpinned-git-or-url-dependency',
+      'hallucinated-dependency-package'
+    ],
+    async run(ctx) {
+      const findings: AuditFinding[] = [];
+      let checksEvaluated = 0;
 
-    const pkgFiles = ctx.files.filter((f) => {
-      const base = f.relPath.split('/').pop()?.toLowerCase();
-      return base === 'package.json';
-    });
-    const lockFiles = ctx.files.filter((f) => {
-      const base = f.relPath.split('/').pop()?.toLowerCase();
-      return base === 'package-lock.json';
-    });
-    const pythonDepFiles = ctx.files.filter((f) => {
-      const base = f.relPath.split('/').pop()?.toLowerCase() ?? '';
-      return base === 'pyproject.toml' || /^requirements(?:[-_.][^/]*)?\.txt$/i.test(base);
-    });
+      const pkgFiles = ctx.files.filter((f) => {
+        const base = f.relPath.split('/').pop()?.toLowerCase();
+        return base === 'package.json';
+      });
+      const lockFiles = ctx.files.filter((f) => {
+        const base = f.relPath.split('/').pop()?.toLowerCase();
+        return base === 'package-lock.json';
+      });
+      const pythonDepFiles = ctx.files.filter((f) => {
+        const base = f.relPath.split('/').pop()?.toLowerCase() ?? '';
+        return base === 'pyproject.toml' || /^requirements(?:[-_.][^/]*)?\.txt$/i.test(base);
+      });
 
-    if (pkgFiles.length === 0 && lockFiles.length === 0 && pythonDepFiles.length === 0) {
-      return {
-        status: 'SKIP_WITH_REASON',
-        checksEvaluated: 0,
-        skipReason: 'No package.json, package-lock.json, or Python dependency manifests found in repository.',
-        findings: []
-      };
-    }
-
-    for (const file of pkgFiles) {
-      const pkg = parsePackageJson(file.readText());
-      if (!pkg) continue;
-      checksEvaluated++;
-
-      const offline = checkPackageJsonSupplyChainOffline(file.relPath, pkg);
-      findings.push(...offline.findings);
-      checksEvaluated += offline.checksEvaluated;
-
-      if (ctx.online) {
-        const online = await checkHallucinatedDependenciesOnline(file.relPath, pkg);
-        findings.push(...online.findings);
-        checksEvaluated += online.checksEvaluated;
+      if (pkgFiles.length === 0 && lockFiles.length === 0 && pythonDepFiles.length === 0) {
+        return {
+          status: 'SKIP_WITH_REASON',
+          checksEvaluated: 0,
+          skipReason: 'No package.json, package-lock.json, or Python dependency manifests found in repository.',
+          findings: []
+        };
       }
-    }
 
-    for (const lockFile of lockFiles) {
-      const text = lockFile.readText();
-      if (!text) continue;
-      checksEvaluated++;
-      const lockRes = checkLockfileTransitiveInstallScripts(lockFile.relPath, text);
-      findings.push(...lockRes.findings);
-      checksEvaluated += lockRes.checksEvaluated;
-    }
+      for (const file of pkgFiles) {
+        const pkg = parsePackageJson(file.readText());
+        if (!pkg) continue;
+        checksEvaluated++;
 
-    if (ctx.online) {
-      for (const pyFile of pythonDepFiles) {
-        const text = pyFile.readText();
+        const offline = checkPackageJsonSupplyChainOffline(file.relPath, pkg);
+        findings.push(...offline.findings);
+        checksEvaluated += offline.checksEvaluated;
+
+        if (ctx.online) {
+          const online = await checkHallucinatedDependenciesOnline(file.relPath, pkg, opts);
+          findings.push(...online.findings);
+          checksEvaluated += online.checksEvaluated;
+        }
+      }
+
+      for (const lockFile of lockFiles) {
+        const text = lockFile.readText();
         if (!text) continue;
         checksEvaluated++;
-        const pyRes = await checkHallucinatedPypiDependenciesOnline(pyFile.relPath, text);
-        findings.push(...pyRes.findings);
-        checksEvaluated += pyRes.checksEvaluated;
+        const lockRes = checkLockfileTransitiveInstallScripts(lockFile.relPath, text);
+        findings.push(...lockRes.findings);
+        checksEvaluated += lockRes.checksEvaluated;
       }
-    }
 
-    const hasFail = findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
-    return {
-      status: hasFail ? 'FAIL' : 'PASS',
-      checksEvaluated: Math.max(checksEvaluated, 1),
-      findings
-    };
-  }
-};
+      if (ctx.online) {
+        for (const pyFile of pythonDepFiles) {
+          const text = pyFile.readText();
+          if (!text) continue;
+          checksEvaluated++;
+          const pyRes = await checkHallucinatedPypiDependenciesOnline(pyFile.relPath, text, opts);
+          findings.push(...pyRes.findings);
+          checksEvaluated += pyRes.checksEvaluated;
+        }
+      }
+
+      const hasFail = findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
+      return {
+        status: hasFail ? 'FAIL' : 'PASS',
+        checksEvaluated: Math.max(checksEvaluated, 1),
+        findings
+      };
+    }
+  };
+}
+
+export const supplyChainHygieneChecks: ProdWeldRepoAuditor = createSupplyChainHygieneChecks();

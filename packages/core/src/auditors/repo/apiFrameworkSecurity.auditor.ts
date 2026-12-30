@@ -1,7 +1,9 @@
 import { findTaintedSinkCalls } from '../../analysis/astHelper.js';
 import { getImportedSanitizersForFile } from '../../runner/appContextGraph.js';
 import type { ArcContextGraphV2, AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
-import { stripJsCommentsPreserveLines } from './lexingHelpers.js';
+import { graphqlTrpcSecurityChecks } from './checks/graphqlTrpcSecurityChecks.js';
+import { getStrippedCode } from './lexingHelpers.js';
+import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
 
 const AUDITOR_ID = 'api-framework-security';
 const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
@@ -165,9 +167,10 @@ export const auditor: ProdWeldRepoAuditor = {
     'unprotected-trpc-or-cron-endpoint',
     'api-middleware-html-error-leak',
     'api-html-404-fallback',
-    'middleware-matcher-bypass'
+    'middleware-matcher-bypass',
+    ...graphqlTrpcSecurityChecks.bugClasses
   ],
-  run(ctx) {
+  async run(ctx) {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
@@ -211,19 +214,24 @@ export const auditor: ProdWeldRepoAuditor = {
         if (SKIP_PATH_RE.test(normPath) || !CODE_EXT_RE.test(normPath)) continue;
         const rawText = file.readText();
         if (!rawText) continue;
-        const text = stripJsCommentsPreserveLines(rawText);
+        const text = getStrippedCode(file);
 
         if (NEXT_MIDDLEWARE_OR_PROXY_FILE_RE.test(normPath) && MW_AUTH_SIGNAL_RE.test(text)) {
           const matchers = extractNextConfigMatchers(text);
-          const nextIdx = text.search(/\bNextResponse\.next\s*\(\s*\)/);
           const authIdx = text.search(MW_AUTH_SIGNAL_RE);
-          const earlyNext =
-            nextIdx >= 0 &&
-            authIdx >= 0 &&
-            nextIdx < authIdx &&
-            !/\bif\s*\([^)]*\)\s*(?:\{\s*)?return\s+NextResponse\.next/.test(
-              text.slice(Math.max(0, nextIdx - 120), nextIdx + 40)
-            );
+          let earlyNext = false;
+          if (authIdx >= 0) {
+            const nextReturnRe = /\breturn\s+NextResponse\.next\s*\(/g;
+            let nr: RegExpExecArray | null;
+            while ((nr = nextReturnRe.exec(text)) !== null) {
+              if (nr.index >= authIdx) break;
+              const prefixWindow = text.slice(Math.max(0, nr.index - 140), nr.index);
+              if (!/\bif\s*\([^)]*\)\s*(?:\{\s*)?$/.test(prefixWindow.trimEnd())) {
+                earlyNext = true;
+                break;
+              }
+            }
+          }
           nextMiddlewares.push({ filePath: normPath, matchers, earlyNext });
         }
 
@@ -418,11 +426,12 @@ export const auditor: ProdWeldRepoAuditor = {
         }
 
         if (cmdHit) {
+          const isLocalDevScript = /^scripts\//i.test(normPath) && !UNTRUSTED_INPUT_RE.test(text);
           findings.push({
             id: `command-injection-shell-exec-${normPath}`,
             auditorId: AUDITOR_ID,
             bugClass: 'command-injection-shell-exec',
-            severity: 'P0',
+            severity: isLocalDevScript ? 'P1' : 'P0',
             title: `Potential shell command injection in ${normPath}`,
             detail:
               'Passing interpolated/concatenated strings to exec()/execSync() or enabling shell: true in spawn()/spawnSync() exposes remote code execution if input reaches the shell.',
@@ -626,10 +635,26 @@ export const auditor: ProdWeldRepoAuditor = {
     }
 
     const hasFail = findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
-    return {
-      status: hasFail ? 'FAIL' : 'PASS',
+    const hostOut = {
+      status: (hasFail ? 'FAIL' : 'PASS') as 'FAIL' | 'PASS',
       checksEvaluated: Math.max(checksEvaluated, 1),
       findings
     };
+    const gqlOut = await graphqlTrpcSecurityChecks.run(ctx);
+    return mergeRepoAuditorOutputs(AUDITOR_ID, [
+      {
+        output: hostOut,
+        bugClasses: [
+          'command-injection-shell-exec',
+          'path-traversal-fs-sink',
+          'graphql-introspection-or-depth-unbounded',
+          'unprotected-trpc-or-cron-endpoint',
+          'api-middleware-html-error-leak',
+          'api-html-404-fallback',
+          'middleware-matcher-bypass'
+        ]
+      },
+      { output: gqlOut, bugClasses: graphqlTrpcSecurityChecks.bugClasses }
+    ]);
   }
 };

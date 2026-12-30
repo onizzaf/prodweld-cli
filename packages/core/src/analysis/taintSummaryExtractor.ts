@@ -1,4 +1,4 @@
-import { parseSourceFile, resolveImportedSymbols } from './astHelper.js';
+import { parseSourceFile, resolveImportedSymbolsFromParsed, walkAst } from './astHelper.js';
 import type {
   ArcContextGraphV2,
   FileTaintSummary,
@@ -218,20 +218,27 @@ function resolveRelativeTarget(fromFile: string, specifier: string): string | un
 export function extractFileTaintSummary(
   filePath: string,
   code: string,
-  appContext?: Partial<ArcContextGraphV2>
+  appContext?: Partial<ArcContextGraphV2>,
+  preindexedSymbolEdgeMap?: ReadonlyMap<string, string>
 ): FileTaintSummary {
   const normPath = filePath.replace(/\\/g, '/');
   const parsed = parseSourceFile(normPath, code);
   if (!parsed) return { filePath: normPath, functions: [] };
   const { ts, sourceFile } = parsed;
-  const imports = resolveImportedSymbols(code, normPath);
+  const imports = resolveImportedSymbolsFromParsed(parsed);
   const isUseServerFile = USE_SERVER_RE.test(code);
 
-  const symbolEdgeMap = new Map<string, string>();
-  for (const edge of appContext?.symbolEdges ?? []) {
-    if (edge.fromFile === normPath && edge.targetFile) {
-      symbolEdgeMap.set(edge.localName, edge.targetFile);
+  let symbolEdgeMap: ReadonlyMap<string, string>;
+  if (preindexedSymbolEdgeMap) {
+    symbolEdgeMap = preindexedSymbolEdgeMap;
+  } else {
+    const built = new Map<string, string>();
+    for (const edge of appContext?.symbolEdges ?? []) {
+      if (edge.fromFile === normPath && edge.targetFile) {
+        built.set(edge.localName, edge.targetFile);
+      }
     }
+    symbolEdgeMap = built;
   }
 
   const functions: FileTaintSummary['functions'] = [];
@@ -259,8 +266,16 @@ export function extractFileTaintSummary(
     const sourcesRead: FileTaintSummary['functions'][number]['sourcesRead'] = [];
     const varOrigins = new Map<
       string,
-      { origin: 'source' | 'param'; sourceKind?: TaintSourceKind; paramIdx?: number; barriers: SanitizerTag[] }
+      { origin: 'source' | 'param'; sourceKind?: TaintSourceKind; paramIdx?: number; barriers: SanitizerTag[]; refRe: RegExp }
     >();
+    const setVarOrigin = (
+      varName: string,
+      entry: { origin: 'source' | 'param'; sourceKind?: TaintSourceKind; paramIdx?: number; barriers: SanitizerTag[] }
+    ): void => {
+      const existing = varOrigins.get(varName);
+      const refRe = existing?.refRe ?? new RegExp(`\\b${varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+      varOrigins.set(varName, { ...entry, refRe });
+    };
 
     const parentCallText =
       fnNode.parent && ts.isCallExpression(fnNode.parent)
@@ -282,32 +297,32 @@ export function extractFileTaintSummary(
       for (const [pName, pIdx] of paramIndexByName.entries()) {
         if (!/^(?:req|request|ctx|context)$/i.test(pName)) {
           sourcesRead.push({ sourceKind: 'server-action-arg', varName: pName, line });
-          varOrigins.set(pName, {
+          setVarOrigin(pName, {
             origin: 'source',
             sourceKind: 'server-action-arg',
             barriers: []
           });
         } else {
-          varOrigins.set(pName, { origin: 'param', paramIdx: pIdx, barriers: [] });
+          setVarOrigin(pName, { origin: 'param', paramIdx: pIdx, barriers: [] });
         }
       }
     } else {
       for (const [pName, pIdx] of paramIndexByName.entries()) {
         if (isTrpcResolver && pName === 'input') {
-          varOrigins.set(pName, { origin: 'source', sourceKind: 'trpc-input', barriers: [] });
+          setVarOrigin(pName, { origin: 'source', sourceKind: 'trpc-input', barriers: [] });
         } else if (isGraphqlResolver && pName === 'args') {
-          varOrigins.set(pName, { origin: 'source', sourceKind: 'graphql-arg', barriers: [] });
+          setVarOrigin(pName, { origin: 'source', sourceKind: 'graphql-arg', barriers: [] });
         } else {
-          varOrigins.set(pName, { origin: 'param', paramIdx: pIdx, barriers: [] });
+          setVarOrigin(pName, { origin: 'param', paramIdx: pIdx, barriers: [] });
         }
       }
     }
 
     // Collect local variable declarations inside function body (do not descend into nested functions)
     const decls: Array<{ name: string; initText: string; line: number }> = [];
-    const collectDecls = (node: any): void => {
+    walkAst(ts, fnNode.body, (node) => {
       if (node !== fnNode.body && (ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node))) {
-        return;
+        return false;
       }
       if (ts.isVariableDeclaration(node) && node.initializer) {
         const initText = node.initializer.getText(sourceFile);
@@ -322,9 +337,7 @@ export function extractFileTaintSummary(
           }
         }
       }
-      ts.forEachChild(node, collectDecls);
-    };
-    collectDecls(fnNode.body);
+    });
 
     // Pass 1: direct sources
     for (const d of decls) {
@@ -332,7 +345,7 @@ export function extractFileTaintSummary(
       const barriers = detectVerifiedBarriersInText(d.initText);
       if (sk) {
         sourcesRead.push({ sourceKind: sk, varName: d.name, line: d.line });
-        varOrigins.set(d.name, { origin: 'source', sourceKind: sk, barriers });
+        setVarOrigin(d.name, { origin: 'source', sourceKind: sk, barriers });
       }
     }
 
@@ -341,11 +354,12 @@ export function extractFileTaintSummary(
       for (const d of decls) {
         if (varOrigins.has(d.name)) continue;
         const exprBarriers = detectVerifiedBarriersInText(d.initText);
-        for (const [knownVar, info] of varOrigins.entries()) {
-          const refRe = new RegExp(`\\b${knownVar.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
-          if (refRe.test(d.initText)) {
-            varOrigins.set(d.name, {
-              ...info,
+        for (const [, info] of varOrigins.entries()) {
+          if (info.refRe.test(d.initText)) {
+            setVarOrigin(d.name, {
+              origin: info.origin,
+              ...(info.sourceKind !== undefined ? { sourceKind: info.sourceKind } : {}),
+              ...(info.paramIdx !== undefined ? { paramIdx: info.paramIdx } : {}),
               barriers: [...new Set([...info.barriers, ...exprBarriers])]
             });
             break;
@@ -362,11 +376,12 @@ export function extractFileTaintSummary(
       if (directSource) {
         return { origin: 'source', sourceKind: directSource, barriers: inlineBarriers };
       }
-      for (const [vName, info] of varOrigins.entries()) {
-        const refRe = new RegExp(`\\b${vName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
-        if (refRe.test(exprText)) {
+      for (const [, info] of varOrigins.entries()) {
+        if (info.refRe.test(exprText)) {
           return {
-            ...info,
+            origin: info.origin,
+            ...(info.sourceKind !== undefined ? { sourceKind: info.sourceKind } : {}),
+            ...(info.paramIdx !== undefined ? { paramIdx: info.paramIdx } : {}),
             barriers: [...new Set([...info.barriers, ...inlineBarriers])]
           };
         }
@@ -379,9 +394,9 @@ export function extractFileTaintSummary(
     const paramsToSink: FileTaintSummary['functions'][number]['paramsToSink'] = [];
     const callsToLocalOrImported: FileTaintSummary['functions'][number]['callsToLocalOrImported'] = [];
 
-    const visitBody = (node: any): void => {
+    walkAst(ts, fnNode.body, (node) => {
       if (node !== fnNode.body && (ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node))) {
-        return;
+        return false;
       }
 
       if (ts.isReturnStatement(node) && node.expression) {
@@ -441,46 +456,53 @@ export function extractFileTaintSummary(
             }
           }
         } else {
-          // Record call to local or imported helper function
+          // Record call to local or repo-imported helper function (skip external package imports)
           const baseIdent = ts.isIdentifier(node.expression) ? node.expression.text : undefined;
           if (baseIdent) {
             const sym = imports.get(baseIdent);
-            const calleeFile =
-              symbolEdgeMap.get(baseIdent) ??
-              (sym ? resolveRelativeTarget(normPath, sym.moduleSpecifier) : normPath);
-            const calleeFn = sym && sym.importedName !== '*' && sym.importedName !== 'default'
-              ? sym.importedName
-              : baseIdent;
+            const resolvedSymbolEdge = symbolEdgeMap.get(baseIdent);
+            const isExternalPackageImport =
+              Boolean(sym) &&
+              !resolvedSymbolEdge &&
+              !sym!.moduleSpecifier.startsWith('.') &&
+              !/^(?:@\/|~\/|#\/)/.test(sym!.moduleSpecifier);
+            if (!isExternalPackageImport) {
+              const calleeFile =
+                resolvedSymbolEdge ??
+                (sym
+                  ? resolveRelativeTarget(normPath, sym.moduleSpecifier) ??
+                    sym.moduleSpecifier.replace(/^(?:@\/|~\/|#\/)/, '')
+                  : normPath);
+              const calleeFn = sym && sym.importedName !== '*' && sym.importedName !== 'default'
+                ? sym.importedName
+                : baseIdent;
 
-            const argParamOrigins: FileTaintSummary['functions'][number]['callsToLocalOrImported'][number]['argParamOrigins'] = [];
-            for (let argIdx = 0; argIdx < args.length; argIdx++) {
-              const argText = args[argIdx]!.getText(sourceFile);
-              const orig = resolveExprOrigin(argText);
-              if (orig) {
-                argParamOrigins.push({
-                  argIdx,
-                  origin: orig.origin,
-                  ...(orig.sourceKind ? { sourceKind: orig.sourceKind } : {}),
-                  ...(orig.paramIdx !== undefined ? { paramIdx: orig.paramIdx } : {}),
-                  barriers: orig.barriers
+              const argParamOrigins: FileTaintSummary['functions'][number]['callsToLocalOrImported'][number]['argParamOrigins'] = [];
+              for (let argIdx = 0; argIdx < args.length; argIdx++) {
+                const argText = args[argIdx]!.getText(sourceFile);
+                const orig = resolveExprOrigin(argText);
+                if (orig) {
+                  argParamOrigins.push({
+                    argIdx,
+                    origin: orig.origin,
+                    ...(orig.sourceKind ? { sourceKind: orig.sourceKind } : {}),
+                    ...(orig.paramIdx !== undefined ? { paramIdx: orig.paramIdx } : {}),
+                    barriers: orig.barriers
+                  });
+                }
+              }
+              if (argParamOrigins.length > 0) {
+                callsToLocalOrImported.push({
+                  ...(calleeFile ? { calleeFile } : {}),
+                  calleeFn,
+                  argParamOrigins
                 });
               }
-            }
-            if (argParamOrigins.length > 0) {
-              callsToLocalOrImported.push({
-                ...(calleeFile ? { calleeFile } : {}),
-                calleeFn,
-                argParamOrigins
-              });
             }
           }
         }
       }
-
-      ts.forEachChild(node, visitBody);
-    };
-
-    visitBody(fnNode.body);
+    });
 
     functions.push({
       fnName,
@@ -494,7 +516,7 @@ export function extractFileTaintSummary(
     });
   };
 
-  const visit = (node: any): void => {
+  walkAst(ts, sourceFile, (node) => {
     if (ts.isFunctionDeclaration(node) && node.body) {
       const fnName = node.name?.text ?? 'default';
       const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
@@ -511,9 +533,7 @@ export function extractFileTaintSummary(
       const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
       analyzeFunction(node.name.text, node, line);
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  });
 
   return { filePath: normPath, functions };
 }
@@ -522,13 +542,30 @@ export function extractTaintSummaries(
   files: readonly RepoFileEntry[],
   appContext?: Partial<ArcContextGraphV2>
 ): Record<string, FileTaintSummary> {
+  const symbolEdgesByFile = new Map<string, Map<string, string>>();
+  for (const edge of appContext?.symbolEdges ?? []) {
+    if (!edge.targetFile) continue;
+    let fileMap = symbolEdgesByFile.get(edge.fromFile);
+    if (!fileMap) {
+      fileMap = new Map();
+      symbolEdgesByFile.set(edge.fromFile, fileMap);
+    }
+    fileMap.set(edge.localName, edge.targetFile);
+  }
+  const emptyEdgeMap: ReadonlyMap<string, string> = new Map();
+
   const summaries: Record<string, FileTaintSummary> = {};
   for (const file of files) {
     const normPath = file.relPath.replace(/\\/g, '/');
     if (SKIP_PATH_RE.test(normPath) || !CODE_EXT_RE.test(normPath)) continue;
     const text = file.readText();
     if (!text) continue;
-    const summary = extractFileTaintSummary(normPath, text, appContext);
+    const summary = extractFileTaintSummary(
+      normPath,
+      text,
+      appContext,
+      symbolEdgesByFile.get(normPath) ?? emptyEdgeMap
+    );
     if (summary.functions.length > 0) {
       summaries[normPath] = summary;
     }

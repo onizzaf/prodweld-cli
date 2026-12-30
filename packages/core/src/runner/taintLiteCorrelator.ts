@@ -164,29 +164,19 @@ export function correlateTaintLiteChains(
     return findingsByFile.get(filePath);
   };
 
-  let functionsByName: Map<string, Array<{ filePath: string; fn: FnSummary }>> | null = null;
-  const getFunctionsByName = (): Map<string, Array<{ filePath: string; fn: FnSummary }>> => {
-    if (!functionsByName) {
-      functionsByName = new Map();
-      for (const fPath in summaries) {
-        const summary = summaries[fPath];
-        if (!summary) continue;
-        const fns = summary.functions;
-        for (let i = 0; i < fns.length; i++) {
-          const fn = fns[i]!;
-          if (fn.paramsToSink.length === 0 && fn.callsToLocalOrImported.length === 0) continue;
-          let bucket = functionsByName.get(fn.fnName);
-          if (!bucket) {
-            bucket = [];
-            functionsByName.set(fn.fnName, bucket);
-          }
-          if (bucket.length < 4) {
-            bucket.push({ filePath: fPath, fn });
-          }
-        }
-      }
+  const resolveTargetFileKey = (rawCalleeFile: string): string | null => {
+    if (summaries[rawCalleeFile]) return rawCalleeFile;
+    const stripped = rawCalleeFile.replace(/\.(?:ts|tsx|js|jsx|mjs|cjs)$/i, '');
+    for (const ext of ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '/index.ts', '/index.tsx', '/index.js']) {
+      const cand = `${stripped}${ext}`;
+      if (summaries[cand]) return cand;
     }
-    return functionsByName;
+    const srcPrefixed = `src/${stripped}`;
+    for (const ext of ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '/index.ts', '/index.tsx', '/index.js']) {
+      const cand = `${srcPrefixed}${ext}`;
+      if (summaries[cand]) return cand;
+    }
+    return null;
   };
 
   const pushChain = (params: {
@@ -346,27 +336,18 @@ export function correlateTaintLiteChains(
       });
     };
 
-    if (calleeFile) {
-      const targetSummary = summaries[calleeFile];
-      if (targetSummary) {
-        let matched = false;
-        const fns = targetSummary.functions;
-        for (let i = 0; i < fns.length; i++) {
-          const fn = fns[i]!;
-          if (fn.fnName === calleeFn) {
-            matched = true;
-            pushTarget(calleeFile, fn);
-          }
-        }
-        if (matched) return;
-      }
-    }
+    if (!calleeFile) return;
+    const resolvedFile = resolveTargetFileKey(calleeFile);
+    if (!resolvedFile) return;
+    const targetSummary = summaries[resolvedFile];
+    if (!targetSummary) return;
 
-    const fallbackMatches = getFunctionsByName().get(calleeFn);
-    if (!fallbackMatches) return;
-    for (let i = 0; i < fallbackMatches.length; i++) {
-      const match = fallbackMatches[i]!;
-      pushTarget(match.filePath, match.fn);
+    const fns = targetSummary.functions;
+    for (let i = 0; i < fns.length; i++) {
+      const fn = fns[i]!;
+      if (fn.fnName === calleeFn) {
+        pushTarget(resolvedFile, fn);
+      }
     }
   };
 
@@ -393,28 +374,22 @@ export function correlateTaintLiteChains(
         totalCallEdges++;
         const call = entryCalls[ci]!;
 
-        let sourceArg: (typeof call.argParamOrigins)[number] | undefined;
         for (let ai = 0; ai < call.argParamOrigins.length; ai++) {
           const a = call.argParamOrigins[ai]!;
-          if (a.origin === 'source' && a.sourceKind) {
-            sourceArg = a;
-            break;
-          }
+          if (a.origin !== 'source' || !a.sourceKind) continue;
+          enqueueTargets(
+            call.calleeFn,
+            call.calleeFile,
+            a.argIdx,
+            a.barriers,
+            a.sourceKind,
+            entryFile,
+            entryFn.fnName,
+            EMPTY_BARRIERS,
+            1,
+            null
+          );
         }
-        if (!sourceArg || !sourceArg.sourceKind) continue;
-
-        enqueueTargets(
-          call.calleeFn,
-          call.calleeFile,
-          sourceArg.argIdx,
-          sourceArg.barriers,
-          sourceArg.sourceKind,
-          entryFile,
-          entryFn.fnName,
-          EMPTY_BARRIERS,
-          1,
-          null
-        );
       }
 
       let qIdx = 0;
@@ -453,28 +428,22 @@ export function correlateTaintLiteChains(
           totalCallEdges++;
           const nextCall = nextCalls[ci]!;
 
-          let forwarded: (typeof nextCall.argParamOrigins)[number] | undefined;
           for (let ai = 0; ai < nextCall.argParamOrigins.length; ai++) {
             const a = nextCall.argParamOrigins[ai]!;
-            if (a.origin === 'param' && a.paramIdx === cur.paramIdx) {
-              forwarded = a;
-              break;
-            }
+            if (a.origin !== 'param' || a.paramIdx !== cur.paramIdx) continue;
+            enqueueTargets(
+              nextCall.calleeFn,
+              nextCall.calleeFile,
+              a.argIdx,
+              a.barriers,
+              cur.sourceKind,
+              cur.entryFile,
+              cur.entryFn,
+              cur.barriers,
+              cur.hops + 1,
+              cur.hopFiles
+            );
           }
-          if (!forwarded) continue;
-
-          enqueueTargets(
-            nextCall.calleeFn,
-            nextCall.calleeFile,
-            forwarded.argIdx,
-            forwarded.barriers,
-            cur.sourceKind,
-            cur.entryFile,
-            cur.entryFn,
-            cur.barriers,
-            cur.hops + 1,
-            cur.hopFiles
-          );
         }
       }
     }

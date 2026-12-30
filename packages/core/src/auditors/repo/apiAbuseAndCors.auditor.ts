@@ -1,4 +1,7 @@
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
+import { hostHeaderRebindingChecks } from './checks/hostHeaderRebindingChecks.js';
+import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
+import { getStrippedCode } from './lexingHelpers.js';
 import { isBrowserClientFile } from './sharedClientPath.js';
 
 const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/;
@@ -23,11 +26,27 @@ const CORS_WILDCARD_RE = /Access-Control-Allow-Origin['"]?\s*[:=,]\s*['"]\*['"]|
 const CORS_CREDS_RE = /Access-Control-Allow-Credentials['"]?\s*[:=,]\s*['"]true['"]|\bcredentials\s*:\s*true/i;
 const LLM_HOST_RE = /\b(?:api\.openai\.com|api\.anthropic\.com|generativelanguage\.googleapis\.com|openrouter\.ai)\b/i;
 const DANGEROUS_ALLOW_BROWSER_RE = /\bdangerouslyAllowBrowser\s*:\s*true\b/;
-const SENSITIVE_ROUTE_RE = /\b(?:openai|anthropic|gemini|openrouter|login|signup|register|resetPassword|forgotPassword)\b/i;
+const SENSITIVE_ROUTE_RE =
+  /\b(?:openai|anthropic|gemini|openrouter|GoogleGenAI|GoogleGenerativeAI|generateContent|chat\.completions\.create|messages\.create|login|signup|register|resetPassword|forgotPassword)\b/i;
+const CONSOLE_LOG_CALL_RE = /\bconsole\.(?:log|info|warn|error|debug)\s*\([^)\n]*\)/g;
+const PROSE_MSG_PROP_RE = /\b(?:message|error|detail|description)\s*:\s*(['"`])(?:\\.|(?!\1)[^\\])*\1/gi;
+const REDIRECT_TO_LOGIN_RE =
+  /\b(?:redirect|router\.push|router\.replace|NextResponse\.redirect)\s*\([^)\n]*['"`][^'"`]*\/(?:login|signin|sign_in|signup|sign_up|register)\b[^'"`]*['"`]/gi;
+const REGEX_LOGIN_PATH_RE = /\/[^/\n]*\\\/(?:login|signin|signup|register)\b[^/\n]*\/[gimsuy]*/gi;
+const TS_ACTION_UNION_RE = /\baction\s*:\s*['"](?:signup|login|register)['"](?:\s*\|\s*['"][^'"]+['"])*/gi;
+const NON_HTTP_SERVER_HELPER_RE =
+  /(?:^|\/)(?:client\/routes|emails?|mailers?)\/|(?:^|\/)[^/]*rate[-_]?limit[^/]*\.[a-z]+$|(?:^|\/)sitemap\.xml\/\+server\.[a-z]+$/i;
+const OUTBOUND_BASIC_AUTH_LOGIN_PROP_RE =
+  /\b(?:config|cfg|opts|options|creds|credentials|basicAuth|authConfig)\s*\.\s*login\b|\b(?:config|cfg|opts|options|creds|credentials|basicAuth|authConfig)\s*=\s*\{\s*login\s*:[^}\n]*|\{\s*login\s*:\s*(?:config|cfg|opts|options|creds|credentials|basicAuth|authConfig|process\.env)\b[^}\n]*/gi;
 const RATE_LIMIT_RE = /\b(?:ratelimit|rateLimit|rate_limit|rate-limit|throttle|upstash|limiter|Ratelimit)\b/;
 const DESTRUCTIVE_DB_RE = /\.(?:delete|update)\s*\(|DELETE\s+FROM\b|\bUPDATE\s+[a-zA-Z0-9_."]+\s+SET\b/i;
 const PARAM_ID_RE = /\b(?:req\.params\.id|params\.id|req\.body\.id|body\.id)\b/;
 const OWNER_SCOPE_RE = /\b(?:userId|ownerId|user_id|owner_id|session|auth\.uid|req\.user|actorId|tenantId)\b/;
+const CALLER_MUTATION_ID_RE =
+  /\bsearchParams\.get\s*\(\s*['"](?:userId|user_id|accountId|subscriptionId|id)['"]\s*\)|\b(?:const|let|var)\s*\{[^}]*\b(?:userId|user_id|accountId|subscriptionId|customerId)\b[^}]*\}\s*=\s*(?:await\s+(?:req|request)\.json\s*\(|(?:req|request)\.(?:body|params|query)\b)/;
+const ROUTE_AUTH_PRESENT_RE =
+  /\b(?:getUser|getSession|getServerSession|currentUser|requireAuth|requireSession|requireAdmin|verifySession|verifyJwt|verifyToken|auth\.protect|auth\.api\.getSession|authenticateRequest|constructEvent(?:Async)?|withAuth|verifyWebhook|CRON_SECRET)\b|\b(?:req|request)\.headers\.get\s*\(\s*['"](?:authorization|x-api-key|stripe-signature)['"]|\breq\.user\b|\bctx\.session\b|\bctx\.user\b/i;
+const WEBHOOK_OR_CRON_ROUTE_RE = /(?:^|\/)(?:webhooks?|cron|stripe\/webhook)\b/i;
 const RATE_LIMITER_FULL_SCAN_RE =
   /for\s*\([^)]*\bof\s+[^)]*(?:\.entries\(\)|buckets|store|map|cache)\b|\b(?:buckets|store|map|cache)\.forEach\s*\(|\bprune\s*\(/;
 const O1_EVICTION_GUARD_RE = /\.keys\(\)\.next\(\)\.value|\blru-cache\b|\bLRUCache\b/;
@@ -46,9 +65,10 @@ export const auditor: ProdWeldRepoAuditor = {
     'browser-llm-api-call',
     'missing-api-rate-limit',
     'idor-missing-owner-scope',
-    'rate-limiter-quadratic-eviction-dos'
+    'rate-limiter-quadratic-eviction-dos',
+    ...hostHeaderRebindingChecks.bugClasses
   ],
-  run(ctx) {
+  async run(ctx) {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
@@ -93,7 +113,22 @@ export const auditor: ProdWeldRepoAuditor = {
       const isUseServer = USE_SERVER_RE.test(text);
       const isClientFile = isBrowserClientFile(file.relPath, text, ctx);
       if (isClientFile) {
-        const llmMatch = LLM_HOST_RE.exec(text) ?? DANGEROUS_ALLOW_BROWSER_RE.exec(text);
+        const allowBrowserMatch = DANGEROUS_ALLOW_BROWSER_RE.exec(text);
+        const hostMatch = !allowBrowserMatch ? LLM_HOST_RE.exec(text) : null;
+        let realHostCall = false;
+        if (hostMatch) {
+          const hasOutboundCall =
+            /\b(?:fetch|axios|ky|got|sendBeacon|XMLHttpRequest|EventSource|WebSocket|OpenAI|Anthropic|GoogleGenerativeAI|GoogleGenAI)\s*[.(]/.test(
+              text
+            );
+          const beforeMatch = text.slice(Math.max(0, hostMatch.index - 600), hostMatch.index);
+          const inDenylistConst =
+            /(?:FORBIDDEN|DENYLIST|DENY_LIST|BLOCKLIST|BLOCK_LIST|ALLOWLIST|ALLOW_LIST|IGNORED_HOSTS|OPSEC)\w*\s*(?::[^=]+)?=\s*(?:[^;\n]*\[|\s*\[)/i.test(
+              beforeMatch
+            ) && !/\bfetch\s*\(\s*[^)]*$/i.test(beforeMatch);
+          realHostCall = hasOutboundCall && !inDenylistConst;
+        }
+        const llmMatch = allowBrowserMatch ?? (realHostCall ? hostMatch : null);
         if (llmMatch) {
           findings.push({
             id: `browser-llm-${file.relPath}`,
@@ -112,9 +147,34 @@ export const auditor: ProdWeldRepoAuditor = {
       }
 
       // 3 & 4. API route & Server Action abuse controls
-      if (API_ROUTE_RE.test(file.relPath) || isUseServer) {
-        const sensitiveMatch = SENSITIVE_ROUTE_RE.exec(text);
-        if (sensitiveMatch && !RATE_LIMIT_RE.test(text)) {
+      const codeNoComments = getStrippedCode(file);
+      const hasHttpVerbExport =
+        /\bexport\s+(?:async\s+)?function\s+(?:GET|POST|PUT|PATCH|DELETE|action)\b|\bexport\s+const\s+(?:GET|POST|PUT|PATCH|DELETE|action)\s*=/.test(
+          codeNoComments
+        );
+      const isUiRouteComponent =
+        /\.(?:tsx|jsx)$/.test(lower) && !isUseServer && !hasHttpVerbExport;
+      if ((API_ROUTE_RE.test(file.relPath) || isUseServer) && !isClientFile && !isUiRouteComponent) {
+        const definesEmailHelper =
+          /\bexport\s+(?:default\s+)?(?:async\s+)?function\s+(?:render[A-Z]\w*Email|sendWelcomeEmail)\b|\bexport\s+const\s+(?:render[A-Z]\w*Email|sendWelcomeEmail)\s*=/.test(
+            codeNoComments
+          );
+        const isHttpRouteHandler =
+          hasHttpVerbExport ||
+          /\bexport\s+default\s+(?:async\s+)?function\s+handler\b|\b(?:router|app)\.(?:get|post|put|patch|delete)\s*\(/i.test(
+            codeNoComments
+          );
+        const isNonHttpHelper =
+          NON_HTTP_SERVER_HELPER_RE.test(file.relPath) || (definesEmailHelper && !isHttpRouteHandler);
+        const sanitizedForSensitive = codeNoComments
+          .replace(CONSOLE_LOG_CALL_RE, (m) => m.replace(/[^\r\n]/g, ' '))
+          .replace(PROSE_MSG_PROP_RE, (m) => m.replace(/[^\r\n]/g, ' '))
+          .replace(REDIRECT_TO_LOGIN_RE, (m) => m.replace(/[^\r\n]/g, ' '))
+          .replace(REGEX_LOGIN_PATH_RE, (m) => m.replace(/[^\r\n]/g, ' '))
+          .replace(TS_ACTION_UNION_RE, (m) => m.replace(/[^\r\n]/g, ' '))
+          .replace(OUTBOUND_BASIC_AUTH_LOGIN_PROP_RE, (m) => m.replace(/[^\r\n]/g, ' '));
+        const sensitiveMatch = !isNonHttpHelper ? SENSITIVE_ROUTE_RE.exec(sanitizedForSensitive) : null;
+        if (sensitiveMatch && !RATE_LIMIT_RE.test(codeNoComments)) {
           findings.push({
             id: `missing-ratelimit-${file.relPath}`,
             auditorId: 'api-abuse-cors',
@@ -129,16 +189,37 @@ export const auditor: ProdWeldRepoAuditor = {
           });
         }
 
-        const destructiveMatch = DESTRUCTIVE_DB_RE.exec(text);
-        if (destructiveMatch && PARAM_ID_RE.test(text) && !OWNER_SCOPE_RE.test(text)) {
+        const destructiveMatch = DESTRUCTIVE_DB_RE.exec(codeNoComments);
+        const isStripeApiOnlyUpdate =
+          destructiveMatch !== null &&
+          /\bstripe\.subscriptions\.(?:update|cancel)\s*\(/.test(
+            codeNoComments.slice(Math.max(0, destructiveMatch.index - 24), destructiveMatch.index + 32)
+          ) &&
+          !/\.(?:from|table)\s*\([^)]*\)[\s\S]{0,160}\.(?:update|delete)\s*\(|\bprisma\.[a-zA-Z0-9_]+\.(?:update|delete)\s*\(/i.test(
+            codeNoComments
+          );
+        const isParamIdIdor = destructiveMatch && PARAM_ID_RE.test(codeNoComments) && !OWNER_SCOPE_RE.test(codeNoComments);
+        const isUnauthCallerIdIdor =
+          destructiveMatch &&
+          !isStripeApiOnlyUpdate &&
+          !WEBHOOK_OR_CRON_ROUTE_RE.test(file.relPath) &&
+          CALLER_MUTATION_ID_RE.test(codeNoComments) &&
+          !ROUTE_AUTH_PRESENT_RE.test(codeNoComments);
+        if (destructiveMatch && (isParamIdIdor || isUnauthCallerIdIdor)) {
           findings.push({
             id: `idor-${file.relPath}`,
             auditorId: 'api-abuse-cors',
             bugClass: 'idor-missing-owner-scope',
             severity: 'P0',
-            title: `Potential IDOR: mutation by ID without ownership check in ${file.relPath}`,
-            detail: 'Endpoint updates or deletes a record by caller-supplied ID with no visible user/session/owner predicate.',
-            evidence: `Destructive query using params/body id without owner scope in ${file.relPath}`,
+            title: isUnauthCallerIdIdor
+              ? `Unauthenticated IDOR: destructive DB mutation by caller-supplied ID without auth check in ${file.relPath}`
+              : `Potential IDOR: mutation by ID without ownership check in ${file.relPath}`,
+            detail: isUnauthCallerIdIdor
+              ? 'API route updates or deletes database records using a caller-supplied user/subscription/account ID without verifying caller authentication.'
+              : 'Endpoint updates or deletes a record by caller-supplied ID with no visible user/session/owner predicate.',
+            evidence: isUnauthCallerIdIdor
+              ? `Unauthenticated destructive mutation using caller-supplied ID in ${file.relPath}`
+              : `Destructive query using params/body id without owner scope in ${file.relPath}`,
             filePath: file.relPath,
             line: findLineNumber(text, destructiveMatch.index),
             recommendation: 'Verify the authenticated session and scope every query with AND owner_id = session.userId.'
@@ -173,10 +254,24 @@ export const auditor: ProdWeldRepoAuditor = {
     }
 
     const hasFail = findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
-    return {
-      status: hasFail ? 'FAIL' : 'PASS',
+    const hostOut = {
+      status: (hasFail ? 'FAIL' : 'PASS') as 'FAIL' | 'PASS',
       checksEvaluated: Math.max(checksEvaluated, 1),
       findings
     };
+    const hostHeaderOut = await hostHeaderRebindingChecks.run(ctx);
+    return mergeRepoAuditorOutputs('api-abuse-cors', [
+      {
+        output: hostOut,
+        bugClasses: [
+          'cors-wildcard',
+          'browser-llm-api-call',
+          'missing-api-rate-limit',
+          'idor-missing-owner-scope',
+          'rate-limiter-quadratic-eviction-dos'
+        ]
+      },
+      { output: hostHeaderOut, bugClasses: hostHeaderRebindingChecks.bugClasses }
+    ]);
   }
 };

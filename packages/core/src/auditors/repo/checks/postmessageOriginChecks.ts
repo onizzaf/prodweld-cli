@@ -2,10 +2,11 @@ import {
   findCallExpressions,
   findEventListeners,
   isTypeScriptAstAvailable,
-  parseSourceFile
-} from '../../analysis/astHelper.js';
-import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
-import { stripJsCommentsPreserveLines } from './lexingHelpers.js';
+  parseSourceFile,
+  walkAst
+} from '../../../analysis/astHelper.js';
+import type { AuditFinding, ProdWeldRepoAuditor } from '../../../types.js';
+import { getStrippedCode } from '../lexingHelpers.js';
 
 const AUDITOR_ID = 'postmessage-origin';
 const BUG_MISSING_ORIGIN = 'postmessage-missing-origin-check';
@@ -51,7 +52,7 @@ function findOnMessageAssignments(code: string, filePath: string): OnMessageAssi
   const { ts, sourceFile } = parsed;
 
   const declaredHandlers = new Map<string, string>();
-  const collectHandlers = (node: any): void => {
+  walkAst(ts, sourceFile, (node) => {
     if (ts.isFunctionDeclaration(node) && node.name) {
       declaredHandlers.set(node.name.text, node.getText(sourceFile));
     } else if (
@@ -62,15 +63,13 @@ function findOnMessageAssignments(code: string, filePath: string): OnMessageAssi
     ) {
       declaredHandlers.set(node.name.text, node.initializer.getText(sourceFile));
     }
-    ts.forEachChild(node, collectHandlers);
-  };
-  collectHandlers(sourceFile);
+  });
 
   const matches: OnMessageAssignment[] = [];
   const getLine = (node: any): number =>
     sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
 
-  const visit = (node: any): void => {
+  walkAst(ts, sourceFile, (node) => {
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
       let target: string | undefined;
       if (ts.isPropertyAccessExpression(node.left) && node.left.name.text === 'onmessage') {
@@ -95,10 +94,7 @@ function findOnMessageAssignments(code: string, filePath: string): OnMessageAssi
         matches.push({ target, handlerText, line: getLine(node) });
       }
     }
-    ts.forEachChild(node, visit);
-  };
-
-  visit(sourceFile);
+  });
   return matches;
 }
 
@@ -118,7 +114,7 @@ const BROADCAST_SINK_RE =
 const BROADCAST_VALIDATION_RE =
   /\btypeof\b|\bswitch\s*\(|\bschema\b|\bsafeParse\b|\bzod\b|\bALLOWED_|\ballowlist\b|\bisValid[A-Z]\w*\s*\(|\bArray\.isArray\b|\.(?:has|includes)\s*\(/i;
 
-export const auditor: ProdWeldRepoAuditor = {
+export const postmessageOriginChecks: ProdWeldRepoAuditor = {
   id: AUDITOR_ID,
   scope: 'repo',
   tier: 'fast',
@@ -149,7 +145,7 @@ export const auditor: ProdWeldRepoAuditor = {
         continue;
       }
 
-      const stripped = stripJsCommentsPreserveLines(raw);
+      const stripped = getStrippedCode(file);
       const hasBroadcastChannel = /\bnew\s+BroadcastChannel\s*\(/.test(stripped);
       const eventSourceTargets = findEventSourceTargets(stripped);
       const broadcastChannelTargets = findBroadcastChannelTargets(stripped);

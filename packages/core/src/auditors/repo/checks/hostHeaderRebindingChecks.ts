@@ -1,5 +1,5 @@
-import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
-import { findLineNumber, stripJsCommentsPreserveLines } from './lexingHelpers.js';
+import type { AuditFinding, ProdWeldRepoAuditor } from '../../../types.js';
+import { findLineNumber, getStrippedCode } from '../lexingHelpers.js';
 
 const AUDITOR_ID = 'host-header-rebinding';
 const BUG_UNTRUSTED_HOST_URL = 'untrusted-host-header-url';
@@ -27,6 +27,8 @@ const HOST_ALLOWLIST_GUARD_RE =
 
 const LOOPBACK_SERVER_LISTEN_RE =
   /\.listen\s*\(\s*[^,\n)]+,\s*['"](?:127\.0\.0\.1|localhost|::1)['"]|\.listen\s*\(\s*\{[^}]*\bhost(?:name)?\s*:\s*['"](?:127\.0\.0\.1|localhost|::1)['"]|\bserve\s*\(\s*\{[^}]*\bhost(?:name)?\s*:\s*['"](?:127\.0\.0\.1|localhost|::1)['"]/;
+const EPHEMERAL_SCRIPT_PATH_RE = /(?:^|\/)(?:scripts|qa|verify)\//i;
+const EPHEMERAL_PORT_ZERO_RE = /\.listen\s*\(\s*0\s*,\s*['"](?:127\.0\.0\.1|localhost|::1)['"]|\.listen\s*\(\s*\{[^}]*\bport\s*:\s*0\b/;
 const MUTATING_OR_API_ROUTE_RE =
   /(?:\/api\/|req\.method\s*(?:===|!==)\s*['"](?:POST|PUT|PATCH|DELETE)['"]|\.(?:post|put|patch|delete)\s*\()/i;
 const STRICT_GET_ONLY_RE =
@@ -62,7 +64,7 @@ function findUntrustedHostUrlHit(clean: string): { index: number; evidence: stri
   return null;
 }
 
-export const auditor: ProdWeldRepoAuditor = {
+export const hostHeaderRebindingChecks: ProdWeldRepoAuditor = {
   id: AUDITOR_ID,
   scope: 'repo',
   tier: 'fast',
@@ -83,7 +85,7 @@ export const auditor: ProdWeldRepoAuditor = {
       const raw = file.readText();
       if (!raw.trim()) continue;
       checksEvaluated++;
-      const clean = stripJsCommentsPreserveLines(raw);
+      const clean = getStrippedCode(file);
 
       // 1. Untrusted Host / X-Forwarded-Host URL construction (CWE-644 / CWE-346)
       const hostUrlHit = findUntrustedHostUrlHit(clean);
@@ -106,7 +108,11 @@ export const auditor: ProdWeldRepoAuditor = {
       }
 
       // 2. DNS-rebinding-prone local/bridge HTTP server missing Host allowlist (CWE-290 / CWE-1286)
+      // Skip strictly ephemeral port-0 QA/verification/visual-check scripts under scripts/, qa/, or verify/.
+      const isEphemeralQaScript =
+        EPHEMERAL_SCRIPT_PATH_RE.test(norm) && EPHEMERAL_PORT_ZERO_RE.test(clean);
       if (
+        !isEphemeralQaScript &&
         LOOPBACK_SERVER_LISTEN_RE.test(clean) &&
         MUTATING_OR_API_ROUTE_RE.test(clean) &&
         !STRICT_GET_ONLY_RE.test(clean) &&

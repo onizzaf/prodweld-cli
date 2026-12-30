@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 
@@ -78,7 +79,97 @@ function resolveScriptKind(ts: any, filePath: string): number {
   return ts.ScriptKind.TS;
 }
 
-export function parseSourceFile(filePath: string, code: string): ParsedSourceFile | null {
+interface AstCacheEntry {
+  parsed: ParsedSourceFile | null;
+  imports?: Map<string, ImportedSymbolInfo>;
+  taintedBySanitizers?: Map<string, Map<string, string>>;
+}
+
+class AstParseCache {
+  private readonly byPath = new Map<string, Map<string, AstCacheEntry>>();
+  private totalEntries = 0;
+  private readonly maxEntries: number;
+
+  constructor(maxEntries = 2048) {
+    this.maxEntries = Math.max(1, maxEntries);
+  }
+
+  get(filePath: string, code: string): AstCacheEntry | undefined {
+    return this.byPath.get(filePath)?.get(code);
+  }
+
+  set(filePath: string, code: string, entry: AstCacheEntry): void {
+    const existingByCode = this.byPath.get(filePath);
+    if (existingByCode?.has(code)) {
+      existingByCode.set(code, entry);
+      return;
+    }
+    if (this.totalEntries >= this.maxEntries) {
+      this.evictOldest();
+    }
+    let byCode = this.byPath.get(filePath);
+    if (!byCode) {
+      byCode = new Map();
+      this.byPath.set(filePath, byCode);
+    }
+    byCode.set(code, entry);
+    this.totalEntries++;
+  }
+
+  private evictOldest(): void {
+    for (const [fp, byCode] of this.byPath) {
+      const oldestCode = byCode.keys().next().value;
+      if (oldestCode !== undefined) {
+        byCode.delete(oldestCode);
+        this.totalEntries--;
+        if (byCode.size === 0) {
+          this.byPath.delete(fp);
+        }
+        return;
+      }
+      this.byPath.delete(fp);
+    }
+  }
+
+  clear(): void {
+    this.byPath.clear();
+    this.totalEntries = 0;
+  }
+}
+
+const astCacheStorage = new AsyncLocalStorage<AstParseCache>();
+
+export function isAstCacheActive(): boolean {
+  return astCacheStorage.getStore() !== undefined;
+}
+
+/**
+ * Activates a run-scoped, bounded AST parse cache via AsyncLocalStorage for the duration
+ * of `fn` (sync or async), clearing all retained AST references in `finally`.
+ * Concurrent calls receive isolated caches.
+ */
+export function runWithAstCache<T>(fn: () => T, maxEntries = 2048): T {
+  const cache = new AstParseCache(maxEntries);
+  return astCacheStorage.run(cache, () => {
+    let isPromise = false;
+    try {
+      const result = fn();
+      if (result && typeof (result as { then?: unknown }).then === 'function') {
+        isPromise = true;
+        return (result as unknown as Promise<unknown>).finally(() => {
+          cache.clear();
+        }) as unknown as T;
+      }
+      return result;
+    } finally {
+      if (!isPromise) {
+        cache.clear();
+      }
+    }
+  });
+}
+
+function parseSourceFileUncached(filePath: string, code: string): ParsedSourceFile | null {
   const ts = loadTypeScript();
   if (!ts) return null;
   try {
@@ -96,6 +187,72 @@ export function parseSourceFile(filePath: string, code: string): ParsedSourceFil
   }
 }
 
+function getOrParseCacheEntry(filePath: string, code: string): AstCacheEntry {
+  const cache = astCacheStorage.getStore();
+  if (cache) {
+    const existing = cache.get(filePath, code);
+    if (existing) return existing;
+    const entry: AstCacheEntry = { parsed: parseSourceFileUncached(filePath, code) };
+    cache.set(filePath, code, entry);
+    return entry;
+  }
+  return { parsed: parseSourceFileUncached(filePath, code) };
+}
+
+export function parseSourceFile(filePath: string, code: string): ParsedSourceFile | null {
+  return getOrParseCacheEntry(filePath, code).parsed;
+}
+
+const STRING_ESCAPE_RISK_RE = /\\(?:u|x|\r|\n|[0-7])|['"`][^'"`\r\n]*\\(?!['"`\\$nrtbfv0])/;
+
+function hasCodeEscapeRisk(code: string): boolean {
+  return code.includes('\\') && STRING_ESCAPE_RISK_RE.test(code);
+}
+
+function canContainAnyCallee(code: string, calleeNames: readonly string[]): boolean {
+  if (!code.includes('(')) return false;
+  if (hasCodeEscapeRisk(code)) return true;
+  for (const rawName of calleeNames) {
+    const dotIdx = rawName.lastIndexOf('.');
+    const leaf = dotIdx >= 0 ? rawName.slice(dotIdx + 1) : rawName;
+    if (!leaf || /[\s()[\]{}]/.test(leaf)) return true;
+    if (code.includes(leaf)) return true;
+  }
+  return false;
+}
+
+function canContainAnyEventListener(code: string, eventNames: readonly string[]): boolean {
+  if (!code.includes('(')) return false;
+  if (hasCodeEscapeRisk(code)) return true;
+  if (!code.includes('addEventListener') && !code.includes('on')) return false;
+  for (const ev of eventNames) {
+    if (!ev || code.includes(ev)) return true;
+  }
+  return false;
+}
+
+function canContainAnyProperty(code: string, propNames: readonly string[]): boolean {
+  if (hasCodeEscapeRisk(code)) return true;
+  for (const prop of propNames) {
+    if (!prop || code.includes(prop)) return true;
+  }
+  return false;
+}
+
+function canContainUnsafeDomHtml(code: string): boolean {
+  if (code.includes('\\u')) return true;
+  return code.includes('innerHTML') || code.includes('outerHTML');
+}
+
+function normalizeSanitizersKey(extraSanitizers?: readonly string[]): string {
+  if (!extraSanitizers || extraSanitizers.length === 0) return '';
+  const cleaned = extraSanitizers
+    .map((s) => s.trim())
+    .filter((s) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(s));
+  if (cleaned.length === 0) return '';
+  return [...new Set(cleaned)].sort().join('\0');
+}
+
 function getLineNumber(sourceFile: any, node: any): number {
   const pos = node.getStart(sourceFile);
   return sourceFile.getLineAndCharacterOfPosition(pos).line + 1;
@@ -108,29 +265,70 @@ function extractStringLiteralValue(ts: any, node: any): string | undefined {
   return undefined;
 }
 
-function extractCalleeText(ts: any, sourceFile: any, expr: any): string {
-  if (ts.isIdentifier(expr)) {
-    return expr.text;
-  }
-  if (ts.isPropertyAccessExpression(expr)) {
-    return `${extractCalleeText(ts, sourceFile, expr.expression)}.${expr.name.text}`;
-  }
-  if (ts.isElementAccessExpression(expr) && expr.argumentExpression) {
-    const key = extractStringLiteralValue(ts, expr.argumentExpression);
-    if (key !== undefined) {
-      return `${extractCalleeText(ts, sourceFile, expr.expression)}.${key}`;
+/**
+ * Iterative depth-first pre-order AST walker immune to V8 stack overflow on
+ * pathological deep expression chains (e.g. 50,000 chained property accesses or binary ops).
+ * Return `false` from `onNode` to skip descending into that node's children;
+ * return `'stop'` to halt traversal immediately.
+ */
+export function walkAst(
+  ts: any,
+  root: any,
+  onNode: (node: any) => boolean | 'stop' | void
+): void {
+  if (!root) return;
+  const stack: any[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    const verdict = onNode(node);
+    if (verdict === 'stop') return;
+    if (verdict === false) continue;
+    const children: any[] = [];
+    ts.forEachChild(node, (child: any) => {
+      children.push(child);
+    });
+    for (let i = children.length - 1; i >= 0; i--) {
+      stack.push(children[i]);
     }
   }
-  return expr.getText(sourceFile).replace(/\s+/g, '');
 }
 
-function resolveImportedSymbolsFromParsed(
+function extractCalleeText(ts: any, sourceFile: any, expr: any): string {
+  const segments: string[] = [];
+  let cur = expr;
+  while (cur) {
+    if (ts.isIdentifier(cur)) {
+      segments.push(cur.text);
+      return segments.reverse().join('.');
+    }
+    if (ts.isPropertyAccessExpression(cur)) {
+      segments.push(cur.name.text);
+      cur = cur.expression;
+      continue;
+    }
+    if (ts.isElementAccessExpression(cur) && cur.argumentExpression) {
+      const key = extractStringLiteralValue(ts, cur.argumentExpression);
+      if (key !== undefined) {
+        segments.push(key);
+        cur = cur.expression;
+        continue;
+      }
+    }
+    const base = cur.getText(sourceFile).replace(/\s+/g, '');
+    if (segments.length === 0) return base;
+    segments.push(base);
+    return segments.reverse().join('.');
+  }
+  return segments.reverse().join('.');
+}
+
+export function resolveImportedSymbolsFromParsed(
   parsed: ParsedSourceFile
 ): Map<string, ImportedSymbolInfo> {
   const { ts, sourceFile } = parsed;
   const result = new Map<string, ImportedSymbolInfo>();
 
-  const visit = (node: any): void => {
+  walkAst(ts, sourceFile, (node) => {
     // ESM imports: import Foo, { Bar as Baz } from 'mod'; import * as ns from 'mod';
     if (ts.isImportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
       const moduleSpecifier = node.moduleSpecifier.text;
@@ -152,7 +350,7 @@ function resolveImportedSymbolsFromParsed(
           }
         }
       }
-      return;
+      return false;
     }
 
     // CommonJS require: const x = require('mod'); const { A: B, C } = require('mod');
@@ -186,35 +384,36 @@ function resolveImportedSymbolsFromParsed(
         }
       }
     }
+  });
 
-    ts.forEachChild(node, visit);
-  };
-
-  visit(sourceFile);
   return result;
+}
+
+function getOrResolveImports(entry: AstCacheEntry): Map<string, ImportedSymbolInfo> {
+  if (!entry.parsed) return new Map();
+  if (!entry.imports) {
+    entry.imports = resolveImportedSymbolsFromParsed(entry.parsed);
+  }
+  return entry.imports;
 }
 
 export function resolveImportedSymbols(
   code: string,
   filePath = 'module.ts'
 ): Map<string, ImportedSymbolInfo> {
-  const parsed = parseSourceFile(filePath, code);
-  if (!parsed) return new Map();
-  return resolveImportedSymbolsFromParsed(parsed);
+  const entry = getOrParseCacheEntry(filePath, code);
+  if (!entry.parsed) return new Map();
+  return new Map(getOrResolveImports(entry));
 }
 
-export function findCallExpressions(
-  code: string,
+function findCallExpressionsFromParsed(
+  parsed: ParsedSourceFile,
   calleeNames: readonly string[],
-  filePath = 'module.ts'
+  imports: ReadonlyMap<string, ImportedSymbolInfo>
 ): CallExpressionMatch[] {
-  if (calleeNames.length === 0) return [];
-  const parsed = parseSourceFile(filePath, code);
-  if (!parsed) return [];
   const { ts, sourceFile } = parsed;
 
   const targetSet = new Set(calleeNames);
-  const imports = resolveImportedSymbolsFromParsed(parsed);
   const matches: CallExpressionMatch[] = [];
 
   const matchCallee = (expr: any): string | undefined => {
@@ -256,7 +455,7 @@ export function findCallExpressions(
     return undefined;
   };
 
-  const visit = (node: any): void => {
+  walkAst(ts, sourceFile, (node) => {
     if (ts.isCallExpression(node)) {
       const matchedCallee = matchCallee(node.expression);
       if (matchedCallee !== undefined) {
@@ -270,29 +469,35 @@ export function findCallExpressions(
         });
       }
     }
-    ts.forEachChild(node, visit);
-  };
-
-  visit(sourceFile);
+  });
   return matches;
+}
+
+export function findCallExpressions(
+  code: string,
+  calleeNames: readonly string[],
+  filePath = 'module.ts'
+): CallExpressionMatch[] {
+  if (calleeNames.length === 0) return [];
+  if (!canContainAnyCallee(code, calleeNames)) return [];
+  const entry = getOrParseCacheEntry(filePath, code);
+  if (!entry.parsed) return [];
+  const imports = getOrResolveImports(entry);
+  return findCallExpressionsFromParsed(entry.parsed, calleeNames, imports);
 }
 
 const LISTENER_METHODS = new Set(['addEventListener', 'on', 'once']);
 
-export function findEventListeners(
-  code: string,
-  eventNames: readonly string[],
-  filePath = 'module.ts'
+function findEventListenersFromParsed(
+  parsed: ParsedSourceFile,
+  eventNames: readonly string[]
 ): EventListenerMatch[] {
-  if (eventNames.length === 0) return [];
-  const parsed = parseSourceFile(filePath, code);
-  if (!parsed) return [];
   const { ts, sourceFile } = parsed;
 
   const eventSet = new Set(eventNames);
   const declaredHandlers = new Map<string, string>();
 
-  const collectHandlers = (node: any): void => {
+  walkAst(ts, sourceFile, (node) => {
     if (ts.isFunctionDeclaration(node) && node.name) {
       declaredHandlers.set(node.name.text, node.getText(sourceFile));
     } else if (
@@ -305,14 +510,11 @@ export function findEventListeners(
     } else if (ts.isMethodDeclaration(node) && node.name && ts.isIdentifier(node.name)) {
       declaredHandlers.set(node.name.text, node.getText(sourceFile));
     }
-    ts.forEachChild(node, collectHandlers);
-  };
-
-  collectHandlers(sourceFile);
+  });
 
   const matches: EventListenerMatch[] = [];
 
-  const visit = (node: any): void => {
+  walkAst(ts, sourceFile, (node) => {
     if (ts.isCallExpression(node) && node.arguments.length >= 2) {
       const expr = node.expression;
       let target: string | undefined;
@@ -358,11 +560,20 @@ export function findEventListeners(
         }
       }
     }
-    ts.forEachChild(node, visit);
-  };
-
-  visit(sourceFile);
+  });
   return matches;
+}
+
+export function findEventListeners(
+  code: string,
+  eventNames: readonly string[],
+  filePath = 'module.ts'
+): EventListenerMatch[] {
+  if (eventNames.length === 0) return [];
+  if (!canContainAnyEventListener(code, eventNames)) return [];
+  const entry = getOrParseCacheEntry(filePath, code);
+  if (!entry.parsed) return [];
+  return findEventListenersFromParsed(entry.parsed, eventNames);
 }
 
 function extractPropertyName(ts: any, nameNode: any): string | undefined {
@@ -375,20 +586,16 @@ function extractPropertyName(ts: any, nameNode: any): string | undefined {
   return undefined;
 }
 
-export function findPropertyAssignments(
-  code: string,
-  propNames: readonly string[],
-  filePath = 'module.ts'
+function findPropertyAssignmentsFromParsed(
+  parsed: ParsedSourceFile,
+  propNames: readonly string[]
 ): PropertyAssignmentMatch[] {
-  if (propNames.length === 0) return [];
-  const parsed = parseSourceFile(filePath, code);
-  if (!parsed) return [];
   const { ts, sourceFile } = parsed;
 
   const targetSet = new Set(propNames);
   const matches: PropertyAssignmentMatch[] = [];
 
-  const visit = (node: any): void => {
+  walkAst(ts, sourceFile, (node) => {
     if (ts.isPropertyAssignment(node)) {
       const prop = extractPropertyName(ts, node.name);
       if (prop !== undefined && targetSet.has(prop)) {
@@ -421,12 +628,20 @@ export function findPropertyAssignments(
         });
       }
     }
-
-    ts.forEachChild(node, visit);
-  };
-
-  visit(sourceFile);
+  });
   return matches;
+}
+
+export function findPropertyAssignments(
+  code: string,
+  propNames: readonly string[],
+  filePath = 'module.ts'
+): PropertyAssignmentMatch[] {
+  if (propNames.length === 0) return [];
+  if (!canContainAnyProperty(code, propNames)) return [];
+  const entry = getOrParseCacheEntry(filePath, code);
+  if (!entry.parsed) return [];
+  return findPropertyAssignmentsFromParsed(entry.parsed, propNames);
 }
 
 const UNTRUSTED_SOURCE_TEXT_RE =
@@ -446,6 +661,59 @@ function buildExtraSanitizerCallRe(extraSanitizers?: readonly string[]): RegExp 
   return new RegExp(`\\b(?:${escaped.join('|')})\\s*\\(`);
 }
 
+function collectReferencedIdentifiers(ts: any, node: any): Set<string> {
+  const names = new Set<string>();
+  const stack: any[] = node ? [node] : [];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (
+      ts.isStringLiteral(n) ||
+      ts.isNoSubstitutionTemplateLiteral(n) ||
+      ts.isNumericLiteral(n) ||
+      ts.isRegularExpressionLiteral(n) ||
+      ts.isTypeNode?.(n)
+    ) {
+      continue;
+    }
+    if (ts.isIdentifier(n)) {
+      const parent = n.parent;
+      // Skip non-computed property names (`obj.error`, `{ error: 1 }`), parameter/binding names, and labels
+      if (parent && ts.isPropertyAccessExpression(parent) && parent.name === n) {
+        continue;
+      }
+      if (parent && ts.isPropertyAssignment(parent) && parent.name === n) {
+        continue;
+      }
+      if (parent && ts.isMethodDeclaration(parent) && parent.name === n) {
+        continue;
+      }
+      if (parent && ts.isLabeledStatement(parent) && parent.label === n) {
+        continue;
+      }
+      names.add(n.text);
+      continue;
+    }
+    if (ts.isPropertyAssignment(n)) {
+      if (n.initializer) stack.push(n.initializer);
+      if (ts.isComputedPropertyName?.(n.name)) {
+        stack.push(n.name.expression);
+      }
+      continue;
+    }
+    const children: any[] = [];
+    ts.forEachChild(n, (c: any) => {
+      children.push(c);
+    });
+    for (let i = children.length - 1; i >= 0; i--) {
+      stack.push(children[i]);
+    }
+  }
+  return names;
+}
+
+const SDK_ERROR_DESTRUCTURE_RE = /^(?:error|err|status|statusCode|ok|count)$/i;
+
 /**
  * Lightweight intra-file TypeScript AST taint tracker:
  * Resolves local variables derived from untrusted HTTP input (`req.query.*`, `req.body.*`,
@@ -453,35 +721,131 @@ function buildExtraSanitizerCallRe(extraSanitizers?: readonly string[]): RegExp 
  * bindings unless sanitized by a recognized sanitizer/guard (including cross-file imported
  * sanitizers propagated from ArcContext).
  */
-export function findTaintedVariableBindings(
-  code: string,
-  filePath = 'module.ts',
+function findTaintedVariableBindingsFromParsed(
+  parsed: ParsedSourceFile,
   extraSanitizers?: readonly string[]
 ): Map<string, string> {
-  const parsed = parseSourceFile(filePath, code);
-  if (!parsed) return new Map();
   const { ts, sourceFile } = parsed;
   const extraSanitizerRe = buildExtraSanitizerCallRe(extraSanitizers);
 
   const tainted = new Map<string, string>();
-  const declarations: Array<{ name: string; initText: string }> = [];
+  const declarations: Array<{
+    name: string;
+    initText: string;
+    initRefs: Set<string>;
+    isDestructured: boolean;
+    isAwaitOrCall: boolean;
+  }> = [];
 
-  const collect = (node: any): void => {
+  walkAst(ts, sourceFile, (node) => {
     if (ts.isVariableDeclaration(node) && node.initializer) {
       const initText = node.initializer.getText(sourceFile);
+      const initRefs = collectReferencedIdentifiers(ts, node.initializer);
+      const isAwaitOrCall =
+        ts.isAwaitExpression(node.initializer) || ts.isCallExpression(node.initializer);
       if (ts.isIdentifier(node.name)) {
-        declarations.push({ name: node.name.text, initText });
+        declarations.push({
+          name: node.name.text,
+          initText,
+          initRefs,
+          isDestructured: false,
+          isAwaitOrCall
+        });
       } else if (ts.isObjectBindingPattern(node.name)) {
         for (const el of node.name.elements) {
           if (ts.isIdentifier(el.name)) {
-            declarations.push({ name: el.name.text, initText });
+            declarations.push({
+              name: el.name.text,
+              initText,
+              initRefs,
+              isDestructured: true,
+              isAwaitOrCall
+            });
           }
         }
       }
+    } else if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isIdentifier(node.left)
+    ) {
+      // Track reassignments such as `let redirectTo = new URL('/dashboard', origin); redirectTo = new URL(decodedNext, origin);`
+      // Exclude ONLY specific identifiers guarded by a positive (non-negated) allowlist membership check
+      // in an enclosing `if (allowlist.includes(x))` `then` branch (never `else`, never negated `!`, never deny/blocklist).
+      const rhsText = node.right.getText(sourceFile);
+      const rhsRefs = collectReferencedIdentifiers(ts, node.right);
+      const guardedRefs = new Set<string>();
+      let child: any = node;
+      let cur: any = node.parent;
+      while (cur) {
+        if (ts.isIfStatement(cur) && child === cur.thenStatement) {
+          const condText = cur.expression.getText(sourceFile);
+          for (const ref of rhsRefs) {
+            if (guardedRefs.has(ref)) continue;
+            const esc = ref.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const m = new RegExp(
+              `(!\\s*(?:\\(\\s*)?)?([A-Za-z_$][A-Za-z0-9_$.]*)\\.(?:includes|has)\\s*\\(\\s*${esc}\\s*\\)`
+            ).exec(condText);
+            const comparedFalse = new RegExp(
+              `\\.(?:includes|has)\\s*\\(\\s*${esc}\\s*\\)\\s*===?\\s*false\\b`
+            ).test(condText);
+            if (
+              m &&
+              !m[1] &&
+              !comparedFalse &&
+              m[2] &&
+              !/\b(?:deny|block|ban|blacklist|forbidden|disallowed|invalid|excluded)\w*/i.test(m[2])
+            ) {
+              guardedRefs.add(ref);
+            }
+          }
+        }
+        child = cur;
+        cur = cur.parent;
+      }
+      const remainingRefs = new Set<string>();
+      for (const ref of rhsRefs) {
+        if (!guardedRefs.has(ref)) remainingRefs.add(ref);
+      }
+      const fullyAllowlistGuarded =
+        guardedRefs.size > 0 && remainingRefs.size === 0 && !UNTRUSTED_SOURCE_TEXT_RE.test(rhsText);
+      if (!fullyAllowlistGuarded) {
+        declarations.push({
+          name: node.left.text,
+          initText: rhsText,
+          initRefs: remainingRefs,
+          isDestructured: false,
+          isAwaitOrCall: ts.isAwaitExpression(node.right) || ts.isCallExpression(node.right)
+        });
+      }
+    } else if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      ts.isIdentifier(node.expression.expression) &&
+      node.expression.expression.text === 'Object' &&
+      node.expression.name.text === 'assign' &&
+      node.arguments.length >= 2 &&
+      ts.isIdentifier(node.arguments[0])
+    ) {
+      // Track in-place `Object.assign(target, taintedSource)` mutation
+      const targetName = node.arguments[0].text;
+      const mergedRefs = new Set<string>();
+      const sourceParts: string[] = [];
+      for (let i = 1; i < node.arguments.length; i++) {
+        sourceParts.push(node.arguments[i].getText(sourceFile));
+        for (const ref of collectReferencedIdentifiers(ts, node.arguments[i])) {
+          mergedRefs.add(ref);
+        }
+      }
+      declarations.push({
+        name: targetName,
+        initText: sourceParts.join(', '),
+        initRefs: mergedRefs,
+        isDestructured: false,
+        isAwaitOrCall: false
+      });
     }
-    ts.forEachChild(node, collect);
-  };
-  collect(sourceFile);
+  });
 
   const isSanitizedExpr = (expr: string): boolean =>
     SANITIZER_WRAPPER_RE.test(expr) || Boolean(extraSanitizerRe && extraSanitizerRe.test(expr));
@@ -493,14 +857,17 @@ export function findTaintedVariableBindings(
     }
   }
 
-  // Pass 2-3: propagate through path.join / template / string concat bindings
-  for (let pass = 0; pass < 2; pass++) {
+  // Pass 2-4: propagate through path.join / template / reassignment / Object.assign / spread bindings
+  for (let pass = 0; pass < 3; pass++) {
     for (const d of declarations) {
       if (tainted.has(d.name)) continue;
       if (isSanitizedExpr(d.initText)) continue;
+      // Do not propagate untrusted URL/string taint into destructured SDK `{ error }` / `{ status }` metadata
+      if (d.isDestructured && d.isAwaitOrCall && SDK_ERROR_DESTRUCTURE_RE.test(d.name)) {
+        continue;
+      }
       for (const [varName, origin] of tainted.entries()) {
-        const refRe = new RegExp(`\\b${varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
-        if (refRe.test(d.initText)) {
+        if (d.initRefs.has(varName)) {
           tainted.set(d.name, origin);
           break;
         }
@@ -511,6 +878,35 @@ export function findTaintedVariableBindings(
   return tainted;
 }
 
+function getOrResolveTaintedBindings(
+  entry: AstCacheEntry,
+  code: string,
+  extraSanitizers?: readonly string[]
+): Map<string, string> {
+  if (!entry.parsed || !UNTRUSTED_SOURCE_TEXT_RE.test(code)) return new Map();
+  const key = normalizeSanitizersKey(extraSanitizers);
+  if (!entry.taintedBySanitizers) {
+    entry.taintedBySanitizers = new Map();
+  }
+  let cached = entry.taintedBySanitizers.get(key);
+  if (!cached) {
+    cached = findTaintedVariableBindingsFromParsed(entry.parsed, extraSanitizers);
+    entry.taintedBySanitizers.set(key, cached);
+  }
+  return cached;
+}
+
+export function findTaintedVariableBindings(
+  code: string,
+  filePath = 'module.ts',
+  extraSanitizers?: readonly string[]
+): Map<string, string> {
+  if (!UNTRUSTED_SOURCE_TEXT_RE.test(code)) return new Map();
+  const entry = getOrParseCacheEntry(filePath, code);
+  if (!entry.parsed) return new Map();
+  return new Map(getOrResolveTaintedBindings(entry, code, extraSanitizers));
+}
+
 function extractGuardTargets(
   ts: any,
   sourceFile: any,
@@ -518,7 +914,7 @@ function extractGuardTargets(
   guardRe: RegExp
 ): string[] {
   const targets: string[] = [];
-  const visit = (n: any): void => {
+  walkAst(ts, exprNode, (n) => {
     if (ts.isCallExpression(n)) {
       const calleeText = extractCalleeText(ts, sourceFile, n.expression);
       const callText = `${calleeText}(`;
@@ -528,9 +924,7 @@ function extractGuardTargets(
         }
       }
     }
-    ts.forEachChild(n, visit);
-  };
-  visit(exprNode);
+  });
   return targets;
 }
 
@@ -656,19 +1050,19 @@ function isCallNodeGuardedByEnclosingOrPreceding(
  * a tainted local variable tracked by `findTaintedVariableBindings`, excluding arguments
  * guarded by allowlists or sanitizers (including cross-file sanitizers from ArcContext).
  */
-export function findTaintedSinkCalls(
+function findTaintedSinkCallsFromParsed(
+  entry: AstCacheEntry,
   code: string,
   calleeNames: readonly string[],
-  filePath = 'module.ts',
   extraSanitizers?: readonly string[]
 ): TaintedSinkMatch[] {
-  const parsed = parseSourceFile(filePath, code);
-  if (!parsed) return [];
-  const calls = findCallExpressions(code, calleeNames, filePath);
+  if (!entry.parsed) return [];
+  const imports = getOrResolveImports(entry);
+  const calls = findCallExpressionsFromParsed(entry.parsed, calleeNames, imports);
   if (calls.length === 0) return [];
-  const { ts, sourceFile } = parsed;
+  const { ts, sourceFile } = entry.parsed;
   const extraSanitizerRe = buildExtraSanitizerCallRe(extraSanitizers);
-  const tainted = findTaintedVariableBindings(code, filePath, extraSanitizers);
+  const tainted = getOrResolveTaintedBindings(entry, code, extraSanitizers);
   const results: TaintedSinkMatch[] = [];
 
   for (const call of calls) {
@@ -711,11 +1105,20 @@ export function findTaintedSinkCalls(
       }
 
       let matchedVar: { varName: string; origin: string } | null = null;
+      const argNode = call.node?.arguments?.[argIdx];
+      const argIdents = argNode ? collectReferencedIdentifiers(ts, argNode) : null;
       for (const [varName, origin] of tainted.entries()) {
-        const refRe = new RegExp(`\\b${varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
-        if (refRe.test(argText)) {
-          matchedVar = { varName, origin };
-          break;
+        if (argIdents) {
+          if (argIdents.has(varName)) {
+            matchedVar = { varName, origin };
+            break;
+          }
+        } else {
+          const refRe = new RegExp(`\\b${varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+          if (refRe.test(argText)) {
+            matchedVar = { varName, origin };
+            break;
+          }
         }
       }
 
@@ -748,22 +1151,29 @@ export function findTaintedSinkCalls(
   return results;
 }
 
-/**
- * AST-backed DOM HTML sink detector: finds dynamic `.innerHTML = ...` / `.outerHTML = ...`
- * assignments (ignoring comments, static string literals, and DOMPurify/cross-file sanitized expressions).
- */
-export function findUnsafeDomHtmlAssignments(
+export function findTaintedSinkCalls(
   code: string,
+  calleeNames: readonly string[],
   filePath = 'module.ts',
   extraSanitizers?: readonly string[]
+): TaintedSinkMatch[] {
+  if (calleeNames.length === 0) return [];
+  if (!canContainAnyCallee(code, calleeNames)) return [];
+  if (!UNTRUSTED_SOURCE_TEXT_RE.test(code)) return [];
+  const entry = getOrParseCacheEntry(filePath, code);
+  if (!entry.parsed) return [];
+  return findTaintedSinkCallsFromParsed(entry, code, calleeNames, extraSanitizers);
+}
+
+function findUnsafeDomHtmlAssignmentsFromParsed(
+  parsed: ParsedSourceFile,
+  extraSanitizers?: readonly string[]
 ): UnsafeDomSinkMatch[] {
-  const parsed = parseSourceFile(filePath, code);
-  if (!parsed) return [];
   const { ts, sourceFile } = parsed;
   const extraSanitizerRe = buildExtraSanitizerCallRe(extraSanitizers);
   const matches: UnsafeDomSinkMatch[] = [];
 
-  const visit = (node: any): void => {
+  walkAst(ts, sourceFile, (node) => {
     if (
       ts.isBinaryExpression(node) &&
       (node.operatorToken.kind === ts.SyntaxKind.EqualsToken ||
@@ -788,9 +1198,21 @@ export function findUnsafeDomHtmlAssignments(
         }
       }
     }
-    ts.forEachChild(node, visit);
-  };
-
-  visit(sourceFile);
+  });
   return matches;
+}
+
+/**
+ * AST-backed DOM HTML sink detector: finds dynamic `.innerHTML = ...` / `.outerHTML = ...`
+ * assignments (ignoring comments, static string literals, and DOMPurify/cross-file sanitized expressions).
+ */
+export function findUnsafeDomHtmlAssignments(
+  code: string,
+  filePath = 'module.ts',
+  extraSanitizers?: readonly string[]
+): UnsafeDomSinkMatch[] {
+  if (!canContainUnsafeDomHtml(code)) return [];
+  const entry = getOrParseCacheEntry(filePath, code);
+  if (!entry.parsed) return [];
+  return findUnsafeDomHtmlAssignmentsFromParsed(entry.parsed, extraSanitizers);
 }

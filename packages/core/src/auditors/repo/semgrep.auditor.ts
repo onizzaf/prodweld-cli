@@ -269,20 +269,14 @@ export function createSemgrepAuditor(deps?: { runSemgrep?: SemgrepRunner }): Pro
         };
       }
 
-      const isFatalSemgrepErrors = Boolean(
-        hasValidResults &&
-          res.exitCode !== 0 &&
-          res.exitCode !== 1 &&
-          parsed!.results!.length === 0 &&
-          Array.isArray(parsed!.errors) &&
-          parsed!.errors.length > 0
-      );
+      const errorsCount = Array.isArray(parsed?.errors) ? parsed.errors.length : 0;
+      const isNonZeroFatalExit = res.exitCode !== 0 && res.exitCode !== 1;
+      const isZeroResultErrors = hasValidResults && parsed!.results!.length === 0 && errorsCount > 0;
 
-      if (res.error?.killed || !hasValidResults || isFatalSemgrepErrors) {
-        const errorsCount = Array.isArray(parsed?.errors) ? parsed.errors.length : 0;
+      if (res.error?.killed || !hasValidResults || isNonZeroFatalExit || isZeroResultErrors) {
         return {
-          status: 'PASS',
-          checksEvaluated: 1,
+          status: 'ERROR',
+          checksEvaluated: 0,
           findings: [buildUnavailableFinding(res, errorsCount)]
         };
       }

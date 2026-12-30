@@ -1,3 +1,5 @@
+import { parseCspDirectives } from '../../analysis/cspPolicyAnalyzer.js';
+import { parseUrlSafe } from '../../analysis/urlParseSafe.js';
 import type { AuditFinding, ProdWeldUrlAuditor } from '../../types.js';
 
 const PROBE_TIMEOUT_MS = 5_000;
@@ -145,17 +147,6 @@ function getHeaderCaseInsensitive(headers: Record<string, string>, name: string)
   return '';
 }
 
-function parseCspDirectives(csp: string): Map<string, string[]> {
-  const map = new Map<string, string[]>();
-  for (const rawPart of csp.split(';')) {
-    const tokens = rawPart.trim().split(/\s+/).filter(Boolean);
-    if (tokens.length === 0) continue;
-    const directive = tokens[0]!.toLowerCase();
-    map.set(directive, tokens.slice(1).map((t) => t.toLowerCase()));
-  }
-  return map;
-}
-
 function cspDirectiveAllowsStripeHost(
   directives: Map<string, string[]>,
   directiveName: 'script-src' | 'frame-src' | 'connect-src' | 'form-action',
@@ -204,11 +195,7 @@ function isLoopbackHost(hostname: string): boolean {
 }
 
 function safeParseUrl(raw: string, base: string): URL | null {
-  try {
-    return new URL(raw, base);
-  } catch {
-    return null;
-  }
+  return parseUrlSafe(raw, base);
 }
 
 async function fetchWithTimeout(
@@ -426,11 +413,23 @@ export function createPaymentReadinessAuditor(deps?: {
     async run(ctx) {
       const effectiveUrl = ctx.telemetry.finalUrl || ctx.url;
       const parsedBase = safeParseUrl(effectiveUrl, effectiveUrl) ?? safeParseUrl(ctx.url, ctx.url);
-      if (!parsedBase) {
+      if (!parsedBase || (parsedBase.protocol !== 'http:' && parsedBase.protocol !== 'https:')) {
         return {
-          status: 'PASS',
-          checksEvaluated: 1,
-          findings: []
+          status: 'ERROR',
+          checksEvaluated: 0,
+          findings: [
+            {
+              id: 'charter-unparseable-url',
+              auditorId: 'payment-readiness',
+              bugClass: 'broken-auth-or-checkout-return-url',
+              severity: 'P1',
+              title: 'Target URL could not be parsed as HTTP(S) for payment readiness audit',
+              detail:
+                'The payment readiness auditor received an invalid, unparseable, or non-HTTP(S) URL and could not inspect the page.',
+              evidence: `url=${effectiveUrl || ctx.url || '(empty)'}`,
+              recommendation: 'Provide a valid http:// or https:// target URL and re-run the audit.'
+            }
+          ]
         };
       }
 

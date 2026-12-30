@@ -99,46 +99,6 @@ const PACK_FORBIDDEN_PATTERNS: readonly RegExp[] = [
   /\bnpm\s+audit\b/i
 ];
 
-const FALLBACK_SOW_TEMPLATE = `# ProdWeld 1-Page Statement of Work (SOW) & Scan Consent
-
-**Provider:** ProdWeld — Operated by David Fazzino · Connecticut, USA · \`hello@prodweld.com\`
-**Client:** \`[Client Name / Company]\` · **Email:** \`[client@company.com]\` · **Target URL / Repo:** \`[URL or GitHub Repo]\`
-**Package:** \`[Snapshot $0 | Express $199 | Trial $399 | Sprint $499 | Due Diligence $750 | Agency Retainer $999/mo | Full Rescue $1,250 | Watch $49/mo]\`
-
-## 1. Explicit Authorization (Non-Destructive Scan Consent)
-Client confirms they own or have written authorization from the asset owner (including seller authorization for pre-acquisition Due Diligence or end-client authorization for Agency Retainer passes) to inspect the target URL and/or repository listed above. ProdWeld runs read-only automated checks and isolated local verification only — never destructive load testing, live database writes, or unauthorized penetration testing. Client will provide least-privilege repository collaborator access only and will **not** send live \`.env\` files, Stripe secret keys, or Supabase service-role credentials.
-
-## 2. Fixed Scope & Deliverables (All 7 Tiers)
-- **Live-Surface Snapshot ($0):** Read-only public URL check (no repo access required) highlighting baseline score and top blockers.
-- **Express Deep Audit ($199, 24–48h):** \`ArcCore\` + \`ArcCharter\` static + live URL report, \`WeldShield\` PDF/HTML/JSON/SARIF deliverables, prioritized fix roadmap, \`RED_TEAM_HUNT.md\`, and \`CURSOR_CLAUDE_FIX_PLAN.md\`. **Audit Credit:** 100% of $199 credited toward a $499 Hardening Sprint booked within 14 days.
-- **Hardening Sprint ($499, 48–72h):** Remediation PR fixing reported P0/P1 issues inside agreed scope, \`WeldGate\` GitHub Actions CI gate template, Before/After \`WeldShield\` PDF/HTML diff report, and Verified Clean SVG badge (strictly for eligible 95–100/100 PASS builds with 0 P0 and 0 P1).
-- **Micro-SaaS Technical Due Diligence ($750, 48h):** Pre-escrow audit combining \`ArcCore\` + \`ArcCharter\`, \`WeldXRay\`, \`WeldHistory\`, \`WeldDomain\`, \`WeldSupply\`, \`WeldHunt\`, \`WeldShield\` 2-page executive PDF, and \`CURSOR_CLAUDE_FIX_PLAN.md\`. **$250 Credit:** Credited toward a post-close Full Rescue ($1,250) booked within the **30-day credit window**.
-- **White-Label Agency Trial ($399, 48h) → Agency QA Retainer ($999/mo):** Trial covers 1 pre-launch pass; Retainer covers up to **3 client launches per calendar month** with full multi-auditor coverage, \`WeldCrawl\` 5-page sweep, custom-branded \`WeldShield\` PDF proof, Verified Clean badge (for eligible 95–100/100 PASS builds), and \`WeldWatch\` drift monitoring.
-- **Full Rescue + Compliance Pack ($1,250, 5 business days):** Everything in Sprint plus \`WeldFlow\` post-login flow checks, deep multi-event webhook/auth/DB/Python remediation, real regression tests replacing false greens, Verified Clean badge (for eligible 95–100/100 PASS builds), and a **14-day regression warranty** strictly covering defects fixed in the delivered PR.
-- **ProdWeld Drift Watch ($49/mo):** Optional weekly automated regression scans with Slack or Discord alerts.
-
-## 3. Scope Exclusions & SLA Clock-Start Rule
-- **Supported Scope:** Single deployable web or API application (JS/TS, React, Next.js, Vite, Supabase, Firebase, Stripe, GraphQL/tRPC, Docker/SQL, Python FastAPI/Flask/Django).
-- **Explicit Exclusions:** No ground-up rewrites, no net-new product features, no destructive live-database writes, and no secret or credential rotation inside client cloud accounts.
-- **SLA Clock-Start Rule:** Turnaround windows (24–48h / 48h / 48–72h / 5 business days) start **only after** confirmed payment, counter-signed 1-page SOW, and working least-privilege repo collaborator invite and/or staging URL access.
-
-## 4. Refund, Revision & Cancellation Policy
-- **100% Pre-Kickoff Refund:** Full refund anytime before scan kickoff or if ProdWeld declines an unsupported stack/scope.
-- **Delivered Digital Work:** Once an audit report or hardening PR is delivered, digital engineering work is final and covered by remediation and re-verification revisions (+ 14-day PR-scoped regression warranty on Full Rescue).
-- **Recurring Subscriptions:** \`Drift Watch ($49/mo)\` and \`Agency QA Retainer ($999/mo)\` cancel anytime before the next billing cycle via Stripe Customer Portal or \`hello@prodweld.com\`.
-
-## 5. Non-Attestation, Warranty & Liability Cap
-- Automated \`ArcCore\`, \`ArcCharter\`, and \`WeldShield\` checks are engineering pre-checks only and do **not** constitute formal SOC 2 attestation, ISO 27001 certification, legal GDPR advice, or certified WCAG legal compliance.
-- Client is responsible for rotating previously exposed credentials (including historical commits flagged by \`WeldHistory\`) and reviewing/merging delivered PRs. Post-delivery edits by the client or third-party AI tools are outside the 14-day warranty unless covered by Drift Watch or an active Agency Retainer.
-- **Liability Cap:** Total cumulative liability of ProdWeld and David Fazzino for any claim is strictly capped at the **total fees actually paid by the client for the specific engagement**.
-
-## 6. Acceptance & Signatures
-| Party | Name / Title | Signature or Email Acceptance | Date |
-| --- | --- | --- | --- |
-| Client | \`[Name / Title]\` | \`[Signature / Reply "Agreed"]\` | \`[YYYY-MM-DD]\` |
-| ProdWeld | David Fazzino, Operator | \`David Fazzino\` (\`hello@prodweld.com\`) | \`[YYYY-MM-DD]\` |
-`;
-
 const FALLBACK_HANDOFF_TEMPLATE = `# ProdWeld Hardening Sprint — Delivery Handoff
 
 ## Summary
@@ -146,7 +106,7 @@ const FALLBACK_HANDOFF_TEMPLATE = `# ProdWeld Hardening Sprint — Delivery Hand
 - **After Score:** {{AFTER_SCORE}}/100 (Grade {{AFTER_GRADE}})
 - **P0 Blockers Resolved:** {{P0_FIXED}}
 - **P1 High Issues Resolved:** {{P1_FIXED}}
-- **Regressions Introduced:** 0
+- **Regressions Introduced:** {{REGRESSIONS}}
 
 ## What Was Included
 1. \`scorecard.json\` & \`scorecard.html\` — \`WeldShield\`-sanitized verification scorecards.
@@ -181,17 +141,14 @@ function readFirstExisting(candidates: readonly string[]): string | undefined {
   return undefined;
 }
 
-function loadSowTemplate(): string {
+function loadSowTemplate(): string | undefined {
   const candidates = [
-    path.resolve(__dirname, 'templates', '05-one-page-sow-and-consent.md'),
-    path.resolve(__dirname, '..', 'templates', '05-one-page-sow-and-consent.md'),
     path.resolve(__dirname, 'launch-kit', '05-one-page-sow-and-consent.md'),
     path.resolve(__dirname, '..', 'launch-kit', '05-one-page-sow-and-consent.md'),
     path.resolve(__dirname, '..', '..', '..', '..', 'launch-kit', '05-one-page-sow-and-consent.md'),
-    path.resolve(process.cwd(), 'dist', 'templates', '05-one-page-sow-and-consent.md'),
     path.resolve(process.cwd(), 'launch-kit', '05-one-page-sow-and-consent.md')
   ];
-  return readFirstExisting(candidates) ?? FALLBACK_SOW_TEMPLATE;
+  return readFirstExisting(candidates);
 }
 
 function loadHandoffTemplate(): string {
@@ -352,14 +309,14 @@ function hydrateHandoffDocument(
       '## Deliverables Included (Read-Only Engagement)',
       fileBullets,
       '',
-      '> Note: This read-only package does not modify your repository or install `prodweld.config.ts` / CI workflow files. Upgrade to a Hardening Sprint ($499) or Full Rescue ($1,250) to have ProdWeld apply fixes and install `WeldGate` CI directly.',
+      '> Note: This read-only package does not modify your repository or install `prodweld.config.json` / CI workflow files. Upgrade to a Hardening Sprint or Full Rescue to apply fixes and install `WeldGate` CI directly.',
       '',
       '## Re-Verification Command',
       '```bash',
       'node dist/prodweld.mjs check:release --repo "." --out out/prodweld',
       '```',
       '',
-      '## Optional Ongoing Protection — ProdWeld Drift Watch ($49/mo)',
+      '## Optional Ongoing Protection — ProdWeld Drift Watch',
       'AI-generated edits and dependency updates cause silent drift over time. **ProdWeld Watch** runs weekly automated scans against your live production URL, tracks score drift, and alerts you immediately if any P0/P1 regression returns.',
       ''
     ].join('\n');
@@ -371,6 +328,7 @@ function hydrateHandoffDocument(
       .replaceAll('{{AFTER_GRADE}}', String(afterGrade))
       .replaceAll('{{P0_FIXED}}', String(p0Fixed))
       .replaceAll('{{P1_FIXED}}', String(p1Fixed))
+      .replaceAll('{{REGRESSIONS}}', regressionsLabel)
       .replace(
         /- \*\*Regressions Introduced:\*\* .*$/m,
         `- **Regressions Introduced:** ${regressionsLabel}`
@@ -392,7 +350,7 @@ export async function runClientPack(opts: ClientPackOptions): Promise<ClientPack
     throw new Error('clientPack requires a non-empty clientName.');
   }
 
-  const packageName = (opts.packageName ?? 'Express Deep Audit ($199)').trim() || 'Express Deep Audit ($199)';
+  const packageName = (opts.packageName ?? 'Express Deep Audit').trim() || 'Express Deep Audit';
   const clientSlug = slugifyClientName(clientName);
   const outDir = path.resolve(opts.outDir ?? path.join('out', 'client-packs', clientSlug));
   fs.mkdirSync(outDir, { recursive: true });
@@ -449,19 +407,22 @@ export async function runClientPack(opts: ClientPackOptions): Promise<ClientPack
 
   const writtenNames: string[] = [];
 
-  // 1. SOW_AND_SCAN_CONSENT.md
-  const sowText = hydrateSowDocument(
-    loadSowTemplate(),
-    {
-      clientName: safeClientName,
-      targetDisplay,
-      packageName: safePackageName,
-      dateIso
-    },
-    redactPaths
-  );
-  fs.writeFileSync(path.join(outDir, 'SOW_AND_SCAN_CONSENT.md'), sowText, 'utf8');
-  writtenNames.push('SOW_AND_SCAN_CONSENT.md');
+  // 1. SOW_AND_SCAN_CONSENT.md (emitted only when the internal SOW template exists on disk)
+  const sowTemplate = loadSowTemplate();
+  if (sowTemplate) {
+    const sowText = hydrateSowDocument(
+      sowTemplate,
+      {
+        clientName: safeClientName,
+        targetDisplay,
+        packageName: safePackageName,
+        dateIso
+      },
+      redactPaths
+    );
+    fs.writeFileSync(path.join(outDir, 'SOW_AND_SCAN_CONSENT.md'), sowText, 'utf8');
+    writtenNames.push('SOW_AND_SCAN_CONSENT.md');
+  }
 
   // 2. scorecard.json (WeldShield-sanitized public identifiers)
   fs.writeFileSync(

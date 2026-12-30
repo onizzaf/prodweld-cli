@@ -4,7 +4,7 @@
  * workspace packages, SvelteKit $lib, Vite resolve.alias, and multi-hop barrel re-exports.
  * Safe for Node CLI, browser bundles, and Cloudflare Workers (P7 allowlist).
  */
-import { stripJsCommentsPreserveLines } from '../auditors/repo/lexingHelpers.js';
+import { getStrippedCode } from '../auditors/repo/lexingHelpers.js';
 import type {
   AliasRule,
   AliasSourceKind,
@@ -642,7 +642,7 @@ function collectAliasRules(
   for (const viteRel of viteConfigs) {
     const entry = fileByPosix.get(viteRel);
     if (!entry) continue;
-    const text = stripJsCommentsPreserveLines(entry.readText());
+    const text = getStrippedCode(entry);
     const viteDir = dirnamePosix(viteRel);
     const aliasBlock = /\balias\s*:\s*\{([\s\S]{0,1200}?)\}/.exec(text);
     if (aliasBlock?.[1]) {
@@ -743,26 +743,36 @@ function matchAliasRules(
  * and multi-hop barrel re-exports deterministically under FORGE_V4_LIMITS.
  */
 export function resolveAliasesAndBarrels(
-  files: readonly RepoFileEntry[]
+  files: readonly RepoFileEntry[],
+  preclassifiedCodeFiles?: ReadonlyArray<{ rel: string; text: string; stripped: string }>
 ): AliasAndBarrelResolutionResult {
   const codeFiles: Array<{ rel: string; text: string; stripped: string }> = [];
   const knownFiles = new Set<string>();
   const lowerToCanonical = new Map<string, string>();
 
-  for (const file of files) {
-    const rel = normalizePosixPath(file.relPath);
-    if (TEST_OR_AUDITOR_RE.test(rel)) continue;
-    if (!CODE_EXT_RE.test(rel)) continue;
-    const text = file.readText();
-    if (!text) continue;
-    knownFiles.add(rel);
-    const low = rel.toLowerCase();
-    if (!lowerToCanonical.has(low)) lowerToCanonical.set(low, rel);
-    codeFiles.push({
-      rel,
-      text,
-      stripped: stripJsCommentsPreserveLines(text)
-    });
+  if (preclassifiedCodeFiles) {
+    for (const entry of preclassifiedCodeFiles) {
+      knownFiles.add(entry.rel);
+      const low = entry.rel.toLowerCase();
+      if (!lowerToCanonical.has(low)) lowerToCanonical.set(low, entry.rel);
+      codeFiles.push(entry);
+    }
+  } else {
+    for (const file of files) {
+      const rel = normalizePosixPath(file.relPath);
+      if (TEST_OR_AUDITOR_RE.test(rel)) continue;
+      if (!CODE_EXT_RE.test(rel)) continue;
+      const text = file.readText();
+      if (!text) continue;
+      knownFiles.add(rel);
+      const low = rel.toLowerCase();
+      if (!lowerToCanonical.has(low)) lowerToCanonical.set(low, rel);
+      codeFiles.push({
+        rel,
+        text,
+        stripped: getStrippedCode(file)
+      });
+    }
   }
 
   const { rules: aliasRules, cyclesBroken } = collectAliasRules(

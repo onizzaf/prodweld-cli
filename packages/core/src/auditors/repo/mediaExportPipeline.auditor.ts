@@ -1,5 +1,5 @@
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
-import { findLineNumber, stripJsCommentsPreserveLines } from './lexingHelpers.js';
+import { findLineNumber, getStrippedCode } from './lexingHelpers.js';
 
 const AUDITOR_ID = 'media-export-pipeline';
 const BUG_UNSAFE_CMD = 'unsafe-media-command-interpolation';
@@ -84,6 +84,13 @@ function isReturnedBrowserLaunch(code: string, matchIndex: number): boolean {
   return /\breturn\s+(?:await\s+)?$/.test(prefix) || /\bfunction\s+$/.test(prefix);
 }
 
+function isManagedByNodePipeline(code: string, matchIndex: number): boolean {
+  const prefix = code.slice(Math.max(0, matchIndex - 200), matchIndex);
+  // Node.js `pipeline(src, fs.createWriteStream(out))` automatically destroys/closes all streams on completion or error.
+  // `.pipe(writer)` does NOT auto-destroy on source error, so only `pipeline(` (not `.pipe(`) qualifies.
+  return /\bpipeline\s*\([^;{}]*$/.test(prefix);
+}
+
 export const auditor: ProdWeldRepoAuditor = {
   id: AUDITOR_ID,
   scope: 'repo',
@@ -112,7 +119,7 @@ export const auditor: ProdWeldRepoAuditor = {
       const raw = file.readText();
       if (!raw.trim()) continue;
       checksEvaluated++;
-      const code = stripJsCommentsPreserveLines(raw);
+      const code = getStrippedCode(file);
 
       if (PDF_GEN_SIGNAL_RE.test(code)) {
         sawPdfGenerator = true;
@@ -240,22 +247,26 @@ export const auditor: ProdWeldRepoAuditor = {
           });
         } else {
           MEDIA_WRITE_STREAM_RE.lastIndex = 0;
-          const sHit = MEDIA_WRITE_STREAM_RE.exec(code);
-          if (sHit && !hasFinallyCleanup(code, sHit.index)) {
-            const line = findLineNumber(raw, sHit.index);
-            findings.push({
-              id: `${BUG_UNCLOSED_HANDLE}-${normPath}-${line}`,
-              auditorId: AUDITOR_ID,
-              bugClass: BUG_UNCLOSED_HANDLE,
-              severity: 'P1',
-              title: `Media/PDF write stream lacks finally cleanup in ${normPath}`,
-              detail:
-                'Opening a PDF or media write stream without closing/destroying it inside a finally block can leave truncated output files or leaked descriptors.',
-              evidence: sHit[0].slice(0, 120),
-              filePath: normPath,
-              line,
-              recommendation: 'Ensure write streams are ended/destroyed in a finally block on success or error.'
-            });
+          let sHit: RegExpExecArray | null;
+          while ((sHit = MEDIA_WRITE_STREAM_RE.exec(code)) !== null) {
+            if (isManagedByNodePipeline(code, sHit.index)) continue;
+            if (!hasFinallyCleanup(code, sHit.index)) {
+              const line = findLineNumber(raw, sHit.index);
+              findings.push({
+                id: `${BUG_UNCLOSED_HANDLE}-${normPath}-${line}`,
+                auditorId: AUDITOR_ID,
+                bugClass: BUG_UNCLOSED_HANDLE,
+                severity: 'P1',
+                title: `Media/PDF write stream lacks finally cleanup in ${normPath}`,
+                detail:
+                  'Opening a PDF or media write stream without closing/destroying it inside a finally block can leave truncated output files or leaked descriptors.',
+                evidence: sHit[0].slice(0, 120),
+                filePath: normPath,
+                line,
+                recommendation: 'Ensure write streams are ended/destroyed in a finally block on success or error.'
+              });
+              break;
+            }
           }
         }
       }

@@ -1,5 +1,5 @@
 /**
- * Pure, zero-Node-dependency catalog of ProdWeld deterministic auto-fix codemods (34 verified safe codemods).
+ * Pure, zero-Node-dependency catalog of ProdWeld deterministic auto-fix codemods (36 verified safe codemods).
  * Safe to import from Node CLI, Vite browser bundles (Desktop & Cloud PWA), and Cloudflare Workers.
  * Explicitly registered in P7 BROWSER_WORKER_SAFE_MODULES.
  */
@@ -37,7 +37,9 @@ export type DeterministicCodemodId =
   | 'python-fastapi-cors-allowlist'
   | 'python-debug-mode-false'
   | 'tls-reject-unauthorized-true'
-  | 'electron-hardened-webpreferences';
+  | 'electron-hardened-webpreferences'
+  | 'github-actions-timeout-minutes'
+  | 'js-smooth-scroll-reduced-motion-guard';
 
 export interface DeterministicCodemodSpec {
   id: DeterministicCodemodId;
@@ -79,7 +81,9 @@ export const DETERMINISTIC_CODEMOD_CATALOG: readonly DeterministicCodemodSpec[] 
   { id: 'python-fastapi-cors-allowlist', bugClasses: ['python-cors-wildcard-or-debug'], description: 'Replace wildcard allow_origins=["*"] in Python FastAPI CORSMiddleware with an environment allowlist' },
   { id: 'python-debug-mode-false', bugClasses: ['python-cors-wildcard-or-debug'], description: 'Disable production debug=True / DEBUG = True flags in Python web backends' },
   { id: 'tls-reject-unauthorized-true', bugClasses: ['tls-verification-disabled'], description: 'Restore rejectUnauthorized: true and NODE_TLS_REJECT_UNAUTHORIZED = "1" TLS verification' },
-  { id: 'electron-hardened-webpreferences', bugClasses: ['electron-insecure-webpreferences'], description: 'Enforce nodeIntegration: false, contextIsolation: true, and webSecurity: true in Electron webPreferences' }
+  { id: 'electron-hardened-webpreferences', bugClasses: ['electron-insecure-webpreferences'], description: 'Enforce nodeIntegration: false, contextIsolation: true, and webSecurity: true in Electron webPreferences' },
+  { id: 'github-actions-timeout-minutes', bugClasses: ['ci-checkout-timeout-and-dockerfile-digest'], description: 'Add explicit timeout-minutes: 30 to deploy/release GitHub Actions jobs missing job timeouts' },
+  { id: 'js-smooth-scroll-reduced-motion-guard', bugClasses: ['js-smooth-scroll-reduced-motion'], description: 'Guard programmatic scrollTo/scrollIntoView({ behavior: "smooth" }) with prefers-reduced-motion matchMedia check' }
 ];
 
 export const AUTOFIXABLE_BUG_CLASSES: ReadonlySet<string> = new Set(

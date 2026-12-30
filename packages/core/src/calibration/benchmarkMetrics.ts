@@ -115,12 +115,15 @@ export function computeWilsonCi95(
  * - `youdenJ` returns `null` when `P === 0 || N === 0`.
  * - Wilson 95% CIs return `null` when `n === 0`.
  */
-export function computeBinaryBenchmarkMetrics(counts: {
-  tp: number;
-  fn: number;
-  fp: number;
-  tn: number;
-}): BinaryBenchmarkMetrics {
+export function computeBinaryBenchmarkMetrics(
+  counts: {
+    tp: number;
+    fn: number;
+    fp: number;
+    tn: number;
+  },
+  opts?: { minSampleGate?: number }
+): BinaryBenchmarkMetrics {
   const tp = Math.max(0, Math.floor(counts.tp));
   const fn = Math.max(0, Math.floor(counts.fn));
   const fp = Math.max(0, Math.floor(counts.fp));
@@ -129,22 +132,25 @@ export function computeBinaryBenchmarkMetrics(counts: {
   const totalPositive = tp + fn;
   const totalNegative = tn + fp;
   const predictedPositive = tp + fp;
+  const minSamples = opts?.minSampleGate ?? 0;
+  const belowMinGate =
+    minSamples > 0 && (totalPositive < minSamples || totalNegative < minSamples);
 
-  const tpr = totalPositive > 0 ? round6(tp / totalPositive) : null;
-  const fpr = totalNegative > 0 ? round6(fp / totalNegative) : null;
-  const precision = predictedPositive > 0 ? round6(tp / predictedPositive) : null;
+  const tpr = !belowMinGate && totalPositive > 0 ? round6(tp / totalPositive) : null;
+  const fpr = !belowMinGate && totalNegative > 0 ? round6(fp / totalNegative) : null;
+  const precision = !belowMinGate && predictedPositive > 0 ? round6(tp / predictedPositive) : null;
 
   let f1: number | null = null;
-  if (precision !== null && tpr !== null && precision + tpr > 0) {
+  if (!belowMinGate && precision !== null && tpr !== null && precision + tpr > 0) {
     f1 = round6((2 * precision * tpr) / (precision + tpr));
   }
 
   const denomSq = (tp + fp) * (tp + fn) * (tn + fp) * (tn + fn);
   const mcc =
-    denomSq > 0 ? round6((tp * tn - fp * fn) / Math.sqrt(denomSq)) : null;
+    !belowMinGate && denomSq > 0 ? round6((tp * tn - fp * fn) / Math.sqrt(denomSq)) : null;
 
   const youdenJ =
-    tpr !== null && fpr !== null ? round6(tpr - fpr) : null;
+    !belowMinGate && tpr !== null && fpr !== null ? round6(tpr - fpr) : null;
 
   return {
     tp,

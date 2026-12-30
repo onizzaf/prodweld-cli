@@ -131,7 +131,13 @@ export function computeScoreSummary(
   });
   const hasBlockingChain = blockingChains.length > 0;
 
-  const raw = 100 - p0Count * 15 - p1Count * 6 - p2Count * 2;
+  // Diminishing-returns per-severity saturation (caps sum to 100: 66 + 24 + 10)
+  // Exact continuity at n=1 (P0=-15 capped<=74, P1=-6, P2=-2) while preventing
+  // multi-finding repos from collapsing identically to 0/100 and rewarding every P0 fixed.
+  const p0Penalty = p0Count === 0 ? 0 : Math.min(66, Math.round(66 * (1 - Math.exp(-0.26 * p0Count))));
+  const p1Penalty = p1Count === 0 ? 0 : Math.min(24, Math.round(24 * (1 - Math.exp(-0.29 * p1Count))));
+  const p2Penalty = p2Count === 0 ? 0 : Math.min(10, Math.round(10 * (1 - Math.exp(-0.223 * p2Count))));
+  const raw = 100 - p0Penalty - p1Penalty - p2Penalty;
   let score = Math.max(0, Math.min(100, raw));
   if (p0Count > 0 || hasBlockingChain) {
     score = Math.min(score, 74);
