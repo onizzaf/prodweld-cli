@@ -1,7 +1,7 @@
 import { BUG_CLASS_FAMILY_MAP } from '../exchange/bugClassFamilyMap.js';
 import { mapAuditorIdToProprietaryName } from '../report/sanitization.js';
 import { isBlockingChain, resolveChainConfidence } from '../report/scoring.js';
-import { buildAndTraverseSecurityGraphV4 } from './securityGraphV4.js';
+import { buildAndTraverseSecurityGraphV4, type SecurityGraphV4Result } from './securityGraphV4.js';
 import {
   evaluateSymbolReachability,
   extractSymbolAdvisoriesFromFindings
@@ -30,6 +30,7 @@ import {
   fileStemKey,
   FORGE_V4_LIMITS,
   isAbsoluteNormalizedPath,
+  isEphemeralVerificationScriptPath,
   normalizeFileKey,
   normalizePosixPath
 } from './posixPathUtils.js';
@@ -610,8 +611,12 @@ const SEMANTIC_CHAIN_RULES: readonly SemanticChainRule[] = [
     chainType: 'desktop-local-exfiltration-fusion',
     title: 'Desktop Companion Local File Exfiltration Chain',
     severity: 'P0',
-    bucketA: (x) => isAnyFamily(x, DESKTOP_FAMILIES),
-    bucketB: (x) => isAnyFamily(x, LOCAL_SINK_FAMILIES),
+    bucketA: (x) =>
+      isAnyFamily(x, DESKTOP_FAMILIES) &&
+      !(x.finding.filePath && isEphemeralVerificationScriptPath(x.finding.filePath)),
+    bucketB: (x) =>
+      isAnyFamily(x, LOCAL_SINK_FAMILIES) &&
+      !(x.finding.filePath && isEphemeralVerificationScriptPath(x.finding.filePath)),
     impactSummary: (names, features) =>
       `${names.join(' + ')} link local desktop/companion exposure with unsafe file/command sinks — impacting ${features.join(', ')}.`,
     remediationLead: 'Bind companion APIs strictly to loopback with token/Host guards, then enforce path-separator traversal and command allowlists.'
@@ -2203,8 +2208,13 @@ export function correlateCompoundChains(
 ): {
   compoundChains: CompoundExploitChain[];
   featureImpacts: FeatureImpactSummary[];
+  securityGraph?: SecurityGraphV4Result;
 } {
-  if (findings.length === 0) {
+  const hasExternalChains =
+    (opts?.taintChains?.length ?? 0) > 0 ||
+    (opts?.contractDriftChains?.length ?? 0) > 0 ||
+    (opts?.agenticChains?.length ?? 0) > 0;
+  if (findings.length === 0 && !hasExternalChains) {
     return { compoundChains: [], featureImpacts: [] };
   }
 
@@ -2967,10 +2977,12 @@ export function correlateCompoundChains(
   }
 
   // Rule 13: SecurityGraphV4 Emergent Multi-Hop Chain Synthesis (Forge Fusion v4)
-  if (opts?.appContext && opts?.enableSecurityGraphV4 !== false) {
+  let securityGraph: SecurityGraphV4Result | undefined;
+  if (findings.length > 0 && opts?.appContext && opts?.enableSecurityGraphV4 !== false) {
     const graphResult = buildAndTraverseSecurityGraphV4(opts.appContext, findings, {
       symbolProofs
     });
+    securityGraph = graphResult;
     const nodeById = new Map(graphResult.nodes.map((n) => [n.id, n]));
     const emittedSignatures = new Set<string>();
     const coveredFindingIds = new Set<string>();
@@ -3239,5 +3251,9 @@ export function correlateCompoundChains(
   });
 
   const featureImpacts = buildFeatureImpacts(indexed, chains);
-  return { compoundChains: chains, featureImpacts };
+  return {
+    compoundChains: chains,
+    featureImpacts,
+    ...(securityGraph ? { securityGraph } : {})
+  };
 }

@@ -25,6 +25,12 @@ export interface AdaptiveCalibrationResult {
   loadedFpCount: number;
 }
 
+export const REPO_LOCAL_ADAPTIVE_SOURCE_ALLOWLIST = new Set<string>([
+  'prodweld-cli',
+  'prodweld-patch-breaker',
+  'prodweld-dashboard'
+]);
+
 function normalizeRelPath(p?: string): string {
   if (!p) return '';
   return p.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
@@ -43,6 +49,11 @@ function matchFpEntryForFinding(
   for (const fp of fps) {
     // Only active open/confirmed-fix repo-local FP feedback tunes heuristics; resolved/wont-fix entries must never hide future regressions
     if (fp.status === 'wont-fix' || fp.status === 'resolved') continue;
+    // Strict allowlist: only repo-local human/breaker sources may suppress or downgrade local findings
+    // (both exact-target and repo-wide). Cross-repo logs (weld-corpus-arbiter, bench-messy,
+    // wild-corpus-adjudication, weld-arbiter) must never auto-suppress unrelated local repositories,
+    // even when generic relative paths like src/app.ts happen to coincide.
+    if (!REPO_LOCAL_ADAPTIVE_SOURCE_ALLOWLIST.has(fp.sourceTool.trim().toLowerCase())) continue;
     if (fp.ruleId.toLowerCase() !== bc) continue;
     if (fp.auditorId && fp.auditorId.toLowerCase() !== aid && fp.auditorId !== '*') continue;
 
@@ -50,8 +61,6 @@ function matchFpEntryForFinding(
     if (fpTarget && normFile && (normFile === fpTarget || normFile.endsWith(`/${fpTarget}`))) {
       return { fp, exactTargetMatch: true };
     }
-    // Cross-repo wild corpus adjudication logs never auto-suppress unrelated local repos unless exact target matches
-    if (fp.sourceTool === 'wild-corpus-adjudication') continue;
     if (!bestRepoWide || fp.seenCount > bestRepoWide.seenCount) {
       bestRepoWide = fp;
     }

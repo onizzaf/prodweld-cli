@@ -1,6 +1,7 @@
 import { stripHtmlCommentsPreserveLines } from '../../../analysis/cspPolicyAnalyzer.js';
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../../types.js';
 import { findLineNumber, getStrippedCode } from '../lexingHelpers.js';
+import { getProductionFiles } from '../../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'disabled-button-a11y';
 const BUG_CLASS = 'unstyled-disabled-button';
@@ -420,11 +421,11 @@ export const disabledButtonA11yChecks: ProdWeldRepoAuditor = {
     'Detects disabled <button> elements in JSX, TSX, and HTML that omit explicit disabled visual cues in utility classes or repository CSS :disabled rules.',
   bugClasses: [BUG_CLASS, BUG_PORTAL_RACE, BUG_KEYPAD_CONTRACT],
   run(ctx) {
-    const cssIndex = buildDisabledCssIndex(ctx.files);
+    const cssIndex = buildDisabledCssIndex(getProductionFiles(ctx));
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replace(/\\/g, '/');
       if (SKIP_PATH_RE.test(normPath) || EXCLUDED_SOURCE_RE.test(normPath)) continue;
       const isMarkup = MARKUP_FILE_RE.test(normPath);

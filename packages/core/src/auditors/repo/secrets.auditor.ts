@@ -1,9 +1,10 @@
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
 import { getStrippedCode } from './lexingHelpers.js';
 import { CURATED_SECRET_PATTERNS, type SecretPattern } from './secretPatterns.js';
+import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const GIT_LOG_TIMEOUT_MS = 10_000;
 const GIT_LOG_MAX_BUFFER = 20 * 1024 * 1024;
@@ -1100,7 +1101,8 @@ function isPlaceholderSecretMatch(matched: string, addedLine: string, matchIndex
 function scanGitHistoryDiff(
   stdout: string,
   ignoreDirs: readonly string[],
-  ignoreFiles: readonly string[]
+  ignoreFiles: readonly string[],
+  onSecret?: (findingId: string, rawSecret: string) => void
 ): AuditFinding[] {
   const findings: AuditFinding[] = [];
   const seenKeys = new Set<string>();
@@ -1177,8 +1179,10 @@ function scanGitHistoryDiff(
         seenKeys.add(dedupKey);
 
         const patSlug = pat.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+        const historyFindingId = `secrets-history-${currentCommit}-${patSlug}-${currentFile}-${seenKeys.size}`;
+        onSecret?.(historyFindingId, matched);
         findings.push({
-          id: `secrets-history-${currentCommit}-${patSlug}-${currentFile}-${seenKeys.size}`,
+          id: historyFindingId,
           auditorId: 'secrets',
           bugClass: 'git-history-secret',
           severity: 'P0',
@@ -1208,8 +1212,11 @@ function scanGitHistoryDiff(
       if (seenKeys.has(dedupKey)) continue;
       seenKeys.add(dedupKey);
 
+      const historyDbFindingId = `secrets-history-${currentCommit}-db-uri-${currentFile}-${seenKeys.size}`;
+      onSecret?.(historyDbFindingId, pass);
+      onSecret?.(historyDbFindingId, match[0]);
       findings.push({
-        id: `secrets-history-${currentCommit}-db-uri-${currentFile}-${seenKeys.size}`,
+        id: historyDbFindingId,
         auditorId: 'secrets',
         bugClass: 'git-history-secret',
         severity: 'P0',
@@ -1275,23 +1282,62 @@ function isIgnoredByRootGitignore(repoRoot: string, relPath: string): { hasGitig
   }
 }
 
-function getTrackedEnvFiles(repoRoot: string): Set<string> | null {
-  try {
-    if (!fs.existsSync(path.join(repoRoot, '.git'))) return null;
-    const out = execFileSync('git', ['ls-files', '-z', '--', '*.env*', '.env*'], {
-      cwd: repoRoot,
-      encoding: 'utf8',
-      timeout: ENV_GITIGNORE_TIMEOUT_MS,
-      stdio: ['ignore', 'pipe', 'ignore']
-    });
-    const tracked = new Set<string>();
-    for (const entry of out.split('\0')) {
-      const clean = toPosix(entry).replace(/^\.\//, '').trim();
-      if (clean) tracked.add(clean);
+function getTrackedEnvFilesAsync(repoRoot: string): Promise<Set<string> | null> {
+  if (!fs.existsSync(path.join(repoRoot, '.git'))) {
+    return Promise.resolve(null);
+  }
+  return new Promise<Set<string> | null>((resolve) => {
+    try {
+      execFile(
+        'git',
+        ['ls-files', '-z', '--', '*.env*', '.env*'],
+        {
+          cwd: repoRoot,
+          encoding: 'utf8',
+          timeout: ENV_GITIGNORE_TIMEOUT_MS,
+          windowsHide: true
+        },
+        (err, stdout) => {
+          if (err) {
+            resolve(null);
+            return;
+          }
+          const tracked = new Set<string>();
+          for (const entry of (stdout ?? '').split('\0')) {
+            const clean = toPosix(entry).replace(/^\.\//, '').trim();
+            if (clean) tracked.add(clean);
+          }
+          resolve(tracked);
+        }
+      );
+    } catch {
+      resolve(null);
     }
-    return tracked;
-  } catch {
-    return null;
+  });
+}
+
+function recordEnvLineSecrets(
+  findingId: string,
+  envText: string,
+  recordRawSecret: (findingId: string, rawSecret: string | undefined) => void
+): void {
+  for (const rawLine of envText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eqIdx = line.indexOf('=');
+    if (eqIdx <= 0) continue;
+    let val = line.slice(eqIdx + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1).trim();
+    }
+    if (val.length <= 12) continue;
+    if (PLACEHOLDER_PAYLOAD_RE.test(val) || TEMPLATE_SYNTAX_RE.test(val) || REPEATED_CHAR_RUN_RE.test(val)) {
+      continue;
+    }
+    recordRawSecret(findingId, val);
   }
 }
 
@@ -1320,8 +1366,27 @@ export function createSecretsAuditor(deps?: {
         rawSecret: string;
       }> = [];
 
+      const recordRawSecret = (findingId: string, rawSecret: string | undefined): void => {
+        if (!ctx.recordEphemeralSecret || !rawSecret) return;
+        const trimmed = rawSecret.trim();
+        if (trimmed.length > 12) {
+          ctx.recordEphemeralSecret(findingId, trimmed);
+        }
+      };
+
+      const maxCommits =
+        ctx.gitHistoryLimit !== undefined && Number.isFinite(ctx.gitHistoryLimit) && ctx.gitHistoryLimit >= 0
+          ? Math.floor(ctx.gitHistoryLimit)
+          : DEFAULT_GIT_LOG_MAX_COMMITS;
       const hasGitDir = Boolean(ctx.repoRoot && fs.existsSync(path.join(ctx.repoRoot, '.git')));
-      const trackedEnvFiles = hasGitDir ? getTrackedEnvFiles(ctx.repoRoot) : null;
+      const shouldScanGitHistory =
+        !ctx.skipGitHistory && maxCommits > 0 && hasGitDir;
+
+      // Overlap async git ls-files + git log I/O with production file scanning (results appended deterministically)
+      const gitLogPromise: Promise<GitHistoryExecResult | null> = shouldScanGitHistory
+        ? runGitLog(ctx.repoRoot, maxCommits).catch(() => null)
+        : Promise.resolve(null);
+      const trackedEnvFiles = hasGitDir ? await getTrackedEnvFilesAsync(ctx.repoRoot) : null;
       const rootGitignoreCheckCache = new Map<string, { hasGitignore: boolean; ignored: boolean }>();
       const checkGitignore = (relPath: string) => {
         const cached = rootGitignoreCheckCache.get(relPath);
@@ -1333,7 +1398,7 @@ export function createSecretsAuditor(deps?: {
         return res;
       };
 
-      for (const file of ctx.files) {
+      for (const file of getProductionFiles(ctx)) {
         checksEvaluated++;
         const base = path.posix.basename(file.relPath);
         const ext = path.posix.extname(file.relPath).toLowerCase();
@@ -1355,8 +1420,10 @@ export function createSecretsAuditor(deps?: {
               continue;
             }
             const isNonGitWithGitignore = !hasGitDir && gi.hasGitignore && fileExistsOnDisk;
+            const envFindingId = `secrets-env-${file.relPath}`;
+            recordEnvLineSecrets(envFindingId, envText, recordRawSecret);
             findings.push({
-              id: `secrets-env-${file.relPath}`,
+              id: envFindingId,
               auditorId: 'secrets',
               bugClass: 'committed-env',
               severity: isNonGitWithGitignore ? 'P1' : 'P0',
@@ -1408,6 +1475,7 @@ export function createSecretsAuditor(deps?: {
               line,
               recommendation: pat.recommendation
             };
+            recordRawSecret(finding.id, match[0]);
             findings.push(finding);
             if (shouldVerifyLive && pat.verifyEndpoint && pendingVerifications.length < 10) {
               pendingVerifications.push({
@@ -1437,8 +1505,10 @@ export function createSecretsAuditor(deps?: {
             if (matchedLines.has(line)) return;
             matchedLines.add(line);
             const entropy = computeShannonEntropy(val).toFixed(2);
+            const highEntropyFindingId = `secrets-high-entropy-${file.relPath}-${line}`;
+            recordRawSecret(highEntropyFindingId, val);
             findings.push({
-              id: `secrets-high-entropy-${file.relPath}-${line}`,
+              id: highEntropyFindingId,
               auditorId: 'secrets',
               bugClass: 'secret-exposure',
               severity: 'P1',
@@ -1479,8 +1549,11 @@ export function createSecretsAuditor(deps?: {
             const index = match.index ?? 0;
             const line = findLineNumber(text, index);
             const redactedUri = redactDbUri(scheme, user ?? '', host);
+            const dbUriFindingId = `secrets-db-uri-${file.relPath}-${line}-${index}`;
+            recordRawSecret(dbUriFindingId, pass);
+            recordRawSecret(dbUriFindingId, match[0]);
             findings.push({
-              id: `secrets-db-uri-${file.relPath}-${line}-${index}`,
+              id: dbUriFindingId,
               auditorId: 'secrets',
               bugClass: 'secret-exposure',
               severity: 'P0',
@@ -1500,8 +1573,19 @@ export function createSecretsAuditor(deps?: {
             : null;
         if (clientLeak && !isTestOrAuditorFile(file.relPath) && !isExampleOrTemplateFile(file.relPath)) {
           const line = findLineNumber(text, clientLeak.index);
+          const clientLeakFindingId = `secrets-client-env-${file.relPath}-${line}`;
+          const lineStart = text.lastIndexOf('\n', clientLeak.index) + 1;
+          const lineEndIdx = text.indexOf('\n', clientLeak.index);
+          const matchedLine = text.slice(lineStart, lineEndIdx === -1 ? text.length : lineEndIdx);
+          const literalAssign = /[:=]\s*(['"`])([^'"`]{13,128})\1|[:=]\s*([A-Za-z0-9._+/=-]{13,128})(?:\s|$|#)/.exec(
+            matchedLine.slice(Math.max(0, clientLeak.index - lineStart + clientLeak[0].length))
+          );
+          const rawClientVal = literalAssign?.[2] ?? literalAssign?.[3];
+          if (rawClientVal && !PLACEHOLDER_PAYLOAD_RE.test(rawClientVal)) {
+            recordRawSecret(clientLeakFindingId, rawClientVal);
+          }
           findings.push({
-            id: `secrets-client-env-${file.relPath}-${line}`,
+            id: clientLeakFindingId,
             auditorId: 'secrets',
             bugClass: 'client-bundle-secret-leak',
             severity: 'P0',
@@ -1547,8 +1631,21 @@ export function createSecretsAuditor(deps?: {
             }
             if (!foundUnsafe) continue;
             const line = findLineNumber(text, lm.index);
+            const logFindingId = `secrets-log-leak-${file.relPath}-${line}`;
+            const rawLogArgs = extractLogArgs(text, parenIdx);
+            for (const litMatch of rawLogArgs.matchAll(/(['"`])([^'"`\r\n]{13,128})\1/g)) {
+              const rawLit = litMatch[2]?.trim();
+              if (
+                rawLit &&
+                !/\s/.test(rawLit) &&
+                !PLACEHOLDER_PAYLOAD_RE.test(rawLit) &&
+                !TEMPLATE_SYNTAX_RE.test(rawLit)
+              ) {
+                recordRawSecret(logFindingId, rawLit);
+              }
+            }
             findings.push({
-              id: `secrets-log-leak-${file.relPath}-${line}`,
+              id: logFindingId,
               auditorId: 'secrets',
               bugClass: 'log-secret-leakage',
               severity: 'P1',
@@ -1581,43 +1678,42 @@ export function createSecretsAuditor(deps?: {
         );
       }
 
-      const maxCommits =
-        ctx.gitHistoryLimit !== undefined && Number.isFinite(ctx.gitHistoryLimit) && ctx.gitHistoryLimit >= 0
-          ? Math.floor(ctx.gitHistoryLimit)
-          : DEFAULT_GIT_LOG_MAX_COMMITS;
-      const shouldScanGitHistory =
-        !ctx.skipGitHistory && maxCommits > 0 && fs.existsSync(path.join(ctx.repoRoot, '.git'));
-
       if (shouldScanGitHistory) {
         checksEvaluated++;
         try {
-          const gitRes = await runGitLog(ctx.repoRoot, maxCommits);
-          const timedOutOrTruncated = Boolean(
-            gitRes.error?.killed ||
-              gitRes.error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
-          );
-          const hasUsableDiff =
-            !gitRes.error?.killed &&
-            gitRes.error?.code !== 'ENOENT' &&
-            gitRes.stdout.trim().length > 0 &&
-            (gitRes.exitCode === 0 || /(?:^|\n)\+\+\+ /m.test(gitRes.stdout));
+          const gitRes = await gitLogPromise;
+          if (gitRes) {
+            const timedOutOrTruncated = Boolean(
+              gitRes.error?.killed ||
+                gitRes.error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+            );
+            const hasUsableDiff =
+              !gitRes.error?.killed &&
+              gitRes.error?.code !== 'ENOENT' &&
+              gitRes.stdout.trim().length > 0 &&
+              (gitRes.exitCode === 0 || /(?:^|\n)\+\+\+ /m.test(gitRes.stdout));
 
-          if (hasUsableDiff) {
-            findings.push(...scanGitHistoryDiff(gitRes.stdout, ctx.ignoreDirs, ctx.ignoreFiles));
-          } else if (timedOutOrTruncated) {
-            const limitLabel = `${maxCommits} commits`;
-            findings.push({
-              id: 'secrets-history-scan-truncated',
-              auditorId: 'secrets',
-              bugClass: 'git-history-secret',
-              severity: 'P2',
-              title: `Git history secret scan (${limitLabel}) timed out or truncated`,
-              detail:
-                'Bounded git commit history scanning did not finish within the safety timeout or buffer limit, so older commits may remain unverified.',
-              evidence: gitRes.error?.message ?? 'git log exceeded timeout or buffer limit',
-              recommendation:
-                'Review full repository git history with a dedicated secret scanner or tune --git-history-limit before shipping.'
-            });
+            if (hasUsableDiff) {
+              findings.push(
+                ...scanGitHistoryDiff(gitRes.stdout, ctx.ignoreDirs, ctx.ignoreFiles, (fid, raw) =>
+                  recordRawSecret(fid, raw)
+                )
+              );
+            } else if (timedOutOrTruncated) {
+              const limitLabel = `${maxCommits} commits`;
+              findings.push({
+                id: 'secrets-history-scan-truncated',
+                auditorId: 'secrets',
+                bugClass: 'git-history-secret',
+                severity: 'P2',
+                title: `Git history secret scan (${limitLabel}) timed out or truncated`,
+                detail:
+                  'Bounded git commit history scanning did not finish within the safety timeout or buffer limit, so older commits may remain unverified.',
+                evidence: gitRes.error?.message ?? 'git log exceeded timeout or buffer limit',
+                recommendation:
+                  'Review full repository git history with a dedicated secret scanner or tune --git-history-limit before shipping.'
+              });
+            }
           }
         } catch {
           // Fail-safe cleanly if git runner rejects unexpectedly

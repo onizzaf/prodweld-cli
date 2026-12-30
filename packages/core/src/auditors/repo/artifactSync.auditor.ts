@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AuditFinding, ProdWeldRepoAuditor, RepoFileEntry } from '../../types.js';
+import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const NON_INDEXABLE_PUBLIC_HTML = new Set([
   'index.html',
@@ -321,18 +322,18 @@ export function createArtifactSyncAuditor(deps?: {
       let checksEvaluated = 0;
 
       const fileMap = new Map<string, RepoFileEntry>();
-      for (const f of ctx.files) {
+      for (const f of getProductionFiles(ctx)) {
         fileMap.set(f.relPath, f);
       }
 
       // Run accidental noindex / bad canonical check independently of static publicRoots
       // so Next.js App Router / Vite SPAs without static robots.txt are always audited.
-      const noindexScan = scanAccidentalNoindexAndCanonical(ctx.files);
+      const noindexScan = scanAccidentalNoindexAndCanonical(getProductionFiles(ctx));
       findings.push(...noindexScan.findings);
 
       // Discover public roots containing robots.txt, sitemap.xml, or .well-known/security.txt
       const publicRoots = new Set<string>();
-      for (const f of ctx.files) {
+      for (const f of getProductionFiles(ctx)) {
         if (f.relPath === 'robots.txt' || f.relPath.endsWith('/robots.txt')) {
           publicRoots.add(posixDirname(f.relPath));
         } else if (f.relPath === 'sitemap.xml' || f.relPath.endsWith('/sitemap.xml')) {
@@ -496,7 +497,7 @@ export function createArtifactSyncAuditor(deps?: {
           }
 
           // Check static public/*.html pages directly under this public root
-          const directPublicHtml = ctx.files.filter((f) => {
+          const directPublicHtml = getProductionFiles(ctx).filter((f) => {
             if (posixDirname(f.relPath) !== root) return false;
             if (!f.relPath.toLowerCase().endsWith('.html')) return false;
             const base = path.posix.basename(f.relPath).toLowerCase();

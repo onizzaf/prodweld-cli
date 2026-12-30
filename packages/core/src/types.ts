@@ -323,6 +323,8 @@ export interface RepoAuditContext {
   scope: 'repo';
   repoRoot: string;
   files: readonly RepoFileEntry[];
+  /** Production-only files filtered through canonical isNonProductionPath(relPath, repoRoot). */
+  productionFiles?: readonly RepoFileEntry[];
   ignoreDirs: readonly string[];
   ignoreFiles: readonly string[];
   /** Opt-in live network checks (e.g. npm audit --json). Default false. */
@@ -339,6 +341,11 @@ export interface RepoAuditContext {
   capabilities?: TargetCapabilities;
   /** Shared app architecture context graph populated by ArcContext (PW-CONTEXT). */
   appContext?: AppContextGraph;
+  /**
+   * Memory-only per-audit collector for raw secret material seen pre-redaction by repo auditors.
+   * Values are HMAC-hashed immediately with a single per-audit random salt and never serialized.
+   */
+  recordEphemeralSecret?: (findingId: string, rawSecret: string) => void;
 }
 
 export interface NetworkRecord {
@@ -455,6 +462,8 @@ export interface UrlAuditContext {
   bola?: boolean;
   /** Evaluated CSP Level 3 / runtime mitigation profile for active URL audits. */
   runtimeMitigation?: RuntimeMitigationProfile;
+  /** Shared per-audit origin-wide probe cache deduplicating site-level checks across routes & browsers. */
+  originProbeCache?: Map<string, Promise<unknown>>;
 }
 
 export interface ProdWeldRepoAuditor {
@@ -491,6 +500,7 @@ export interface BugClassCoverageEntry {
 export interface SuppressedFindingRecord {
   findingId: string;
   bugClass: string;
+  severity?: FindingSeverity;
   filePath?: string;
   reason: string;
   owner: string;
@@ -1004,6 +1014,7 @@ export interface FileTaintSummary {
   filePath: string;
   functions: Array<{
     fnName: string;
+    isDefaultExport?: boolean;
     line: number;
     paramsTaintedToReturn: number[];
     sourcesRead: Array<{ sourceKind: TaintSourceKind; varName: string; line: number }>;
@@ -1258,6 +1269,8 @@ export interface KeystoneFixRecommendationV2 extends KeystoneFixRecommendation {
   codemodOrRecipeIds: string[];
   scoringBasis: KeystoneScoringBasis;
   minCutGroupId?: string;
+  /** Fallback file/URL targets resolved from the graph node & covered findings for graph-free What-If simulation. */
+  targetFiles?: string[];
 }
 
 export interface CounterfactualFixDiff {

@@ -1,5 +1,6 @@
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../../types.js';
 import { findLineNumber, getStrippedCode } from '../lexingHelpers.js';
+import { getProductionFiles } from '../../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'js-sandbox-template';
 const BUG_VM2 = 'vm2-sandbox-escape-usage';
@@ -107,7 +108,7 @@ export const jsSandboxTemplateChecks: ProdWeldRepoAuditor = {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const norm = file.relPath.replace(/\\/g, '/');
       if (SKIP_PATH_RE.test(norm)) continue;
 

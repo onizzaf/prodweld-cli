@@ -23,6 +23,7 @@ import {
   type FusionProposalStatus
 } from '../exchange/fusionProposals.js';
 import {
+  buildDeterministicFpId,
   ingestFalsePositives,
   loadFalsePositiveInbox,
   renderFpBacklogMarkdown,
@@ -243,21 +244,6 @@ function readRequiredString(value: unknown, fieldName: string): string {
     throw new DashboardHttpError(400, `${fieldName} must be a non-empty string.`);
   }
   return value.trim();
-}
-
-function buildDeterministicFpId(parts: {
-  auditorId: string;
-  ruleId: string;
-  reason: string;
-  sanitizedSnippet: string;
-}): string {
-  const norm = (v: string): string => v.trim().toLowerCase().replace(/\s+/g, ' ');
-  const digest = crypto
-    .createHash('sha256')
-    .update([norm(parts.auditorId), norm(parts.ruleId), norm(parts.reason), norm(parts.sanitizedSnippet)].join('::'))
-    .digest('hex')
-    .slice(0, 12);
-  return `fp-${digest}`;
 }
 
 function sanitizeScaffoldCommandArg(raw: string): string {
@@ -1059,7 +1045,7 @@ export async function startDashboardServer(
       if (requestedCodemodId && !validCodemodIds.has(requestedCodemodId)) {
         throw new DashboardHttpError(400, `Unknown WeldPatch codemodId "${requestedCodemodId}".`);
       }
-      const cfg = await loadProdWeldConfig(repoPath);
+      const cfg = await loadProdWeldConfig(repoPath, { trustDeclarativeJson: true, tier: 'fast' });
       const ignoreDirs = cfg.ignoreDirs ?? DEFAULT_IGNORE_DIRS;
       const ignoreFiles = cfg.ignoreFiles ?? [];
       const report = await runAudit({ tier: 'fast', repoPath, ignoreDirs, ignoreFiles });
@@ -1157,7 +1143,7 @@ export async function startDashboardServer(
         }
         codemodIds = matching;
       }
-      const cfg = await loadProdWeldConfig(repoPath);
+      const cfg = await loadProdWeldConfig(repoPath, { trustDeclarativeJson: true, tier: 'fast' });
       const resFix = await runVerifiedAutoFixWithChainZeroGate({
         repoPath,
         apply: true,
@@ -1579,7 +1565,9 @@ export async function startDashboardServer(
           : undefined;
       const badgeUrl = rawBadgeUrl !== undefined ? validateBadgeUrl(rawBadgeUrl) : undefined;
 
-      const cfg = repoPath ? await loadProdWeldConfig(repoPath) : {};
+      const cfg = repoPath
+        ? await loadProdWeldConfig(repoPath, { trustDeclarativeJson: true, tier: 'release' })
+        : {};
       const effectiveBrand = sanitizeBrandName(body.brand, sanitizeBrandName(cfg.brand, brand));
 
       const packId = store.generatePackId();

@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { Browser } from 'playwright';
 import { discoverAuditors } from '../registry/auditorLoader.js';
@@ -11,16 +12,15 @@ import {
   type EdgeFingerprintReport,
   type RuntimeStackSignal
 } from '../analysis/edgeFingerprint.js';
-import { extractDbSchemaGraph } from '../analysis/schemaExtractor.js';
 import { classifyScopeCoverage } from '../analysis/scopeCoverage.js';
 import {
   deriveSurfaceProfile,
   type DomSurfaceSignals,
   type SurfaceProfile
 } from '../analysis/surfaceSignals.js';
-import { extractTaintSummaries } from '../analysis/taintSummaryExtractor.js';
 import { evaluateInvariants } from '../invariants/invariantsEvaluator.js';
 import { validateInvariantsFile } from '../invariants/invariantsSchema.js';
+import { loadOrRefreshWarmContext } from '../mcp/warmContextCache.js';
 import {
   applyGovernedSuppressions,
   extractInlineSuppressions,
@@ -32,7 +32,7 @@ import {
 } from '../calibration/adaptiveCalibration.js';
 import { adjudicateReportFindings } from './findingAdjudicator.js';
 import { correlateAgenticFlowChains } from './agenticFlowCorrelator.js';
-import { buildAppContextGraphV2, summarizeAppContextV2 } from './appContextGraph.js';
+import { summarizeAppContextV2 } from './appContextGraph.js';
 import { correlateCompoundChains } from './compoundChainCorrelator.js';
 import { correlateContractDriftChains } from './contractDriftCorrelator.js';
 import { rankKeystoneFixesWithTelemetry } from './keystoneFixRanker.js';
@@ -1454,8 +1454,10 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
     throw new Error('Playwright storageStatePath cannot be empty.');
   }
 
-  const outDir = path.resolve(options.outDir ?? path.join(process.cwd(), 'out', 'audit'));
-  fs.mkdirSync(outDir, { recursive: true });
+  const explicitOutDir = options.outDir ? path.resolve(options.outDir) : undefined;
+  if (explicitOutDir) {
+    fs.mkdirSync(explicitOutDir, { recursive: true });
+  }
 
   const allAuditors = options.auditors ? [...options.auditors] : await discoverAuditors();
   const filterSet = options.onlyAuditorIds ? new Set(options.onlyAuditorIds) : undefined;
@@ -1533,6 +1535,31 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
     };
   };
 
+  // Memory-only per-audit ephemeral secret collector (hashed immediately with a single per-audit random salt; never serialized)
+  const scanSalt = crypto.randomBytes(16);
+  const ephemeralSecretFingerprints: EphemeralScanHints['staticSecretFingerprints'] = [];
+  const seenEphemeralSecretKeys = new Set<string>();
+  const recordEphemeralSecret = (findingId: string, rawSecret: string): void => {
+    if (ephemeralSecretFingerprints.length >= 64) return;
+    const trimmed = rawSecret.trim();
+    if (trimmed.length <= 12) return;
+    const hmacSha256Prefix16 = crypto
+      .createHmac('sha256', scanSalt)
+      .update(trimmed)
+      .digest('hex')
+      .slice(0, 16);
+    const dedupKey = `${findingId}::${hmacSha256Prefix16}`;
+    if (seenEphemeralSecretKeys.has(dedupKey)) return;
+    seenEphemeralSecretKeys.add(dedupKey);
+    const redactedHint =
+      trimmed.length > 10 ? `${trimmed.slice(0, 4)}...${trimmed.slice(-4)}` : '***';
+    ephemeralSecretFingerprints.push({
+      findingId,
+      hmacSha256Prefix16,
+      redactedHint
+    });
+  };
+
   // --- REPO AUDITS ---
   if (options.repoPath) {
     throwIfAborted(options.signal, options.onProgress);
@@ -1545,20 +1572,16 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
       completed: completedAuditors,
       total: totalAuditors
     });
-    const files = collectRepoFiles(repoRoot, ignoreDirs, ignoreFiles);
-    scannedFilesList = files;
-    scannedFilesCount = files.length;
     await runWithAstCache(async () => {
-      const dbSchema = extractDbSchemaGraph(files);
-      const graphV2 = buildAppContextGraphV2(files, { dbSchema });
-      const taintSummaries = extractTaintSummaries(files, graphV2);
-      if (Object.keys(taintSummaries).length > 0) {
-        graphV2.taintSummaries = taintSummaries;
-      }
-      appContext = graphV2;
-      if (options.exportGraph && options.outDir) {
+      const warm = loadOrRefreshWarmContext(repoRoot, { ignoreDirs, ignoreFiles });
+      const files = warm.files;
+      const productionFiles = warm.productionFiles;
+      scannedFilesList = files;
+      scannedFilesCount = files.length;
+      appContext = warm.appContext;
+      if (options.exportGraph && explicitOutDir) {
         fs.writeFileSync(
-          path.join(outDir, 'arccontext-v2.json'),
+          path.join(explicitOutDir, 'arccontext-v2.json'),
           `${JSON.stringify(appContext, null, 2)}\n`,
           'utf8'
         );
@@ -1579,6 +1602,7 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
         scope: 'repo',
         repoRoot,
         files,
+        productionFiles,
         ignoreDirs,
         ignoreFiles,
         online: Boolean(options.online),
@@ -1587,6 +1611,7 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
         ...(options.skipGitHistory ? { skipGitHistory: true } : {}),
         ...(options.verifySecrets ? { verifySecrets: true } : {}),
         appContext,
+        recordEphemeralSecret,
         ...(effectiveCapabilities ? { capabilities: effectiveCapabilities } : {})
       };
       const changedScope = resolveChangedFilesScope(repoRoot, options.changedFiles, options.baseRef);
@@ -1683,6 +1708,7 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
         : undefined;
 
     let ephemeralServer: Awaited<ReturnType<typeof startStaticPreviewServer>> | undefined;
+    let ephemeralUrlOutDir: string | undefined;
     const activeBrowsers: Browser[] = [];
     const onAbort = (): void => {
       for (const b of activeBrowsers) {
@@ -1693,6 +1719,9 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
     options.signal?.addEventListener('abort', onAbort, { once: true });
 
     try {
+      const urlBaseOutDir =
+        explicitOutDir ??
+        (ephemeralUrlOutDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prodweld-url-audit-')));
       const browserEngines = normalizeBrowserList(options.browsers);
       const effectiveCapabilities = buildEffectiveCapabilities();
       const effectivePerfBudget = Boolean(options.perfBudget || effectiveCapabilities?.perfBudget);
@@ -1742,6 +1771,34 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
 
       const allOutcomes: RouteRunOutcome[] = [];
       const multiBrowser = browserEngines.length > 1;
+      const originProbeCache = new Map<string, Promise<unknown>>();
+
+      // Hoist ephemeralHints, scanSalt, and built JS chunk manifest discovery ONCE outside the per-browser x per-route loop
+      const hoistedEphemeralHints: EphemeralScanHints | undefined =
+        options.repoPath || options.staticDir
+          ? (() => {
+              const sensitiveCols = new Set<string>();
+              const tables = (appContext as Partial<ArcContextGraphV2> | undefined)?.dbSchema?.tables;
+              if (tables) {
+                for (const tbl of Object.values(tables)) {
+                  for (const col of tbl.columns) {
+                    if (col.isPii || col.isSecret) {
+                      sensitiveCols.add(col.name);
+                    }
+                  }
+                }
+              }
+              const manifestPaths = collectBuiltJsChunkManifestPaths(
+                options.repoPath,
+                options.staticDir
+              );
+              return {
+                manifestPaths,
+                staticSecretFingerprints: [...ephemeralSecretFingerprints],
+                staticSensitiveColumns: [...sensitiveCols]
+              };
+            })()
+          : undefined;
 
       for (let bIdx = 0; bIdx < browserEngines.length; bIdx++) {
         const browserName = browserEngines[bIdx]!;
@@ -1769,12 +1826,12 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
         const isPrimaryRoot = routeIndex === 0 && isPrimaryBrowser;
         const slug = routeToSlug(route);
         const routeOutDir = isPrimaryRoot && routeList.length === 1
-          ? outDir
+          ? urlBaseOutDir
           : isPrimaryRoot
-            ? outDir
+            ? urlBaseOutDir
             : multiBrowser && !isPrimaryBrowser
-              ? path.join(outDir, 'browsers', browserName, slug)
-              : path.join(outDir, 'routes', slug);
+              ? path.join(urlBaseOutDir, 'browsers', browserName, slug)
+              : path.join(urlBaseOutDir, 'routes', slug);
         fs.mkdirSync(routeOutDir, { recursive: true });
 
         const context = await browser.newContext({
@@ -2032,64 +2089,6 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
             networkRecords: [...networkRecords]
           };
 
-          const scanSalt = crypto.randomBytes(16);
-          const ephemeralHints: EphemeralScanHints | undefined = options.repoPath
-            ? (() => {
-                const secretBugClasses = new Set([
-                  'secret-exposure',
-                  'committed-env',
-                  'env-secret-committed',
-                  'client-bundle-secret-leak',
-                  'hardcoded-secret',
-                  'private-key-material',
-                  'client-service-role-key',
-                  'rsc-closure-capture-leak',
-                  'next-public-secret-leak'
-                ]);
-                const fingerprints: EphemeralScanHints['staticSecretFingerprints'] = [];
-                for (const f of allFindings) {
-                  if (fingerprints.length >= 32) break;
-                  if (!secretBugClasses.has(f.bugClass)) continue;
-                  const hay = `${f.evidence ?? ''} ${f.detail ?? ''}`;
-                  const tokenMatch = /\b[A-Za-z0-9._-]{16,128}\b/.exec(hay);
-                  if (!tokenMatch?.[0]) continue;
-                  const tok = tokenMatch[0];
-                  const hmacSha256Prefix16 = crypto
-                    .createHmac('sha256', scanSalt)
-                    .update(tok)
-                    .digest('hex')
-                    .slice(0, 16);
-                  const redactedHint =
-                    tok.length > 10 ? `${tok.slice(0, 4)}...${tok.slice(-4)}` : '***';
-                  fingerprints.push({
-                    findingId: f.id,
-                    hmacSha256Prefix16,
-                    redactedHint
-                  });
-                }
-                const sensitiveCols = new Set<string>();
-                const tables = (appContext as Partial<ArcContextGraphV2> | undefined)?.dbSchema?.tables;
-                if (tables) {
-                  for (const tbl of Object.values(tables)) {
-                    for (const col of tbl.columns) {
-                      if (col.isPii || col.isSecret) {
-                        sensitiveCols.add(col.name);
-                      }
-                    }
-                  }
-                }
-                const manifestPaths = collectBuiltJsChunkManifestPaths(
-                  options.repoPath,
-                  options.staticDir
-                );
-                return {
-                  manifestPaths,
-                  staticSecretFingerprints: fingerprints,
-                  staticSensitiveColumns: [...sensitiveCols]
-                };
-              })()
-            : undefined;
-
           const urlCtx: UrlAuditContext & {
             ephemeralHints?: EphemeralScanHints;
             scanSalt?: Buffer;
@@ -2117,9 +2116,10 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
             ...(options.tenantBToken ? { tenantBToken: options.tenantBToken } : {}),
             ...(options.bola ? { bola: true } : {}),
             runtimeMitigation: routeRuntimeMitigation,
+            originProbeCache,
             ...(isPrimaryRoot && options.smokeFlows !== undefined ? { smokeFlows: options.smokeFlows } : {}),
             ...(appContext ? { appContext } : {}),
-            ...(ephemeralHints ? { ephemeralHints, scanSalt } : {})
+            ...(hoistedEphemeralHints ? { ephemeralHints: hoistedEphemeralHints, scanSalt } : {})
           };
 
           const orderedRouteAuditors = [
@@ -2144,9 +2144,15 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
             try {
               const out = await auditor.run(urlCtx as never);
               if (out.artifacts) {
+                const nextDesktopPath = explicitOutDir
+                  ? (out.artifacts.desktopScreenshotPath ?? routeShots?.desktopPath)
+                  : undefined;
+                const nextMobilePath = explicitOutDir
+                  ? (out.artifacts.mobileScreenshotPath ?? routeShots?.mobilePath)
+                  : undefined;
                 routeShots = {
-                  desktopPath: out.artifacts.desktopScreenshotPath ?? routeShots?.desktopPath,
-                  mobilePath: out.artifacts.mobileScreenshotPath ?? routeShots?.mobilePath,
+                  ...(nextDesktopPath ? { desktopPath: nextDesktopPath } : {}),
+                  ...(nextMobilePath ? { mobilePath: nextMobilePath } : {}),
                   desktopDataUri: out.artifacts.desktopDataUri ?? routeShots?.desktopDataUri,
                   mobileDataUri: out.artifacts.mobileDataUri ?? routeShots?.mobileDataUri
                 };
@@ -2348,6 +2354,9 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
       if (ephemeralServer) {
         await ephemeralServer.close().catch(() => {});
       }
+      if (ephemeralUrlOutDir) {
+        fs.rmSync(ephemeralUrlOutDir, { recursive: true, force: true });
+      }
     }
   } else if (urlAuditors.length > 0 && options.tier === 'release' && !options.onlyAuditorIds) {
     for (const auditor of urlAuditors) {
@@ -2462,15 +2471,18 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
   const taintChains = arcV2 ? correlateTaintLiteChains(arcV2, finalFindings) : [];
   const contractDriftChains = arcV2 ? correlateContractDriftChains(arcV2, finalFindings) : [];
   const agenticChains = arcV2 ? correlateAgenticFlowChains(arcV2, finalFindings) : [];
-  const { compoundChains: rawChains, featureImpacts } = correlateCompoundChains(finalFindings, {
-    liveUrl: effectiveLiveUrl,
-    runtimeMitigation,
-    appContext,
-    strictCve: options.strictCve,
-    taintChains,
-    contractDriftChains,
-    agenticChains
-  });
+  const { compoundChains: rawChains, featureImpacts, securityGraph } = correlateCompoundChains(
+    finalFindings,
+    {
+      liveUrl: effectiveLiveUrl,
+      runtimeMitigation,
+      appContext,
+      strictCve: options.strictCve,
+      taintChains,
+      contractDriftChains,
+      agenticChains
+    }
+  );
   const urlFindingsForFusion = finalFindings.filter((f) => Boolean(f.url));
   const compoundChains = attachLiveProofToChains(
     rawChains,
@@ -2565,8 +2577,9 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
     summary.overturnedCount = overturnedFindings.length;
   }
 
-  // Keystone Chain-Breaker ranking (Tarjan SCC + CHK dominators + bounded Dinic min-cut when ArcContext v2 is active)
-  const graphResult = arcV2 ? buildAndTraverseSecurityGraphV4(arcV2, finalFindings) : undefined;
+  // Keystone Chain-Breaker ranking (reusing single-pass SecurityGraphV4Result with symbolProofs intact)
+  const graphResult =
+    securityGraph ?? (arcV2 ? buildAndTraverseSecurityGraphV4(arcV2, finalFindings) : undefined);
   const keystoneTelemetry = arcV2
     ? rankKeystoneFixesWithTelemetry(finalFindings, compoundChains, 5, {
         appContext: arcV2,

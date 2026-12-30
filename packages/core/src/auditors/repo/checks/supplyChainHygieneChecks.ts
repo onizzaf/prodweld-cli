@@ -1,4 +1,5 @@
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../../types.js';
+import { getProductionFiles } from '../../../runner/posixPathUtils.js';
 
 const RISKY_SCRIPT_KEYS = ['preinstall', 'install', 'postinstall', 'prepublish'] as const;
 const RISKY_SCRIPT_CMD_RE =
@@ -7,6 +8,27 @@ const UNPINNED_DEP_RE = /^(?:git\+(?:https?|ssh):\/\/|github:|gitlab:|bitbucket:
 const COMMIT_SHA_PIN_RE = /#[0-9a-f]{40}$/i;
 const REGISTRY_TIMEOUT_MS = 3_000;
 const MAX_ONLINE_CHECKS = 40;
+const REGISTRY_HEAD_CONCURRENCY = 6;
+
+async function mapBoundedConcurrent<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const i = nextIdx++;
+        if (i >= items.length) break;
+        results[i] = await worker(items[i]!, i);
+      }
+    })
+  );
+  return results;
+}
 
 const BENIGN_NATIVE_INSTALL_PKGS = new Set([
   'esbuild',
@@ -253,34 +275,42 @@ export async function checkHallucinatedPypiDependenciesOnline(
   }
 
   const candidates = [...pkgNames].filter((n) => !TYPOSQUAT_POPULAR_PYPI.has(n)).slice(0, MAX_ONLINE_CHECKS);
-  for (const depName of candidates) {
-    checksEvaluated++;
-    const registryUrl = `https://pypi.org/pypi/${encodeURIComponent(depName)}/json`;
-    try {
-      const signal =
-        typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-          ? AbortSignal.timeout(timeoutMs)
-          : undefined;
-      const res = await fetchFn(registryUrl, {
-        method: 'HEAD',
-        ...(signal ? { signal } : {})
-      });
-      if (res.status === 404) {
-        findings.push({
-          id: `hallucinated-pypi-dep-${relPath}-${depName}`,
-          auditorId: 'supply-chain-hygiene',
-          bugClass: 'hallucinated-dependency-package',
-          severity: 'P0',
-          title: `Unpublished or hallucinated PyPI dependency "${depName}" in ${relPath}`,
-          detail: `PyPI returned HTTP 404 for "${depName}". AI-hallucinated or non-existent PyPI packages are prime slopsquatting targets.`,
-          evidence: `HEAD ${registryUrl} -> HTTP 404`,
-          filePath: relPath,
-          recommendation: `Verify the exact PyPI package name or remove "${depName}" from ${relPath}.`
+  checksEvaluated = candidates.length;
+  const perCandidate = await mapBoundedConcurrent(
+    candidates,
+    REGISTRY_HEAD_CONCURRENCY,
+    async (depName): Promise<AuditFinding | null> => {
+      const registryUrl = `https://pypi.org/pypi/${encodeURIComponent(depName)}/json`;
+      try {
+        const signal =
+          typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+            ? AbortSignal.timeout(timeoutMs)
+            : undefined;
+        const res = await fetchFn(registryUrl, {
+          method: 'HEAD',
+          ...(signal ? { signal } : {})
         });
+        if (res.status === 404) {
+          return {
+            id: `hallucinated-pypi-dep-${relPath}-${depName}`,
+            auditorId: 'supply-chain-hygiene',
+            bugClass: 'hallucinated-dependency-package',
+            severity: 'P0',
+            title: `Unpublished or hallucinated PyPI dependency "${depName}" in ${relPath}`,
+            detail: `PyPI returned HTTP 404 for "${depName}". AI-hallucinated or non-existent PyPI packages are prime slopsquatting targets.`,
+            evidence: `HEAD ${registryUrl} -> HTTP 404`,
+            filePath: relPath,
+            recommendation: `Verify the exact PyPI package name or remove "${depName}" from ${relPath}.`
+          };
+        }
+      } catch {
+        // Transient network error never triggers a false P0 failure
       }
-    } catch {
-      // Transient network error never triggers a false P0 failure
+      return null;
     }
+  );
+  for (const finding of perCandidate) {
+    if (finding) findings.push(finding);
   }
 
   return { findings, checksEvaluated };
@@ -312,38 +342,46 @@ export async function checkHallucinatedDependenciesOnline(
     })
     .slice(0, MAX_ONLINE_CHECKS);
 
-  for (const [depName, spec] of entries) {
-    checksEvaluated++;
-    const encoded = depName.startsWith('@')
-      ? `@${encodeURIComponent(depName.slice(1))}`
-      : encodeURIComponent(depName);
-    const registryUrl = `https://registry.npmjs.org/${encoded}`;
+  checksEvaluated = entries.length;
+  const perEntry = await mapBoundedConcurrent(
+    entries,
+    REGISTRY_HEAD_CONCURRENCY,
+    async ([depName, spec]): Promise<AuditFinding | null> => {
+      const encoded = depName.startsWith('@')
+        ? `@${encodeURIComponent(depName.slice(1))}`
+        : encodeURIComponent(depName);
+      const registryUrl = `https://registry.npmjs.org/${encoded}`;
 
-    try {
-      const signal =
-        typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-          ? AbortSignal.timeout(timeoutMs)
-          : undefined;
-      const res = await fetchFn(registryUrl, {
-        method: 'HEAD',
-        ...(signal ? { signal } : {})
-      });
-      if (res.status === 404) {
-        findings.push({
-          id: `hallucinated-dep-${relPath}-${depName}`,
-          auditorId: 'supply-chain-hygiene',
-          bugClass: 'hallucinated-dependency-package',
-          severity: 'P0',
-          title: `Unpublished or hallucinated npm dependency "${depName}" in ${relPath}`,
-          detail: `The npm registry returned HTTP 404 for "${depName}" (${spec}). AI-invented or deleted package names are high-risk slopsquatting targets.`,
-          evidence: `HEAD ${registryUrl} -> HTTP 404`,
-          filePath: relPath,
-          recommendation: `Verify the exact package name or remove "${depName}" from dependencies before installing in CI or production.`
+      try {
+        const signal =
+          typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+            ? AbortSignal.timeout(timeoutMs)
+            : undefined;
+        const res = await fetchFn(registryUrl, {
+          method: 'HEAD',
+          ...(signal ? { signal } : {})
         });
+        if (res.status === 404) {
+          return {
+            id: `hallucinated-dep-${relPath}-${depName}`,
+            auditorId: 'supply-chain-hygiene',
+            bugClass: 'hallucinated-dependency-package',
+            severity: 'P0',
+            title: `Unpublished or hallucinated npm dependency "${depName}" in ${relPath}`,
+            detail: `The npm registry returned HTTP 404 for "${depName}" (${spec}). AI-invented or deleted package names are high-risk slopsquatting targets.`,
+            evidence: `HEAD ${registryUrl} -> HTTP 404`,
+            filePath: relPath,
+            recommendation: `Verify the exact package name or remove "${depName}" from dependencies before installing in CI or production.`
+          };
+        }
+      } catch {
+        // Transient network error never triggers a false P0 failure
       }
-    } catch {
-      // Transient network error never triggers a false P0 failure
+      return null;
     }
+  );
+  for (const finding of perEntry) {
+    if (finding) findings.push(finding);
   }
 
   return { findings, checksEvaluated };
@@ -365,15 +403,15 @@ export function createSupplyChainHygieneChecks(opts?: SupplyChainCheckOptions): 
       const findings: AuditFinding[] = [];
       let checksEvaluated = 0;
 
-      const pkgFiles = ctx.files.filter((f) => {
+      const pkgFiles = getProductionFiles(ctx).filter((f) => {
         const base = f.relPath.split('/').pop()?.toLowerCase();
         return base === 'package.json';
       });
-      const lockFiles = ctx.files.filter((f) => {
+      const lockFiles = getProductionFiles(ctx).filter((f) => {
         const base = f.relPath.split('/').pop()?.toLowerCase();
         return base === 'package-lock.json';
       });
-      const pythonDepFiles = ctx.files.filter((f) => {
+      const pythonDepFiles = getProductionFiles(ctx).filter((f) => {
         const base = f.relPath.split('/').pop()?.toLowerCase() ?? '';
         return base === 'pyproject.toml' || /^requirements(?:[-_.][^/]*)?\.txt$/i.test(base);
       });

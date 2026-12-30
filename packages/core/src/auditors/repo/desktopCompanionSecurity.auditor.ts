@@ -7,6 +7,7 @@ import {
 } from '../../analysis/astHelper.js';
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
 import { findLineNumber, getStrippedCode } from './lexingHelpers.js';
+import { getProductionFiles, isEphemeralVerificationScriptPath } from '../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'desktop-companion-security';
 const BUG_ELECTRON_PREFS = 'electron-insecure-webpreferences';
@@ -174,7 +175,7 @@ export const auditor: ProdWeldRepoAuditor = {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replace(/\\/g, '/');
       if (SKIP_PATH_RE.test(normPath)) continue;
 
@@ -390,7 +391,9 @@ export const auditor: ProdWeldRepoAuditor = {
           }
         }
 
-        // Skip missing-guard check for purely static ephemeral preview servers or read-only scripts/ loopback servers
+        // Skip missing-guard check for purely static ephemeral preview servers, ephemeral QA/verification harnesses,
+        // or read-only scripts/ loopback servers (keep production apps/desktop*, electron/, src/server/, server/ guarded).
+        const isEphemeralVerificationHarness = isEphemeralVerificationScriptPath(normPath);
         const isEphemeralStaticOnly =
           STATIC_EPHEMERAL_ONLY_RE.test(stripped) && !MUTATING_OR_API_SERVER_RE.test(stripped);
         const isReadOnlyLoopbackScript =
@@ -398,7 +401,12 @@ export const auditor: ProdWeldRepoAuditor = {
           LOOPBACK_BIND_RE.test(stripped) &&
           !STRICT_API_OR_MUTATION_RE.test(stripped);
 
-        if (!isEphemeralStaticOnly && !isReadOnlyLoopbackScript && MUTATING_OR_API_SERVER_RE.test(stripped)) {
+        if (
+          !isEphemeralVerificationHarness &&
+          !isEphemeralStaticOnly &&
+          !isReadOnlyLoopbackScript &&
+          MUTATING_OR_API_SERVER_RE.test(stripped)
+        ) {
           const hasHostGuard = HOST_GUARD_RE.test(stripped);
           const hasTokenGuard = TOKEN_OR_AUTH_GUARD_RE.test(stripped);
           if (!hasHostGuard && !hasTokenGuard) {

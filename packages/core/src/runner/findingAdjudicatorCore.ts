@@ -17,7 +17,11 @@ import {
   canonicalizeRouteKey,
   fileKeysMatch,
   fileStemKey,
+  FIXTURE_PATH_RE,
+  GENERATED_OR_VENDOR_PATH_RE,
   isAbsoluteNormalizedPath,
+  isScanningFixtureRoot,
+  NON_PRODUCTION_TEST_PATH_RE,
   normalizeFileKey,
   normalizePosixPath
 } from './posixPathUtils.js';
@@ -91,19 +95,9 @@ export const ROUTE_MISSING_AUTH_BUG_CLASSES = new Set([
   'unprotected-trpc-or-cron-endpoint'
 ]);
 
-const TEST_PATH_RE =
-  /(?:^|\/)(?:__tests__|__mocks__|e2e|tests?|\.storybook|stories|seeds?|examples?|demos?|playground|benchmarks?|mocks?)\/|\.(?:test|spec|stor(?:y|ies))\.[a-z0-9]+$|(?:^|\/)(?:prisma\/seed\.|supabase\/seed\.sql)/i;
-const GENERATED_OR_VENDOR_PATH_RE =
-  /\.(?:generated|min|bundle)\.[a-z0-9]+$|\.d\.ts$|(?:^|\/)(?:__generated__|vendor|third_party)\//i;
-const FIXTURE_PATH_RE = /(?:^|\/)fixtures?\//i;
+const TEST_PATH_RE = NON_PRODUCTION_TEST_PATH_RE;
 const DEV_GUARD_RE =
   /NODE_ENV\s*(?:!==|!=)\s*['"]production['"]|NODE_ENV\s*(?:===|==)\s*['"]development['"]|\b__DEV__\b|\bisDev\b/i;
-
-function isScanningFixtureRoot(repoRoot?: string): boolean {
-  if (!repoRoot) return false;
-  const normalized = normalizePosixPath(repoRoot).toLowerCase();
-  return /\/fixtures?(?:\/|$)/.test(normalized);
-}
 
 function isPureCommentLine(line: string | undefined): boolean {
   if (!line) return false;

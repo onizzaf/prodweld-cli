@@ -2,6 +2,7 @@ import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
 import { billingWebhookReplayChecks } from './checks/billingWebhookReplayChecks.js';
 import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
 import { extractDelimitedWindow, getStrippedCode, splitTopLevelArgs } from './lexingHelpers.js';
+import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const TLS_DISABLE_RE = new RegExp(`(?:NODE_TLS_REJECT_UNAUTHORIZED\\s*[:=]\\s*['"]?0|rejectUnauthorized\\s*:\\s*false)`);
 const JWT_SIGN_CALL_RE = /\bjwt\.sign\s*\(/g;
@@ -369,7 +370,7 @@ export const auditor: ProdWeldRepoAuditor = {
     const repoUnverifiedDelegates = new Set<string>();
     const parsedFiles: Array<{ file: (typeof ctx.files)[number]; normPath: string; text: string; code: string }> = [];
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       checksEvaluated++;
       const lower = file.relPath.toLowerCase();
       if (!/\.(?:ts|tsx|js|jsx|mjs|cjs)$/.test(lower)) continue;

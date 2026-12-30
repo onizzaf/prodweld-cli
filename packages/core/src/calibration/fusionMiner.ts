@@ -227,9 +227,15 @@ export function mineFusionProposalsFromDir(
  */
 export function mineAndEvaluateFusionProposalsFromDir(
   dirPath: string,
-  opts: MineFusionOptions & { cleanControlReports?: readonly AuditReport[] } = {}
+  opts: MineFusionOptions & {
+    cleanControlReports?: readonly AuditReport[];
+    cleanControlsDir?: string;
+    /** Explicit labeled positive ground-truth dev-tune reports; unlabeled wild reports are NEVER self-labeled as ground truth. */
+    labeledPositiveReports?: readonly AuditReport[];
+  } = {}
 ): {
   reportsScanned: number;
+  cleanControlsEvaluated: number;
   proposals: FusionChainProposal[];
   evaluated: FusionProposalGateResult[];
   promotedProposals: FusionChainProposal[];
@@ -256,10 +262,25 @@ export function mineAndEvaluateFusionProposalsFromDir(
     }
   }
 
+  const externalCleanControls: AuditReport[] = [...(opts.cleanControlReports ?? [])];
+  if (opts.cleanControlsDir) {
+    for (const file of collectJsonFilesRecursive(opts.cleanControlsDir)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+        if (isAuditReportShape(parsed)) {
+          externalCleanControls.push(parsed);
+        }
+      } catch {
+        // ignore non-report JSON
+      }
+    }
+  }
+
   const mined = mineFusionProposalsFromReports(reports, { ...opts, split: 'dev-tune' });
   if (mined.length === 0) {
     return {
       reportsScanned: reports.length,
+      cleanControlsEvaluated: externalCleanControls.length,
       proposals: [],
       evaluated: [],
       promotedProposals: [],
@@ -267,53 +288,141 @@ export function mineAndEvaluateFusionProposalsFromDir(
     };
   }
 
-  const devTuneCases: FusionDevTuneCase[] = reports.map((report) => {
-    const hasHigh = report.findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
+  const cleanControls: AuditReport[] = [...externalCleanControls];
+  for (const report of reports) {
+    const isExplicitCleanReport =
+      report.findings.length === 0 &&
+      (report.summary?.p0Count ?? 0) === 0 &&
+      (report.summary?.p1Count ?? 0) === 0;
+    if (isExplicitCleanReport) {
+      cleanControls.push(report);
+    }
+  }
+
+  const realCleanControlsCount = cleanControls.length;
+
+  // Never fabricate an empty synthetic clean-control report: require real clean controls
+  // (e.g., bench:messy / fixtures clean-app / Tier C controls) before evaluating any chain.
+  if (realCleanControlsCount === 0) {
+    const emptyBin = computeBinaryBenchmarkMetrics({ tp: 0, fn: 0, fp: 0, tn: 0 });
+    const evaluated: FusionProposalGateResult[] = mined.map((proposal) => ({
+      proposal: { ...proposal, status: 'proposed' },
+      promoted: false,
+      baselineYoudenJ: null,
+      candidateYoudenJ: null,
+      deltaYoudenJ: null,
+      baselineChainF1: null,
+      candidateChainF1: null,
+      deltaChainF1: null,
+      candidateMetrics: emptyBin,
+      rejectionReason:
+        'Missing real clean-control reports (bench:messy / Tier C controls); refusing synthetic empty baseline evaluation.'
+    }));
     return {
-      report,
-      expectedPositive: hasHigh || report.summary.status === 'FAIL',
-      expectedChainPositive: hasHigh
+      reportsScanned: reports.length,
+      cleanControlsEvaluated: 0,
+      proposals: evaluated.map((e) => e.proposal),
+      evaluated,
+      promotedProposals: [],
+      rejectedProposals: evaluated.map((e) => e.proposal)
+    };
+  }
+
+  const labeledPositives = opts.labeledPositiveReports ?? [];
+
+  // When explicit labeled ground-truth positive reports are supplied, run full Youden J + Chain F1 promotion gate.
+  if (labeledPositives.length > 0) {
+    const devTuneCases: FusionDevTuneCase[] = [
+      ...labeledPositives.map((report) => ({
+        report,
+        expectedPositive: true,
+        expectedChainPositive: true
+      })),
+      ...cleanControls.map((report) => ({
+        report,
+        expectedPositive: false,
+        expectedChainPositive: false
+      }))
+    ];
+
+    const evaluated = evaluateAndPromoteFusionProposals({
+      proposals: mined,
+      devTuneCases,
+      split: 'dev-tune'
+    });
+
+    const proposals = evaluated.map((e) => e.proposal);
+    const promotedProposals = evaluated.filter((e) => e.promoted).map((e) => e.proposal);
+    const rejectedProposals = evaluated.filter((e) => !e.promoted).map((e) => e.proposal);
+
+    return {
+      reportsScanned: reports.length,
+      cleanControlsEvaluated: realCleanControlsCount,
+      proposals,
+      evaluated,
+      promotedProposals,
+      rejectedProposals
+    };
+  }
+
+  // Unlabeled wild reports (e.g. corpus-harvest): NEVER self-label wild findings as ground truth.
+  // Screen every candidate strictly against real clean controls (rejecting any chain that fires on
+  // any clean control as `wont-fix`), while keeping clean-control-passing candidates `proposed`
+  // until validated against labeled ground-truth dev-tune positive cases.
+  const cleanAuditorSets = cleanControls.map((c) => new Set(c.findings.map((f) => f.auditorId)));
+  const evaluated: FusionProposalGateResult[] = mined.map((proposal) => {
+    let firedOnCleanControlCount = 0;
+    for (const aset of cleanAuditorSets) {
+      if (proposal.auditorIds.every((aid) => aset.has(aid))) {
+        firedOnCleanControlCount += 1;
+      }
+    }
+    const candidateMetrics = computeBinaryBenchmarkMetrics({
+      tp: 0,
+      fn: 0,
+      fp: firedOnCleanControlCount,
+      tn: Math.max(0, realCleanControlsCount - firedOnCleanControlCount)
+    });
+    if (firedOnCleanControlCount > 0) {
+      return {
+        proposal: { ...proposal, status: 'wont-fix' },
+        promoted: false,
+        baselineYoudenJ: null,
+        candidateYoudenJ: null,
+        deltaYoudenJ: null,
+        baselineChainF1: null,
+        candidateChainF1: null,
+        deltaChainF1: null,
+        candidateMetrics,
+        rejectionReason: `Candidate fusion chain fired on ${firedOnCleanControlCount} clean-control report(s).`
+      };
+    }
+    return {
+      proposal: { ...proposal, status: 'proposed' },
+      promoted: false,
+      baselineYoudenJ: null,
+      candidateYoudenJ: null,
+      deltaYoudenJ: null,
+      baselineChainF1: null,
+      candidateChainF1: null,
+      deltaChainF1: null,
+      candidateMetrics,
+      rejectionReason:
+        'Passed clean-control screening (0 clean-control FPs); held at status="proposed" because unlabeled wild findings are never self-labeled as positive ground truth.'
     };
   });
 
-  for (const cleanReport of opts.cleanControlReports ?? []) {
-    devTuneCases.push({
-      report: cleanReport,
-      expectedPositive: false,
-      expectedChainPositive: false
-    });
-  }
-
-  // Ensure at least one negative baseline control exists so Youden J is always well-defined
-  if (!devTuneCases.some((c) => !c.expectedPositive)) {
-    const template = reports[0]!;
-    devTuneCases.push({
-      report: {
-        ...template,
-        target: { label: 'synthetic-clean-control' },
-        findings: [],
-        compoundChains: []
-      },
-      expectedPositive: false,
-      expectedChainPositive: false
-    });
-  }
-
-  const evaluated = evaluateAndPromoteFusionProposals({
-    proposals: mined,
-    devTuneCases,
-    split: 'dev-tune'
-  });
-
   const proposals = evaluated.map((e) => e.proposal);
-  const promotedProposals = evaluated.filter((e) => e.promoted).map((e) => e.proposal);
-  const rejectedProposals = evaluated.filter((e) => !e.promoted).map((e) => e.proposal);
+  const rejectedProposals = evaluated
+    .filter((e) => e.proposal.status === 'wont-fix')
+    .map((e) => e.proposal);
 
   return {
     reportsScanned: reports.length,
+    cleanControlsEvaluated: realCleanControlsCount,
     proposals,
     evaluated,
-    promotedProposals,
+    promotedProposals: [],
     rejectedProposals
   };
 }
@@ -389,8 +498,12 @@ export function evaluateAndPromoteFusionProposals(opts: {
     let cFn = 0;
     let cFp = 0;
 
+    let firedOnCleanControlCount = 0;
     for (const item of caseBaseline) {
       const triggered = proposal.auditorIds.every((aid) => item.auditorSet.has(aid));
+      if (!item.c.expectedPositive && triggered) {
+        firedOnCleanControlCount += 1;
+      }
       const candChain = item.activeChain || triggered;
       const candPredPos = item.basePredPos || triggered;
 
@@ -434,7 +547,9 @@ export function evaluateAndPromoteFusionProposals(opts: {
           : null;
 
     let rejectionReason: string | undefined;
-    if (deltaYoudenJ === null || deltaYoudenJ < 0) {
+    if (firedOnCleanControlCount > 0) {
+      rejectionReason = `Candidate fusion chain fired on ${firedOnCleanControlCount} clean-control report(s) (ΔYouden J ${String(deltaYoudenJ)}).`;
+    } else if (deltaYoudenJ === null || deltaYoudenJ < 0) {
       rejectionReason = `ΔYouden J (${String(deltaYoudenJ)}) < 0 precision regression on dev-tune.`;
     } else if (deltaChainF1 !== null && deltaChainF1 < 0) {
       rejectionReason = `ΔChain F1 (${deltaChainF1}) < 0 chain regression on dev-tune.`;

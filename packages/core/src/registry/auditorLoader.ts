@@ -42,7 +42,11 @@ export function validateAuditor(candidate: unknown, sourcePath: string): ProdWel
 
 function getDefaultAuditorsDir(): string {
   const thisFile = fileURLToPath(import.meta.url);
-  return path.resolve(path.dirname(thisFile), '..', 'auditors');
+  const direct = path.resolve(path.dirname(thisFile), '..', 'auditors');
+  if (fs.existsSync(direct)) return direct;
+  const monorepoSrc = path.resolve(path.dirname(thisFile), '..', 'packages', 'core', 'src', 'auditors');
+  if (fs.existsSync(monorepoSrc)) return monorepoSrc;
+  return direct;
 }
 
 function walkAuditorFiles(rootDir: string): string[] {

@@ -1,5 +1,6 @@
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../../types.js';
 import { findLineNumber } from '../lexingHelpers.js';
+import { getProductionFiles } from '../../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'iac-cloud-exposure';
 const BUG_PUBLIC_EXPOSURE = 'iac-public-ingress-or-bucket';
@@ -619,7 +620,7 @@ export const iacCloudExposureChecks: ProdWeldRepoAuditor = {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replace(/\\/g, '/');
       if (SKIP_PATH_RE.test(normPath)) continue;
 

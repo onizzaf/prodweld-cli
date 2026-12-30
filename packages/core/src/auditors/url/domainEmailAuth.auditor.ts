@@ -1,7 +1,7 @@
 import dnsPromises from 'node:dns/promises';
 import net from 'node:net';
 import tls from 'node:tls';
-import { parseUrlSafe } from '../../analysis/urlParseSafe.js';
+import { getOrRunOriginProbe, parseUrlSafe } from '../../analysis/urlParseSafe.js';
 import type { AuditFinding, ProdWeldUrlAuditor } from '../../types.js';
 
 const PROBE_TIMEOUT_MS = 4_000;
@@ -325,13 +325,19 @@ export function createDomainEmailAuthAuditor(deps?: {
       }
 
       // 2. DNS SPF & DMARC email authentication + outbound alignment & optional DKIM selectors (online public non-IP HTTPS hostnames only)
+      const originKey = parsed?.origin.toLowerCase() ?? hostname;
       if (ctx.online === true && isHttps && !isLocalHost && !isIp) {
         checksEvaluated++;
         const candidates = buildCandidateDomains(hostname);
-        const [spfRes, dmarcRes] = await Promise.all([
-          lookupTxtPattern(candidates, resolveTxt, (d) => d, /\bv=spf1\b/i),
-          lookupTxtPattern(candidates, resolveTxt, (d) => `_dmarc.${d}`, /\bv=dmarc1\b/i)
-        ]);
+        const [spfRes, dmarcRes] = await getOrRunOriginProbe(
+          ctx.originProbeCache,
+          `${originKey}::domain-dns-spf-dmarc::${candidates.join(',')}`,
+          () =>
+            Promise.all([
+              lookupTxtPattern(candidates, resolveTxt, (d) => d, /\bv=spf1\b/i),
+              lookupTxtPattern(candidates, resolveTxt, (d) => `_dmarc.${d}`, /\bv=dmarc1\b/i)
+            ])
+        );
 
         const missingRecords: string[] = [];
         if (spfRes.status === 'missing') missingRecords.push('SPF (v=spf1)');
@@ -374,11 +380,16 @@ export function createDomainEmailAuthAuditor(deps?: {
           .map((s) => s.trim())
           .filter(Boolean);
         for (const selector of dkimSelectors) {
-          const dkimRes = await lookupTxtPattern(
-            [apex],
-            resolveTxt,
-            (d) => `${selector}._domainkey.${d}`,
-            /(?:\bv=DKIM1\b|\bp=[A-Za-z0-9+/=]{16,})/i
+          const dkimRes = await getOrRunOriginProbe(
+            ctx.originProbeCache,
+            `${originKey}::domain-dns-dkim::${apex}::${selector.toLowerCase()}`,
+            () =>
+              lookupTxtPattern(
+                [apex],
+                resolveTxt,
+                (d) => `${selector}._domainkey.${d}`,
+                /(?:\bv=DKIM1\b|\bp=[A-Za-z0-9+/=]{16,})/i
+              )
           );
           if (dkimRes.status === 'missing') {
             findings.push({
@@ -400,12 +411,17 @@ export function createDomainEmailAuthAuditor(deps?: {
       // 3. TLS certificate expiry check (online non-localhost HTTPS targets only)
       if (ctx.online === true && isHttps && !isLocalHost) {
         checksEvaluated++;
-        let certInfo: TlsCertInfo | null = null;
-        try {
-          certInfo = await probeTlsCert(hostname, port);
-        } catch {
-          certInfo = null;
-        }
+        const certInfo = await getOrRunOriginProbe(
+          ctx.originProbeCache,
+          `${originKey}::domain-tls-cert::${hostname}:${port}`,
+          async () => {
+            try {
+              return await probeTlsCert(hostname, port);
+            } catch {
+              return null;
+            }
+          }
+        );
 
         if (certInfo && typeof certInfo.validTo === 'string') {
           const expiresAtMs = Date.parse(certInfo.validTo);

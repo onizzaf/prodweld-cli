@@ -1,5 +1,5 @@
-import path from 'node:path';
 import type { AuditFinding } from '../types.js';
+import { buildDeterministicFpId } from '../exchange/fpQueue.js';
 import {
   AUDIT_EXCHANGE_SCHEMA_VERSION,
   type FalsePositiveProposal
@@ -24,23 +24,30 @@ export function buildFpProposalsFromOverturned(
   sourceTool = 'weld-arbiter'
 ): FalsePositiveProposal[] {
   const now = new Date().toISOString();
-  return overturned.map((f, idx) => ({
-    schemaVersion: AUDIT_EXCHANGE_SCHEMA_VERSION,
-    fpId: `arbiter-fp-${path.basename(f.filePath ?? 'surface').replace(/[^a-z0-9]/gi, '')}-${f.bugClass}-${idx}`
-      .toLowerCase()
-      .slice(0, 120),
-    sourceTool,
-    reportedAt: now,
-    auditorId: f.auditorId,
-    ruleId: f.bugClass,
-    ruleFamily: f.bugClass,
-    severity: f.severity,
-    reason: sanitizeTextForWeldShield(
+  return overturned.map((f) => {
+    const reason = sanitizeTextForWeldShield(
       f.adjudicationReason ?? 'Overturned by WeldArbiter mitigation check.'
-    ).slice(0, 300),
-    sanitizedSnippet: sanitizeTextForWeldShield(f.evidence || f.title).slice(0, 200),
-    target: mapPathToProprietaryComponent(f.filePath ?? 'src/app.ts').code,
-    status: 'open',
-    seenCount: 1
-  }));
+    ).slice(0, 300);
+    const sanitizedSnippet = sanitizeTextForWeldShield(f.evidence || f.title).slice(0, 200);
+    return {
+      schemaVersion: AUDIT_EXCHANGE_SCHEMA_VERSION,
+      fpId: buildDeterministicFpId({
+        auditorId: f.auditorId,
+        ruleId: f.bugClass,
+        reason,
+        sanitizedSnippet
+      }),
+      sourceTool,
+      reportedAt: now,
+      auditorId: f.auditorId,
+      ruleId: f.bugClass,
+      ruleFamily: f.bugClass,
+      severity: f.severity,
+      reason,
+      sanitizedSnippet,
+      target: mapPathToProprietaryComponent(f.filePath ?? 'src/app.ts').code,
+      status: 'open',
+      seenCount: 1
+    };
+  });
 }

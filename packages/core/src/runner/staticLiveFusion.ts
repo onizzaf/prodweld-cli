@@ -10,6 +10,7 @@ import {
   getSameOriginBypassHeaders,
   type PreviewBypassHeader
 } from './previewUrlResolver.js';
+import { fileKeysMatch, normalizeFileKey } from './posixPathUtils.js';
 
 export type SafeProbeMethod = 'GET' | 'HEAD' | 'OPTIONS';
 
@@ -81,6 +82,40 @@ function sanitizeRoutePath(raw: string): string {
   return clean.startsWith('/') ? clean : `/${clean}`;
 }
 
+function resolveRouteForFinding(
+  finding: AuditFinding,
+  appContext: AppContextGraph | undefined,
+  fallbackPath: string
+): { targetPath: string; routeKey?: string } {
+  if (finding.url) {
+    try {
+      const p = new URL(finding.url).pathname;
+      return { targetPath: p || fallbackPath };
+    } catch {
+      return { targetPath: fallbackPath };
+    }
+  }
+  if (finding.filePath && appContext && appContext.routes.length > 0) {
+    const normFinding = normalizeFileKey(finding.filePath);
+    if (normFinding) {
+      const matched = appContext.routes.find((r) => {
+        const normRoute = normalizeFileKey(r.filePath);
+        return Boolean(normRoute && (normRoute === normFinding || fileKeysMatch(normRoute, normFinding)));
+      });
+      if (matched) {
+        const cleanPath = sanitizeRoutePath(matched.path);
+        const normRouteFile = matched.filePath.replace(/\\/g, '/');
+        const v2RouteKey = (matched as Partial<AppContextRouteV2>).routeKey;
+        return {
+          targetPath: cleanPath,
+          routeKey: v2RouteKey ?? `${normRouteFile}::${matched.method.toUpperCase()}::${matched.path}`
+        };
+      }
+    }
+  }
+  return { targetPath: fallbackPath };
+}
+
 function isBotGateChallenge(status: number, headers: Headers, bodySnippet: string): boolean {
   if (status === 429) return true;
   const cfMitigated = (headers.get('cf-mitigated') ?? '').toLowerCase();
@@ -147,18 +182,20 @@ export function extractLiveProbeCandidates(
       }
     }
     if (/cors/.test(bc)) {
-      const targetPath = f.url ? (() => { try { return new URL(f.url).pathname; } catch { return '/api'; } })() : '/api';
-      const url = safeJoinSameOrigin(baseOrigin, targetPath || '/');
+      const resolved = resolveRouteForFinding(f, appContext, '/api');
+      const targetPath = resolved.targetPath || '/';
+      const url = safeJoinSameOrigin(baseOrigin, targetPath);
       if (url) {
         push({
           kind: 'cors-wildcard',
           method: 'OPTIONS',
           url,
+          ...(resolved.routeKey ? { routeKey: resolved.routeKey } : {}),
           headers: {
             Origin: PROBE_ORIGIN,
             'Access-Control-Request-Method': 'GET'
           },
-          sharedAssets: [`route:${targetPath || '/'}`],
+          sharedAssets: [`route:${targetPath}`],
           relatedFindingIds: [f.id],
           relatedBugClasses: [f.bugClass],
           chainHints: ['edge-perimeter-breach-fusion', 'billing-fraud-fusion', 'session-takeover-fusion']
@@ -166,17 +203,19 @@ export function extractLiveProbeCandidates(
       }
     }
     if (/open-redirect|redirect/.test(bc)) {
-      const basePath = f.url ? (() => { try { return new URL(f.url).pathname; } catch { return '/'; } })() : '/';
+      const resolved = resolveRouteForFinding(f, appContext, '/');
+      const basePath = resolved.targetPath || '/';
       const paramMatch = /(?:\?|&)([A-Za-z_][A-Za-z0-9_]*)=/.exec(`${f.url ?? ''} ${f.evidence}`);
       const paramName = paramMatch?.[1] ?? 'next';
-      const probePath = `${basePath || '/'}?${encodeURIComponent(paramName)}=${encodeURIComponent(REDIRECT_PROBE_TARGET)}`;
+      const probePath = `${basePath}?${encodeURIComponent(paramName)}=${encodeURIComponent(REDIRECT_PROBE_TARGET)}`;
       const url = safeJoinSameOrigin(baseOrigin, probePath);
       if (url) {
         push({
           kind: 'open-redirect',
           method: 'GET',
           url,
-          sharedAssets: [`route:${basePath || '/'}`],
+          ...(resolved.routeKey ? { routeKey: resolved.routeKey } : {}),
+          sharedAssets: [`route:${basePath}`],
           relatedFindingIds: [f.id],
           relatedBugClasses: [f.bugClass],
           chainHints: ['session-takeover-fusion', 'edge-perimeter-breach-fusion']
@@ -184,17 +223,19 @@ export function extractLiveProbeCandidates(
       }
     }
     if (/rsc-closure-capture-leak|silent-pii-credential-overfetch|client-bundle|next-public-secret|env-secret-in-client/.test(bc)) {
-      const targetPath = f.url ? (() => { try { return new URL(f.url).pathname; } catch { return '/'; } })() : '/';
-      const url = safeJoinSameOrigin(baseOrigin, targetPath || '/');
+      const resolved = resolveRouteForFinding(f, appContext, '/');
+      const targetPath = resolved.targetPath || '/';
+      const url = safeJoinSameOrigin(baseOrigin, targetPath);
       if (url) {
         const normFile = f.filePath ? f.filePath.replace(/\\/g, '/') : '';
         push({
           kind: 'bundle-or-rsc-hydration',
           method: 'GET',
           url,
+          ...(resolved.routeKey ? { routeKey: resolved.routeKey } : {}),
           sharedAssets: [
             ...(normFile ? [`file:${normFile}`] : []),
-            `route:${targetPath || '/'}`
+            `route:${targetPath}`
           ],
           relatedFindingIds: [f.id],
           relatedBugClasses: [f.bugClass],
@@ -203,17 +244,19 @@ export function extractLiveProbeCandidates(
       }
     }
     if (/schema-tenant-scope-omitted|idor|bola|tenant/.test(bc)) {
-      const targetPath = f.url ? (() => { try { return new URL(f.url).pathname; } catch { return '/api'; } })() : '/api';
-      const url = safeJoinSameOrigin(baseOrigin, targetPath || '/api');
+      const resolved = resolveRouteForFinding(f, appContext, '/api');
+      const targetPath = resolved.targetPath || '/api';
+      const url = safeJoinSameOrigin(baseOrigin, targetPath);
       if (url) {
         const normFile = f.filePath ? f.filePath.replace(/\\/g, '/') : '';
         push({
           kind: 'bola-two-token-diff',
           method: 'GET',
           url,
+          ...(resolved.routeKey ? { routeKey: resolved.routeKey } : {}),
           sharedAssets: [
             ...(normFile ? [`file:${normFile}`] : []),
-            `route:${targetPath || '/api'}`
+            `route:${targetPath}`
           ],
           relatedFindingIds: [f.id],
           relatedBugClasses: [f.bugClass],
@@ -453,17 +496,11 @@ export async function runStaticLiveProbes(
           summary = `INCONCLUSIVE: hydration/bundle probe on ${parsed.pathname} returned HTTP ${status}.`;
         }
       } else if (candidate.kind === 'bola-two-token-diff') {
-        const confirmedHeader = (res.headers.get('x-prodweld-bola-confirmed') ?? '').toLowerCase() === 'true';
-        if (status === 200 && confirmedHeader) {
-          verified = true;
-          summary = `LIVE-CONFIRMED: 3-way BOLA differential confirmed cross-tenant read on ${parsed.pathname}.`;
-        } else if (status === 401 || status === 403 || status === 404) {
-          mitigatedByEdge = true;
-          summary = `Protected at runtime (HTTP ${status}) — cross-tenant probe rejected on ${parsed.pathname}.`;
-        } else {
-          inconclusive = true;
-          summary = `INCONCLUSIVE: 2-token BOLA differential tokens required for definitive confirmation on ${parsed.pathname} (HTTP ${status}).`;
-        }
+        // Unauthenticated single-request probes cannot confirm or rule out cross-tenant BOLA;
+        // 401/403/404 merely reflects missing credentials rather than tenant ownership enforcement.
+        // Definitive live BOLA confirmation requires authenticated 2-token differential testing (--bola).
+        inconclusive = true;
+        summary = `INCONCLUSIVE: unauthenticated probe on ${parsed.pathname} returned HTTP ${status}; authenticated 2-token BOLA differential (--bola) is required to confirm or rule out cross-tenant access.`;
       } else {
         inconclusive = true;
         summary = `INCONCLUSIVE: ${candidate.kind} probe returned HTTP ${status}.`;

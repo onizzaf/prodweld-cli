@@ -11,9 +11,11 @@ Open-source pre-deploy security scanner for web and AI-built applications. Check
 
 ## Quick Start (Zero Browser Binaries Required)
 
+`typescript` is included as a runtime dependency powering JS/TS/JSX AST analysis, with zero browser download required for static repository checks.
+
 ```bash
 npx prodweld check:fast .
-npx prodweld check:push . --base-ref origin/main --pr-comment --sarif
+npx prodweld check:push . --base-ref origin/main --pr-comment --sarif --out out/audit
 ```
 
 ## Local MCP Server & AI-Agent Pre-Ship Hooks
@@ -23,18 +25,18 @@ Run the MIT-licensed <!-- pw-cap:mcp-tool-count -->18<!-- /pw-cap:mcp-tool-count
 ```bash
 npx prodweld mcp
 npx prodweld mcp --profile agent
-npx prodweld init-hooks --ide <claude|cursor|windsurf|antigravity|git> --write
+npx prodweld init-hooks --ide <claude|cursor|windsurf|git> --write
 ```
 
-## Offline Benchmark Verification
+## Offline Benchmark Scorecard Check
 
-Verify the published regression benchmark scorecard schema, SPDX allowlist, byte budget, and manifest digest offline:
+Verify the published scorecard schema, SPDX allowlist, byte budget, and bundled manifest SHA-256 digest offline (**0 fixtures executed**; run `npm run bench:external` in the source repo to replay fixtures):
 
 ```bash
 npx prodweld bench:verify
 ```
 
-The public regression suite (`<!-- pw-cap:ext-bench-total -->132<!-- /pw-cap:ext-bench-total -->` synthetic vulnerable/clean fixture pairs: `<!-- pw-cap:ext-bench-dev -->91<!-- /pw-cap:ext-bench-dev -->` dev-tune / `<!-- pw-cap:ext-bench-blind -->41<!-- /pw-cap:ext-bench-blind -->` held-out blind) is a deterministic unit regression check — not a wild-repo benchmark or guarantee of zero false positives on arbitrary repositories. Use `npx prodweld suppress` to record reviewed exceptions with expiration dates, or open an issue to report wild false positives.
+The public suite covers `<!-- pw-cap:ext-bench-total -->132<!-- /pw-cap:ext-bench-total -->` synthetic unit regression fixture pairs (`<!-- pw-cap:ext-bench-dev -->91<!-- /pw-cap:ext-bench-dev -->` dev / `<!-- pw-cap:ext-bench-blind -->41<!-- /pw-cap:ext-bench-blind -->` blind — not wild repositories). In the per-auditor matrix, `9/<!-- pw-cap:auditor-count -->38<!-- /pw-cap:auditor-count -->` auditors currently meet `minSampleGate >= 5` while `29/<!-- pw-cap:auditor-count -->38<!-- /pw-cap:auditor-count -->` report `N/A`. Separately, the `<!-- pw-cap:corpus-v2-total -->120<!-- /pw-cap:corpus-v2-total -->`-repo list is strictly an SPDX-allowlisted OSS catalog queued for labeling (not a scored blind benchmark). Synthetic fixture scores are not a guarantee of zero false positives on arbitrary repositories. Use `npx prodweld suppress` to record reviewed exceptions with expiration dates, or open an issue to report wild false positives.
 
 ## Live URL & Static Build Verification
 
@@ -46,6 +48,6 @@ npx prodweld check:release --repo . --url https://your-app.example.com --out out
 
 ## License, Free Founder Audits & Documentation
 
-- **MIT Open-Source CLI:** <!-- pw-cap:cli-open-core-line -->All 38 CLI auditors (`25` repo + `13` URL, `276` bug classes), `36` deterministic codemods + `6` multi-file patch recipes, and the 18-tool local stdio MCP server (plus slim 3-tool `--profile agent`)<!-- /pw-cap:cli-open-core-line --> are free & MIT-licensed (`npx prodweld`). Source: [https://github.com/onizzaf/prodweld-cli](https://github.com/onizzaf/prodweld-cli).
+- **MIT Open-Source CLI:** <!-- pw-cap:cli-open-core-line -->All 38 CLI auditors (`25` repo + `13` URL, `276` bug classes), `36` deterministic codemods + `6` multi-file patch recipes, and the 18-tool local stdio MCP server (plus slim 3-tool `--profile agent`)<!-- /pw-cap:cli-open-core-line --> are free & MIT-licensed (`npx prodweld`). Full CLI docs and source: [https://github.com/onizzaf/prodweld-cli](https://github.com/onizzaf/prodweld-cli).
 - **Optional Done-For-You Sprint:** Fixed-price `$499` Hardening Sprint (by request, signed 1-page SOW first) at [https://prodweld.com](https://prodweld.com).
-- **5 Free Founder Audits:** Launching an AI-built public repo? Open a [Free Founder Audit issue](https://github.com/onizzaf/prodweld-cli/issues/new?template=free-founder-audit.yml) for a read-only scrubbed scorecard + top 3 fixes. See `USER_GUIDE.md` bundled in `dist/` for full CLI documentation.
+- **5 Free Founder Audits:** Launching an AI-built public repo? Open a [Free Founder Audit issue](https://github.com/onizzaf/prodweld-cli/issues/new?template=free-founder-audit.yml) for a read-only scrubbed scorecard + top 3 fixes.

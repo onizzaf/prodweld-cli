@@ -7,8 +7,10 @@ import zlib from 'node:zlib';
 import { buildAndWriteDiscoveryFeed } from '../exchange/discoveryFeed.js';
 import { ingestFalsePositives } from '../exchange/fpQueue.js';
 import { ingestGapProposals } from '../exchange/gapQueue.js';
+import { sanitizeReportForPublic, sanitizeTextForWeldShield } from '../report/sanitization.js';
 import { buildFpProposalsFromOverturned } from '../runner/findingAdjudicator.js';
 import { runAudit } from '../runner/runAudit.js';
+import type { AuditTier } from '../types.js';
 import {
   computeBinaryBenchmarkMetrics,
   computeCalibrationProbabilityMetrics,
@@ -55,9 +57,33 @@ export interface CorpusHarvestOptions {
   exchangeDir?: string;
   maxRepos?: number;
   maxUrls?: number;
+  tier?: AuditTier;
   online?: boolean;
+  /** When online is false, allow scanning already-cloned cached repos inside cacheDir without cloning. */
+  useCachedReposWhenOffline?: boolean;
   ingest?: boolean;
   passiveFetcher?: (url: string) => Promise<{ status: number; headers: Record<string, string>; body: string } | null>;
+}
+
+export interface WatchlistHealthSummary {
+  ossConfigured: number;
+  ossAttempted: number;
+  ossScanned: number;
+  ossFailedSlugs: string[];
+  webConfigured: number;
+  webAttempted: number;
+  webOk: number;
+  webFailedUrls: string[];
+}
+
+export interface ArbiterMitigationBreakdown {
+  testOrNonProdPath: number;
+  generatedOrVendor: number;
+  pureComment: number;
+  devGuard: number;
+  globalMiddlewareOrEdge: number;
+  routeAuthGuard: number;
+  otherSemantic: number;
 }
 
 export interface CorpusBenchmarkSummary {
@@ -71,10 +97,43 @@ export interface CorpusBenchmarkSummary {
   ghsaUncoveredClusters: number;
   findingsConfirmed: number;
   findingsOverturnedByArbiter: number;
+  arbiterMitigationBreakdown?: ArbiterMitigationBreakdown;
+  persistedReportsCount?: number;
+  tier?: AuditTier;
+  watchlistHealth?: WatchlistHealthSummary;
   cleanControlUrlsAudited: number;
   cleanControlSecurityHeaderRatePct: number;
   stackGapsDetected: string[];
   warnings: string[];
+}
+
+export function classifyArbiterMitigation(
+  adjudicationReason?: string
+): keyof ArbiterMitigationBreakdown {
+  const reason = (adjudicationReason ?? '').toLowerCase();
+  if (/non-production test\/story\/seed\/example|inside fixture directory/.test(reason)) {
+    return 'testOrNonProdPath';
+  }
+  if (/generated\/vendored\/minified/.test(reason)) {
+    return 'generatedOrVendor';
+  }
+  if (/pure comment rather than executable code/.test(reason)) {
+    return 'pureComment';
+  }
+  if (/development-only check|node_env/.test(reason)) {
+    return 'devGuard';
+  }
+  if (
+    /global helmet\(\)|global rate-limiting|global content-security-policy|global strict-transport-security/.test(
+      reason
+    )
+  ) {
+    return 'globalMiddlewareOrEdge';
+  }
+  if (/invokes verified blocking auth guard/.test(reason)) {
+    return 'routeAuthGuard';
+  }
+  return 'otherSemantic';
 }
 
 function runGit(args: readonly string[], cwd: string, timeoutMs = 60_000): Promise<{ code: number; stderr: string }> {
@@ -86,24 +145,31 @@ function runGit(args: readonly string[], cwd: string, timeoutMs = 60_000): Promi
 }
 
 async function passiveFetch(url: string): Promise<{ status: number; headers: Record<string, string>; body: string } | null> {
-  try {
-    const res = await fetch(url, {
-      method: 'GET',
-      redirect: 'follow',
-      headers: {
-        'User-Agent': 'ProdWeld-Corpus-Passive-Audit/1.0 (read-only header & robots check)'
-      },
-      signal: AbortSignal.timeout(8_000)
-    });
-    const headers: Record<string, string> = {};
-    res.headers.forEach((v, k) => {
-      headers[k.toLowerCase()] = v;
-    });
-    const text = await res.text();
-    return { status: res.status, headers, body: text.slice(0, 65_536) };
-  } catch {
-    return null;
-  }
+  const attemptFetch = async (): Promise<{ status: number; headers: Record<string, string>; body: string } | null> => {
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        redirect: 'follow',
+        headers: {
+          'User-Agent': 'ProdWeld-Corpus-Passive-Audit/1.0 (read-only header & robots check)',
+          Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8'
+        },
+        signal: AbortSignal.timeout(12_000)
+      });
+      const headers: Record<string, string> = {};
+      res.headers.forEach((v, k) => {
+        headers[k.toLowerCase()] = v;
+      });
+      const text = await res.text();
+      return { status: res.status, headers, body: text.slice(0, 65_536) };
+    } catch {
+      return null;
+    }
+  };
+  const first = await attemptFetch();
+  if (first && first.status < 500) return first;
+  await new Promise((r) => setTimeout(r, 350));
+  return (await attemptFetch()) ?? first;
 }
 
 export function loadJsonWatchlist<T>(filePath: string): T[] {
@@ -142,6 +208,18 @@ function renderCorpusReportMarkdown(summary: CorpusBenchmarkSummary, urlResults:
     lines.push('');
   }
 
+  if (summary.watchlistHealth) {
+    const wh = summary.watchlistHealth;
+    lines.push('## Watchlist Health', '');
+    lines.push(
+      `- **OSS Archetypes:** ${wh.ossScanned}/${wh.ossAttempted} scanned (${wh.ossConfigured} configured)${wh.ossFailedSlugs.length > 0 ? ` — failed: ${wh.ossFailedSlugs.join(', ')}` : ' — 100% healthy'}`
+    );
+    lines.push(
+      `- **Web Archetypes:** ${wh.webOk}/${wh.webAttempted} reachable (${wh.webConfigured} configured)${wh.webFailedUrls.length > 0 ? ` — unreachable: ${wh.webFailedUrls.join(', ')}` : ' — 100% healthy'}`
+    );
+    lines.push('');
+  }
+
   if (summary.warnings.length > 0) {
     lines.push('## Warnings', '');
     for (const w of summary.warnings) lines.push(`- ${w}`);
@@ -159,6 +237,7 @@ export async function runCorpusHarvest(options: CorpusHarvestOptions = {}): Prom
   const outDir = options.outDir ?? path.join(root, 'calibration');
   const maxRepos = Math.max(0, options.maxRepos ?? 6);
   const maxUrls = Math.max(0, options.maxUrls ?? 10);
+  const auditTier: AuditTier = options.tier ?? 'fast';
   const fetcher = options.passiveFetcher ?? passiveFetch;
 
   const ossTargets = loadJsonWatchlist<CorpusRepoTarget>(ossPath);
@@ -166,11 +245,24 @@ export async function runCorpusHarvest(options: CorpusHarvestOptions = {}): Prom
   const archetypes = new Set(ossTargets.map((t) => t.archetype));
 
   const warnings: string[] = [];
+  const ossFailedSlugs: string[] = [];
   const stackGapsSet = new Set<string>();
-  const allOverturned: Parameters<typeof buildFpProposalsFromOverturned>[0][number][] = [];
+  const semanticOverturned: Parameters<typeof buildFpProposalsFromOverturned>[0][number][] = [];
+  const arbiterMitigationBreakdown: ArbiterMitigationBreakdown = {
+    testOrNonProdPath: 0,
+    generatedOrVendor: 0,
+    pureComment: 0,
+    devGuard: 0,
+    globalMiddlewareOrEdge: 0,
+    routeAuthGuard: 0,
+    otherSemantic: 0
+  };
   let findingsConfirmed = 0;
   let findingsOverturnedByArbiter = 0;
+  let ossAttempted = 0;
   let reposScanned = 0;
+  let persistedReportsCount = 0;
+  const reportsOutDir = path.join(outDir, 'reports');
 
   // Pick diverse archetypes first (1 per archetype until maxRepos reached)
   const seenArch = new Set<string>();
@@ -187,25 +279,34 @@ export async function runCorpusHarvest(options: CorpusHarvestOptions = {}): Prom
     if (!pickedRepos.includes(t)) pickedRepos.push(t);
   }
 
-  if (options.online && pickedRepos.length > 0) {
+  const shouldScanRepos = (Boolean(options.online) || Boolean(options.useCachedReposWhenOffline)) && pickedRepos.length > 0;
+  if (shouldScanRepos) {
     fs.mkdirSync(cacheDir, { recursive: true });
     for (const target of pickedRepos) {
       if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(target.repoSlug)) {
         warnings.push(`Skipped invalid repoSlug: ${target.repoSlug}`);
+        ossFailedSlugs.push(target.repoSlug);
         continue;
       }
       const destDir = path.join(cacheDir, target.id);
       if (!fs.existsSync(path.join(destDir, '.git'))) {
+        if (!options.online) {
+          continue;
+        }
+        ossAttempted++;
         const cloneUrl = `https://github.com/${target.repoSlug}.git`;
         const res = await runGit(['clone', '--depth', '1', '--single-branch', cloneUrl, destDir], cacheDir, 45_000);
         if (res.code !== 0) {
           warnings.push(`Clone skipped/failed for ${target.repoSlug}: ${res.stderr.trim().slice(0, 140)}`);
+          ossFailedSlugs.push(target.repoSlug);
           continue;
         }
+      } else {
+        ossAttempted++;
       }
       try {
         const report = await runAudit({
-          tier: 'fast',
+          tier: auditTier,
           repoPath: destDir,
           label: target.id,
           online: false,
@@ -215,12 +316,34 @@ export async function runCorpusHarvest(options: CorpusHarvestOptions = {}): Prom
         findingsConfirmed += report.findings.length;
         const overturned = report.overturnedFindings ?? [];
         findingsOverturnedByArbiter += overturned.length;
-        allOverturned.push(...overturned);
+        for (const ov of overturned) {
+          const bucket = classifyArbiterMitigation(ov.adjudicationReason);
+          arbiterMitigationBreakdown[bucket] += 1;
+          // Reserve fp-inbox.json for genuine unhandled/semantic FPs rather than routine WeldArbiter mitigations
+          if (bucket === 'otherSemantic') {
+            semanticOverturned.push(ov);
+          }
+        }
         for (const g of report.coverageGaps ?? []) {
           if (g.status === 'uncovered') stackGapsSet.add(g.stack);
         }
+        // Persist sanitized per-repo AuditReport JSON for downstream fusion:mine & fp:triage
+        const safeId = target.id.replace(/[^a-zA-Z0-9_.-]/g, '_');
+        const sanitizedReport = sanitizeReportForPublic(report, {
+          repoAlias: `repo://${safeId}`,
+          redactPaths: [destDir, cacheDir, os.homedir(), root]
+        });
+        delete (sanitizedReport as { overturnedFindings?: unknown }).overturnedFindings;
+        fs.mkdirSync(reportsOutDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(reportsOutDir, `${safeId}.json`),
+          `${JSON.stringify(sanitizedReport, null, 2)}\n`,
+          'utf8'
+        );
+        persistedReportsCount++;
       } catch (err) {
         warnings.push(`Audit failed for ${target.id}: ${err instanceof Error ? err.message : String(err)}`);
+        ossFailedSlugs.push(target.repoSlug);
       }
     }
   }
@@ -277,8 +400,8 @@ export async function runCorpusHarvest(options: CorpusHarvestOptions = {}): Prom
         exchangeDir: options.exchangeDir
       });
     }
-    if (allOverturned.length > 0) {
-      const fpProps = buildFpProposalsFromOverturned(allOverturned, 'weld-corpus-arbiter');
+    if (semanticOverturned.length > 0) {
+      const fpProps = buildFpProposalsFromOverturned(semanticOverturned, 'weld-corpus-arbiter');
       ingestFalsePositives({
         proposals: fpProps,
         exchangeDir: options.exchangeDir
@@ -290,12 +413,29 @@ export async function runCorpusHarvest(options: CorpusHarvestOptions = {}): Prom
     });
   }
 
+  const sanitizedWarnings = warnings.map((w) =>
+    sanitizeTextForWeldShield(w, {
+      redactPaths: [cacheDir, os.homedir(), root]
+    })
+  );
+
   const cleanControls = urlResults.filter((r) => r.isCleanControl && r.ok);
   const cleanControlsWithHeaders = cleanControls.filter((r) => r.hasHsts || r.hasCsp || r.hasNosniff);
   const cleanControlSecurityHeaderRatePct =
     cleanControls.length > 0
       ? Math.round((cleanControlsWithHeaders.length / cleanControls.length) * 100)
       : 100;
+
+  const watchlistHealth: WatchlistHealthSummary = {
+    ossConfigured: ossTargets.length,
+    ossAttempted,
+    ossScanned: reposScanned,
+    ossFailedSlugs,
+    webConfigured: webTargets.length,
+    webAttempted: urlResults.length,
+    webOk: urlResults.filter((r) => r.ok).length,
+    webFailedUrls: urlResults.filter((r) => !r.ok).map((r) => r.url)
+  };
 
   const summary: CorpusBenchmarkSummary = {
     schemaVersion: '1.0.0',
@@ -308,10 +448,14 @@ export async function runCorpusHarvest(options: CorpusHarvestOptions = {}): Prom
     ghsaUncoveredClusters: ghsa.clusters.filter((c) => !c.covered).length,
     findingsConfirmed,
     findingsOverturnedByArbiter,
+    arbiterMitigationBreakdown,
+    persistedReportsCount,
+    tier: auditTier,
+    watchlistHealth,
     cleanControlUrlsAudited: cleanControls.length,
     cleanControlSecurityHeaderRatePct,
     stackGapsDetected: [...stackGapsSet].sort(),
-    warnings
+    warnings: sanitizedWarnings
   };
 
   fs.mkdirSync(outDir, { recursive: true });
@@ -416,7 +560,7 @@ export interface CorpusV2EvaluationCaseResult {
   phase: 'single' | 'fix-parent' | 'fix-commit';
   expectedPositive: boolean;
   predictedPositive: boolean;
-  outcome: 'TP' | 'FN' | 'FP' | 'TN';
+  outcome: 'TP' | 'FN' | 'FP' | 'TN' | 'UNLABELED';
   predictedProbability: number;
   p0Count: number;
   p1Count: number;
@@ -921,10 +1065,36 @@ export async function runCorpusV2Replay(opts: {
     const p0Count = p0p1Findings.filter((f) => f.severity === 'P0').length;
     const p1Count = p0p1Findings.filter((f) => f.severity === 'P1').length;
 
-    let predictedPositive = p0p1Findings.length > 0;
-    if (params.expectedPositive && params.expectedBugClasses.length > 0) {
-      predictedPositive = params.expectedBugClasses.every((bc) => bugSet.has(bc));
+    const predictedProbability = derivePredictedProbability(p0p1Findings);
+    const normalizedExpectedBugClasses = params.expectedBugClasses
+      .map((bc) => bc.trim())
+      .filter((bc) => bc.length > 0);
+
+    // Fail closed on hollow positive labels: never credit arbitrary P0/P1 findings as a True Positive.
+    if (params.expectedPositive && normalizedExpectedBugClasses.length === 0) {
+      skippedReasons.push(
+        `${params.entry.id}:${params.phase}: UNLABELED positive entry has empty expectedBugClasses (excluded from TP/FN/TPR scoring)`
+      );
+      cases.push({
+        id: params.entry.id,
+        tier: params.entry.tier,
+        split: params.entry.split,
+        phase: params.phase,
+        expectedPositive: params.expectedPositive,
+        predictedPositive: false,
+        outcome: 'UNLABELED',
+        predictedProbability,
+        p0Count,
+        p1Count,
+        latencyMs,
+        findingBugClasses: [...bugSet]
+      });
+      return;
     }
+
+    const predictedPositive = params.expectedPositive
+      ? normalizedExpectedBugClasses.every((bc) => bugSet.has(bc))
+      : p0p1Findings.length > 0;
 
     let outcome: 'TP' | 'FN' | 'FP' | 'TN';
     if (params.expectedPositive) {
@@ -945,7 +1115,6 @@ export async function runCorpusV2Replay(opts: {
       }
     }
 
-    const predictedProbability = derivePredictedProbability(p0p1Findings);
     predictions.push({
       predictedProbability,
       actualPositive: params.expectedPositive
@@ -1021,7 +1190,7 @@ export async function runCorpusV2Replay(opts: {
     online,
     skippedRepos: skippedReasons.length,
     skippedReasons,
-    evaluatedCases: cases.length,
+    evaluatedCases: cases.filter((c) => c.outcome !== 'UNLABELED').length,
     binaryMetrics: computeBinaryBenchmarkMetrics({ tp, fn, fp, tn }),
     calibrationMetrics: computeCalibrationProbabilityMetrics(predictions),
     latencyP95Ms: percentile95(latencies),

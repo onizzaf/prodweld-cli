@@ -21,6 +21,7 @@ import {
   getStrippedCode,
   stripJsCommentsPreserveLines
 } from './lexingHelpers.js';
+import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'deprecated-web-features';
 
@@ -462,7 +463,7 @@ export const auditor: ProdWeldRepoAuditor = {
     // Pre-collect HTTP headers configured in repo-level header files so <meta> CSP
     // severity accurately distinguishes unmitigated clickjacking (P1) vs HTTP fallback (P2).
     const repoHttpHeaders: Record<string, string> = {};
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replace(/\\/g, '/');
       if (SKIP_PATH_RE.test(normPath) || TEST_OR_DOC_RE.test(normPath) || SELF_FEED_EXCLUDE_RE.test(normPath)) {
         continue;
@@ -484,7 +485,7 @@ export const auditor: ProdWeldRepoAuditor = {
       }
     }
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replace(/\\/g, '/');
       if (SKIP_PATH_RE.test(normPath) || TEST_OR_DOC_RE.test(normPath) || SELF_FEED_EXCLUDE_RE.test(normPath)) {
         continue;

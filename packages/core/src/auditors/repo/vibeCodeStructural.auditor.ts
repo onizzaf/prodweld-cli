@@ -11,6 +11,7 @@ import { disabledButtonA11yChecks } from './checks/disabledButtonA11yChecks.js';
 import { hashRouterQueryChecks } from './checks/hashRouterQueryChecks.js';
 import { extractDelimitedWindow, getStrippedCode, stripJsCommentsPreserveLines } from './lexingHelpers.js';
 import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
+import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'vibe-code-structural';
 const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
@@ -1667,15 +1668,15 @@ export const auditor: ProdWeldRepoAuditor = {
 
     // 0. Wave G/H: Security-theater stub & DbSchemaGraph setup
     const arcV2 = ctx.appContext as Partial<ArcContextGraphV2> | undefined;
-    const dbSchema = arcV2?.dbSchema ?? extractDbSchemaGraph(ctx.files);
-    const globalPrismaOmits = collectGlobalPrismaOmittedModels(ctx.files);
+    const dbSchema = arcV2?.dbSchema ?? extractDbSchemaGraph(getProductionFiles(ctx));
+    const globalPrismaOmits = collectGlobalPrismaOmittedModels(getProductionFiles(ctx));
 
     // 0b. Stealth subprocessor claim contradiction (strict zero-external public claims vs undisclosed server/API LLM/analytics SDKs)
     const publicClaimHits: Array<{ filePath: string; line: number; claim: string }> = [];
     const publicDisclosureParts: string[] = [];
     const serverProviderHits = new Map<string, { label: string; filePath: string; line: number; evidence: string }>();
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replaceAll('\\', '/');
       if (SKIP_PATH_RE.test(normPath)) continue;
 
@@ -1767,7 +1768,7 @@ export const auditor: ProdWeldRepoAuditor = {
       }
     }
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replaceAll('\\', '/');
       if (SKIP_PATH_RE.test(normPath)) continue;
 

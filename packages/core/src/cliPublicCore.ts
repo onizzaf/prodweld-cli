@@ -39,12 +39,11 @@ import {
 } from './report/sanitization.js';
 import { sendWebhookAlert } from './report/webhookNotifier.js';
 import { clampMaxPages } from './runner/routeCrawler.js';
-import { extractDbSchemaGraph } from './analysis/schemaExtractor.js';
 import { rollbackJournalById } from './autofix/rollbackJournal.js';
 import { evaluateInvariants } from './invariants/invariantsEvaluator.js';
 import { inferInvariantsFromArcContext, writeInvariantsFile } from './invariants/invariantsInfer.js';
 import { validateInvariantsFile } from './invariants/invariantsSchema.js';
-import { buildAppContextGraphV2 } from './runner/appContextGraph.js';
+import { loadOrRefreshWarmContext } from './mcp/warmContextCache.js';
 import { simulateKeystoneFix } from './runner/counterfactualSimulator.js';
 import { DEFAULT_IGNORE_DIRS, collectRepoFiles, loadProdWeldConfig, runAudit } from './runner/runAudit.js';
 import { addSuppressionToFile } from './runner/suppressions.js';
@@ -67,6 +66,7 @@ import {
   PUBLIC_BENCHMARK_FORBIDDEN_PATTERNS,
   PUBLIC_BENCHMARK_MAX_GZIP_BYTES,
   PUBLIC_BENCHMARK_MAX_RAW_BYTES,
+  PUBLIC_BENCHMARK_MIN_SAMPLE_GATE,
   validateWeldBenchPublicScorecard,
   type WeldBenchPublicScorecard
 } from './calibration/publicBenchmarkSchema.js';
@@ -320,7 +320,7 @@ export function maybeEmitVerifiedBadge(
   console.log(`Generated Badge Embed Guide: ${mdPath}`);
 }
 
-export function printSummary(report: AuditReport, outDir: string): void {
+export function printSummary(report: AuditReport, outDir?: string): void {
   const { summary } = report;
   console.log(`\n=== ProdWeld Scorecard: ${report.target.label} ===`);
   console.log(`Score: ${summary.score}/100  Grade: ${summary.grade}  Status: ${summary.status}`);
@@ -363,15 +363,28 @@ export function printSummary(report: AuditReport, outDir: string): void {
       console.log(`  • [${f.severity}] [${getPlainAuditorLabel(f.auditorId)}] ${f.bugClass} (${loc}): ${f.title}`);
     }
     if (findings.length > 3) {
-      console.log(`  … +${findings.length - 3} more finding${findings.length - 3 === 1 ? '' : 's'} in scorecard.html`);
+      console.log(
+        outDir
+          ? `  … +${findings.length - 3} more finding${findings.length - 3 === 1 ? '' : 's'} in scorecard.html`
+          : `  … +${findings.length - 3} more finding${findings.length - 3 === 1 ? '' : 's'} (pass --out <dir> for full report)`
+      );
     }
   }
 
-  console.log(`\nArtifacts: ${outDir}`);
-  if (summary.status === 'FAIL') {
-    console.log(`Next: open ${path.join(outDir, 'scorecard.html')}  |  preview safe fixes: prodweld autofix .\n`);
+  if (outDir) {
+    console.log(`\nArtifacts: ${outDir}`);
+    if (summary.status === 'FAIL') {
+      console.log(`Next: open ${path.join(outDir, 'scorecard.html')}  |  preview safe fixes: prodweld autofix .\n`);
+    } else {
+      console.log(`Next: all release gates clean — open ${path.join(outDir, 'scorecard.html')}\n`);
+    }
   } else {
-    console.log(`Next: all release gates clean — open ${path.join(outDir, 'scorecard.html')}\n`);
+    console.log(`\nTip: pass --out <dir> to write scorecard.html and scorecard.json`);
+    if (summary.status === 'FAIL') {
+      console.log(`Next: preview safe fixes: prodweld autofix .\n`);
+    } else {
+      console.log(`Next: all gates clean.\n`);
+    }
   }
 }
 
@@ -601,7 +614,24 @@ async function runAuditCliCommand(params: {
     return;
   }
 
-  const outDir = path.resolve(rawOut ?? path.join('out', `audit-${tier}`));
+  const sbomFlagVal = hasFlag(rest, '--sbom') ? getFlag(rest, '--sbom') : undefined;
+  const hasExplicitSbomFile = Boolean(
+    sbomFlagVal && !sbomFlagVal.startsWith('--') && /\.(?:json|cdx|xml)$/i.test(sbomFlagVal)
+  );
+  const needsDiskArtifacts = Boolean(
+    rawOut ||
+      tier === 'release' ||
+      wantPdf ||
+      rest.includes('--sarif') ||
+      rest.includes('--pr-comment') ||
+      rest.includes('--fix-plan') ||
+      wantRedTeam ||
+      exportGraph ||
+      (hasFlag(rest, '--sbom') && repoPath && !hasExplicitSbomFile)
+  );
+  const outDir = needsDiskArtifacts
+    ? path.resolve(rawOut ?? path.join('out', `audit-${tier}`))
+    : undefined;
   const report = await runAudit({
     label,
     brand: getFlag(rest, '--brand') ?? cfg.brand ?? 'ProdWeld',
@@ -636,58 +666,58 @@ async function runAuditCliCommand(params: {
     semgrep: tier === 'fast' ? false : (semgrep || Boolean(cfg.semgrep)),
     ...(storageStatePath !== undefined ? { storageStatePath } : {}),
     ...(tier === 'release' && cfg.smokeFlows !== undefined ? { smokeFlows: cfg.smokeFlows } : {}),
-    outDir,
+    ...(outDir ? { outDir } : {}),
     ...(ignoreDirs ? { ignoreDirs } : {}),
     ...(cfg.ignoreFiles ? { ignoreFiles: cfg.ignoreFiles } : {})
   });
 
   const outputReport = publicMode ? applyWeldShieldPublicTransform(report) : report;
 
-  fs.mkdirSync(outDir, { recursive: true });
-  fs.writeFileSync(path.join(outDir, 'scorecard.json'), JSON.stringify(outputReport, null, 2), 'utf8');
-  const html = renderScorecardHtml(outputReport, publicMode ? { publicMode: true } : undefined);
-  fs.writeFileSync(path.join(outDir, 'scorecard.html'), html, 'utf8');
-  if (wantPdf) {
-    const pdfPath = path.join(outDir, 'scorecard.pdf');
-    await renderHtmlToPdf(html, pdfPath);
-    if (effectiveCheckPrint) {
-      const pdfCheck = verifyPdfFile(pdfPath);
-      if (!pdfCheck.ok) {
-        throw new Error(`PDF quality check failed for ${pdfPath}: ${pdfCheck.issues.join('; ')}`);
+  if (outDir) {
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(path.join(outDir, 'scorecard.json'), JSON.stringify(outputReport, null, 2), 'utf8');
+    const html = renderScorecardHtml(outputReport, publicMode ? { publicMode: true } : undefined);
+    fs.writeFileSync(path.join(outDir, 'scorecard.html'), html, 'utf8');
+    if (wantPdf) {
+      const pdfPath = path.join(outDir, 'scorecard.pdf');
+      await renderHtmlToPdf(html, pdfPath);
+      if (effectiveCheckPrint) {
+        const pdfCheck = verifyPdfFile(pdfPath);
+        if (!pdfCheck.ok) {
+          throw new Error(`PDF quality check failed for ${pdfPath}: ${pdfCheck.issues.join('; ')}`);
+        }
       }
     }
-  }
-  if (rest.includes('--sarif')) {
-    fs.writeFileSync(path.join(outDir, 'scorecard.sarif'), renderSarif(outputReport), 'utf8');
+    if (rest.includes('--sarif')) {
+      fs.writeFileSync(path.join(outDir, 'scorecard.sarif'), renderSarif(outputReport), 'utf8');
+    }
+    if (rest.includes('--pr-comment')) {
+      fs.writeFileSync(path.join(outDir, 'pr-comment.md'), renderPrCommentMarkdown(outputReport), 'utf8');
+      fs.writeFileSync(
+        path.join(outDir, 'pr-review-suggestions.json'),
+        `${JSON.stringify(buildPrReviewSuggestionsPayload(outputReport), null, 2)}\n`,
+        'utf8'
+      );
+    }
+    if (rest.includes('--fix-plan')) {
+      fs.writeFileSync(path.join(outDir, 'CURSOR_CLAUDE_FIX_PLAN.md'), renderCursorClaudeFixPlan(outputReport), 'utf8');
+    }
+    if (wantRedTeam) {
+      fs.writeFileSync(path.join(outDir, 'RED_TEAM_HUNT.md'), renderRedTeamHuntPrompt(outputReport), 'utf8');
+    }
+    if (tier === 'release' && hasFlag(rest, '--badge')) {
+      maybeEmitVerifiedBadge(outputReport, outDir, getFlag(rest, '--badge-url'), label);
+    }
   }
   if (hasFlag(rest, '--sbom') && repoPath) {
-    const sbomFlagVal = getFlag(rest, '--sbom');
-    const sbomPath =
-      sbomFlagVal && !sbomFlagVal.startsWith('--') && /\.(?:json|cdx|xml)$/i.test(sbomFlagVal)
-        ? path.resolve(sbomFlagVal)
-        : path.join(outDir, 'sbom.cdx.json');
+    const sbomPath = hasExplicitSbomFile
+      ? path.resolve(sbomFlagVal!)
+      : path.join(outDir!, 'sbom.cdx.json');
     const repoFiles = collectRepoFiles(path.resolve(repoPath), ignoreDirs ?? DEFAULT_IGNORE_DIRS, cfg.ignoreFiles ?? []);
     const bom = renderCycloneDxSbom(repoFiles, { appName: label ?? report.target.label });
     fs.mkdirSync(path.dirname(sbomPath), { recursive: true });
     fs.writeFileSync(sbomPath, `${JSON.stringify(bom, null, 2)}\n`, 'utf8');
     console.log(`Generated CycloneDX 1.5 SBOM (${bom.components.length} components): ${sbomPath}`);
-  }
-  if (rest.includes('--pr-comment')) {
-    fs.writeFileSync(path.join(outDir, 'pr-comment.md'), renderPrCommentMarkdown(outputReport), 'utf8');
-    fs.writeFileSync(
-      path.join(outDir, 'pr-review-suggestions.json'),
-      `${JSON.stringify(buildPrReviewSuggestionsPayload(outputReport), null, 2)}\n`,
-      'utf8'
-    );
-  }
-  if (rest.includes('--fix-plan')) {
-    fs.writeFileSync(path.join(outDir, 'CURSOR_CLAUDE_FIX_PLAN.md'), renderCursorClaudeFixPlan(outputReport), 'utf8');
-  }
-  if (wantRedTeam) {
-    fs.writeFileSync(path.join(outDir, 'RED_TEAM_HUNT.md'), renderRedTeamHuntPrompt(outputReport), 'utf8');
-  }
-  if (tier === 'release' && hasFlag(rest, '--badge')) {
-    maybeEmitVerifiedBadge(outputReport, outDir, getFlag(rest, '--badge-url'), label);
   }
   const webhookUrl = getFlag(rest, '--webhook');
   if (webhookUrl) {
@@ -962,9 +992,11 @@ export async function dispatchPublicCommand(
     const write = hasFlag(invArgs, '--write') || Boolean(outArg);
     const jsonMode = hasFlag(invArgs, '--json');
     const cfg = await loadCliRepoConfig(repoPath, invArgs, 'fast');
-    const files = collectRepoFiles(repoPath, cfg.ignoreDirs, cfg.ignoreFiles);
-    const dbSchema = extractDbSchemaGraph(files);
-    const appContext = buildAppContextGraphV2(files, { dbSchema });
+    const warm = loadOrRefreshWarmContext(repoPath, {
+      ignoreDirs: cfg.ignoreDirs,
+      ignoreFiles: cfg.ignoreFiles
+    });
+    const appContext = warm.appContext;
     const report = await runAudit({
       tier: 'fast',
       repoPath,
@@ -1037,9 +1069,11 @@ export async function dispatchPublicCommand(
     }
 
     const cfg = await loadCliRepoConfig(repoPath, invArgs, 'fast');
-    const files = collectRepoFiles(repoPath, cfg.ignoreDirs, cfg.ignoreFiles);
-    const dbSchema = extractDbSchemaGraph(files);
-    const appContext = buildAppContextGraphV2(files, { dbSchema });
+    const warm = loadOrRefreshWarmContext(repoPath, {
+      ignoreDirs: cfg.ignoreDirs,
+      ignoreFiles: cfg.ignoreFiles
+    });
+    const appContext = warm.appContext;
     const report = await runAudit({
       tier: 'fast',
       repoPath,
@@ -1053,7 +1087,10 @@ export async function dispatchPublicCommand(
       appContext,
       compoundChains: report.compoundChains,
       findings: report.findings,
-      options: { strictCve }
+      options: {
+        strictCve,
+        ...(report.suppressedFindings ? { suppressedFindings: report.suppressedFindings } : {})
+      }
     });
 
     if (jsonMode) {
@@ -1229,9 +1266,11 @@ export async function dispatchPublicCommand(
     const recipeIds = parseCsvFlag(getFlag(simArgs, '--recipe') ?? getFlag(simArgs, '--recipes'));
 
     const cfg = await loadCliRepoConfig(repoPath, simArgs, 'fast');
-    const files = collectRepoFiles(repoPath, cfg.ignoreDirs, cfg.ignoreFiles);
-    const dbSchema = extractDbSchemaGraph(files);
-    const appContext = buildAppContextGraphV2(files, { dbSchema });
+    const warm = loadOrRefreshWarmContext(repoPath, {
+      ignoreDirs: cfg.ignoreDirs,
+      ignoreFiles: cfg.ignoreFiles
+    });
+    const appContext = warm.appContext;
     const report = await runAudit({
       tier: 'fast',
       repoPath,
@@ -1249,7 +1288,9 @@ export async function dispatchPublicCommand(
       appContext,
       results: report.results,
       scoreBefore: report.summary.score,
-      strictCve
+      strictCve,
+      ...(report.target.url ? { liveUrl: report.target.url } : {}),
+      ...(report.runtimeMitigation ? { runtimeMitigation: report.runtimeMitigation } : {})
     });
 
     if (jsonMode) {
@@ -1435,37 +1476,67 @@ export async function dispatchPublicCommand(
 
         if (schemaCheck.ok) {
           const card = parsed as WeldBenchPublicScorecard;
-          const manifestCandidate = path.join(
-            process.cwd(),
-            'calibration',
-            'manifests',
+          const bundledManifest = path.resolve(
+            path.dirname(fileURLToPath(import.meta.url)),
             'weldbench-v2-manifest.json'
           );
-          if (fs.existsSync(manifestCandidate)) {
-            const manifestLf = fs.readFileSync(manifestCandidate, 'utf8').replace(/\r\n/g, '\n');
+          const manifestCandidates = [
+            path.join(process.cwd(), 'calibration', 'manifests', 'weldbench-v2-manifest.json'),
+            bundledManifest
+          ];
+          const manifestPath = manifestCandidates.find((candidate) => fs.existsSync(candidate));
+          let manifestSha256Verified = false;
+          if (!manifestPath) {
+            errors.push(
+              `Manifest file weldbench-v2-manifest.json not found locally or in CLI bundle; cannot verify manifestSha256.`
+            );
+          } else {
+            const manifestLf = fs.readFileSync(manifestPath, 'utf8').replace(/\r\n/g, '\n');
             const actualSha = crypto.createHash('sha256').update(manifestLf, 'utf8').digest('hex');
             if (actualSha !== card.manifestSha256) {
               errors.push(
-                `manifestSha256 mismatch: file has ${card.manifestSha256}, local manifest is ${actualSha}.`
+                `manifestSha256 mismatch: file has ${card.manifestSha256}, manifest (${path.basename(manifestPath)}) is ${actualSha}.`
               );
+            } else {
+              manifestSha256Verified = true;
             }
           }
+          const minSampleGate = card.methodology?.minSampleGate ?? PUBLIC_BENCHMARK_MIN_SAMPLE_GATE;
+          const auditorsMeetingMinSampleGate = card.perAuditor.filter(
+            (a) => a.totalPositive >= minSampleGate && a.totalNegative >= minSampleGate
+          ).length;
+          const auditorsBelowMinSampleGate = card.perAuditor.length - auditorsMeetingMinSampleGate;
           const summary = {
             ok: errors.length === 0,
             file: targetFile,
             schemaVersion: card.schemaVersion,
+            verificationMode: 'schema-and-digest-only' as const,
+            scope: 'synthetic-unit-regression-fixtures' as const,
+            fixturesExecuted: 0,
+            manifestSha256Verified,
             rawBytes,
             gzipBytes,
             skippedRepos: card.skippedRepos,
             manifestSha256: card.manifestSha256,
             auditorClasses: card.perAuditor.length,
+            minSampleGate,
+            auditorsMeetingMinSampleGate,
+            auditorsBelowMinSampleGate,
+            replayNote:
+              'Schema and LF-normalized manifest SHA-256 digest check only (0 fixtures executed). Run `npm run bench:external` in the source repo to replay synthetic fixtures.',
             errors
           };
           if (asJson) {
             console.log(JSON.stringify(summary, null, 2));
           } else if (summary.ok) {
             console.log(
-              `WeldBench verification PASS: ${card.schemaVersion} (${rawBytes} B raw / ${gzipBytes} B gzip, ${card.perAuditor.length} auditor classes, manifest ${card.manifestSha256.slice(0, 12)}…)`
+              `WeldBench verification PASS: ${card.schemaVersion} (${rawBytes} B raw / ${gzipBytes} B gzip, ${card.perAuditor.length} auditor classes, manifest ${card.manifestSha256.slice(0, 12)}…, manifestSha256Verified=${manifestSha256Verified})`
+            );
+            console.log(
+              `  Mode: schema-and-digest-only | Scope: synthetic-unit-regression-fixtures | Fixtures executed: 0 (run \`npm run bench:external\` in the source repo to replay synthetic fixtures)`
+            );
+            console.log(
+              `  Min-sample gate (P>=${minSampleGate} & N>=${minSampleGate}): ${auditorsMeetingMinSampleGate} auditor classes meet gate, ${auditorsBelowMinSampleGate} below gate.`
             );
           } else {
             console.error(`WeldBench verification FAIL (${errors.length} issue(s)):`);
@@ -1478,7 +1549,21 @@ export async function dispatchPublicCommand(
     }
 
     if (asJson) {
-      console.log(JSON.stringify({ ok: false, file: targetFile, errors }, null, 2));
+      console.log(
+        JSON.stringify(
+          {
+            ok: false,
+            file: targetFile,
+            verificationMode: 'schema-and-digest-only' as const,
+            scope: 'synthetic-unit-regression-fixtures' as const,
+            fixturesExecuted: 0,
+            manifestSha256Verified: false,
+            errors
+          },
+          null,
+          2
+        )
+      );
     } else {
       console.error(`WeldBench verification FAIL (${errors.length} issue(s)):`);
       for (const e of errors) console.error(`  - ${e}`);

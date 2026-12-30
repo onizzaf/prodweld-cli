@@ -345,7 +345,7 @@ export function correlateTaintLiteChains(
     const fns = targetSummary.functions;
     for (let i = 0; i < fns.length; i++) {
       const fn = fns[i]!;
-      if (fn.fnName === calleeFn) {
+      if (fn.fnName === calleeFn || (calleeFn === 'default' && fn.isDefaultExport)) {
         pushTarget(resolvedFile, fn);
       }
     }

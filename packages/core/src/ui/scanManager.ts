@@ -246,7 +246,9 @@ export class ScanManager {
     pdfFn: typeof renderHtmlToPdf
   ): Promise<void> {
     try {
-      const cfg = req.repoPath ? await loadProdWeldConfig(req.repoPath) : {};
+      const cfg = req.repoPath
+        ? await loadProdWeldConfig(req.repoPath, { trustDeclarativeJson: true, tier: req.tier })
+        : {};
       const effectiveBrand = (cfg.brand && cfg.brand.trim()) ? cfg.brand.trim().slice(0, 60) : brand;
       const effectiveStorageState = req.storageStatePath ?? cfg.storageStatePath;
 

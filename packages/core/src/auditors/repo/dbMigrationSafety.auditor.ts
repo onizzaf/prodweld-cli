@@ -8,6 +8,7 @@ import {
   getStrippedCode,
   stripLeadingSqlCte
 } from './lexingHelpers.js';
+import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'db-migration-safety';
 const SKIP_DIR_RE = /(?:^|\/)(?:node_modules|\.git|dist|out|coverage)\//i;
@@ -229,12 +230,12 @@ export const auditor: ProdWeldRepoAuditor = {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
-    const repoHasD1Wrangler = ctx.files.some((f) => {
+    const repoHasD1Wrangler = getProductionFiles(ctx).some((f) => {
       const p = f.relPath.replace(/\\/g, '/').toLowerCase();
       return /(?:^|\/)wrangler\.(?:toml|jsonc|json)$/.test(p) && /\bd1_databases\b/i.test(f.readText());
     });
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replace(/\\/g, '/');
       if (SKIP_DIR_RE.test(normPath)) continue;
       if (TEST_OR_AUDITOR_RE.test(normPath)) continue;

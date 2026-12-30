@@ -60,11 +60,62 @@ export async function buildAndWriteDiscoveryFeed(
   }
 
   const inputs: DiscoveryCandidateInput[] = [];
-  const seenIds = new Set<string>();
+  const byId = new Map<string, DiscoveryCandidateInput>();
+  const byGhsaCwe = new Map<string, DiscoveryCandidateInput>();
+  const SEV_ORDER: Record<DiscoveryCandidateInput['severity'], number> = { P0: 0, P1: 1, P2: 2 };
 
-  const pushUnique = (item: DiscoveryCandidateInput) => {
-    if (seenIds.has(item.id)) return;
-    seenIds.add(item.id);
+  const extractGhsaCweKey = (item: DiscoveryCandidateInput): string | undefined => {
+    if (item.sourceKind !== 'ghsa-cluster') return undefined;
+    const explicit = item.cweId?.trim().toUpperCase();
+    if (explicit && /^CWE-\d+$/.test(explicit)) return explicit;
+    const idMatch = /^ghsa-(?:gap-)?(cwe-\d+)$/i.exec(item.id.trim());
+    return idMatch?.[1]?.toUpperCase();
+  };
+
+  const mergeIntoExisting = (existing: DiscoveryCandidateInput, incoming: DiscoveryCandidateInput) => {
+    existing.count = Math.max(existing.count, incoming.count);
+    if (SEV_ORDER[incoming.severity] < SEV_ORDER[existing.severity]) {
+      existing.severity = incoming.severity;
+    }
+    if (incoming.coveredByRuleIds?.length) {
+      existing.coveredByRuleIds = [...new Set([...(existing.coveredByRuleIds ?? []), ...incoming.coveredByRuleIds])];
+    }
+    if (incoming.coveredByAuditorIds?.length) {
+      existing.coveredByAuditorIds = [...new Set([...(existing.coveredByAuditorIds ?? []), ...incoming.coveredByAuditorIds])];
+    }
+    if (incoming.evidenceBadges?.length) {
+      existing.evidenceBadges = [...new Set([...(existing.evidenceBadges ?? []), ...incoming.evidenceBadges])];
+    }
+    if (!existing.status && incoming.status) {
+      existing.status = incoming.status;
+    }
+  };
+
+  const pushUnique = (rawItem: DiscoveryCandidateInput) => {
+    const ghsaCwe = extractGhsaCweKey(rawItem);
+    const item: DiscoveryCandidateInput = ghsaCwe
+      ? {
+          ...rawItem,
+          id: `ghsa-${ghsaCwe.toLowerCase()}`,
+          cweId: ghsaCwe
+        }
+      : { ...rawItem };
+
+    if (ghsaCwe) {
+      const existingCwe = byGhsaCwe.get(ghsaCwe);
+      if (existingCwe) {
+        mergeIntoExisting(existingCwe, item);
+        return;
+      }
+      byGhsaCwe.set(ghsaCwe, item);
+    }
+
+    const existingId = byId.get(item.id);
+    if (existingId) {
+      mergeIntoExisting(existingId, item);
+      return;
+    }
+    byId.set(item.id, item);
     inputs.push(item);
   };
 

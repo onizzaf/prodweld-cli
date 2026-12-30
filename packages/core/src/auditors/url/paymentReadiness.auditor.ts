@@ -1,5 +1,5 @@
 import { parseCspDirectives } from '../../analysis/cspPolicyAnalyzer.js';
-import { parseUrlSafe } from '../../analysis/urlParseSafe.js';
+import { getOrRunOriginProbe, parseUrlSafe } from '../../analysis/urlParseSafe.js';
 import type { AuditFinding, ProdWeldUrlAuditor } from '../../types.js';
 
 const PROBE_TIMEOUT_MS = 5_000;
@@ -480,13 +480,18 @@ export function createPaymentReadinessAuditor(deps?: {
         };
       }
 
-      // 1. Legal policy pages (/terms and /privacy)
+      // 1. Legal policy pages (/terms and /privacy; origin-wide cached)
       checksEvaluated++;
+      const originKey = parsedBase.origin.toLowerCase();
       const termsUrl = findLegalCandidateUrl(snapshot.anchors, parsedBase.origin, effectiveUrl, 'terms');
       const privacyUrl = findLegalCandidateUrl(snapshot.anchors, parsedBase.origin, effectiveUrl, 'privacy');
       const [termsRes, privacyRes] = await Promise.all([
-        probeLegalPage(fetchFn, termsUrl, 'terms'),
-        probeLegalPage(fetchFn, privacyUrl, 'privacy')
+        getOrRunOriginProbe(ctx.originProbeCache, `${originKey}::payment-legal::terms::${termsUrl}`, () =>
+          probeLegalPage(fetchFn, termsUrl, 'terms')
+        ),
+        getOrRunOriginProbe(ctx.originProbeCache, `${originKey}::payment-legal::privacy::${privacyUrl}`, () =>
+          probeLegalPage(fetchFn, privacyUrl, 'privacy')
+        )
       ]);
 
       const missingLegal: string[] = [];
@@ -578,20 +583,27 @@ export function createPaymentReadinessAuditor(deps?: {
         }
       }
 
-      // 4. Cross-Origin-Resource-Policy check on public embeds (og:image / verified-badge.svg)
+      // 4. Cross-Origin-Resource-Policy check on public embeds (og:image / verified-badge.svg; cached per embedUrl)
       checksEvaluated++;
       const embedUrls = collectPublicEmbedCandidates(snapshot, effectiveUrl);
       const blockedEmbeds: string[] = [];
       for (const embedUrl of embedUrls) {
-        let res = await fetchWithTimeout(fetchFn, embedUrl, 'HEAD');
-        if (res && res.status === 405) {
-          res = await fetchWithTimeout(fetchFn, embedUrl, 'GET');
-        }
-        if (!res || res.status !== 200) continue;
-        const corp = (res.headers.get('cross-origin-resource-policy') ?? '').trim().toLowerCase();
-        const corpTokens = corp.split(',').map((t) => t.trim()).filter(Boolean);
+        const corpValue = await getOrRunOriginProbe(
+          ctx.originProbeCache,
+          `${originKey}::payment-corp::${embedUrl}`,
+          async () => {
+            let res = await fetchWithTimeout(fetchFn, embedUrl, 'HEAD');
+            if (res && res.status === 405) {
+              res = await fetchWithTimeout(fetchFn, embedUrl, 'GET');
+            }
+            if (!res || res.status !== 200) return null;
+            return (res.headers.get('cross-origin-resource-policy') ?? '').trim().toLowerCase();
+          }
+        );
+        if (corpValue === null) continue;
+        const corpTokens = corpValue.split(',').map((t) => t.trim()).filter(Boolean);
         if (corpTokens.some((t) => t === 'same-origin' || t === 'same-site')) {
-          blockedEmbeds.push(`${embedUrl} (Cross-Origin-Resource-Policy: ${corp})`);
+          blockedEmbeds.push(`${embedUrl} (Cross-Origin-Resource-Policy: ${corpValue})`);
         }
       }
 
@@ -673,14 +685,21 @@ export function createPaymentReadinessAuditor(deps?: {
         }
         if (externalCheckoutUrls.size > 0) ranFunnelProbe = true;
         for (const checkoutUrl of [...externalCheckoutUrls].slice(0, 6)) {
-          let res = await fetchWithTimeout(fetchFn, checkoutUrl, 'HEAD');
-          if (res && res.status === 405) {
-            res = await fetchWithTimeout(fetchFn, checkoutUrl, 'GET');
-          }
-          if (!res) {
+          const status = await getOrRunOriginProbe(
+            ctx.originProbeCache,
+            `${originKey}::payment-checkout-reach::${checkoutUrl}`,
+            async () => {
+              let res = await fetchWithTimeout(fetchFn, checkoutUrl, 'HEAD');
+              if (res && res.status === 405) {
+                res = await fetchWithTimeout(fetchFn, checkoutUrl, 'GET');
+              }
+              return res ? res.status : null;
+            }
+          );
+          if (status === null) {
             checkoutFunnelErrors.push(`External checkout URL unreachable: ${checkoutUrl}`);
-          } else if (res.status >= 400) {
-            checkoutFunnelErrors.push(`External checkout URL returned HTTP ${res.status}: ${checkoutUrl}`);
+          } else if (status >= 400) {
+            checkoutFunnelErrors.push(`External checkout URL returned HTTP ${status}: ${checkoutUrl}`);
           }
         }
       }

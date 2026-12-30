@@ -212,3 +212,52 @@ export function resolvePosixRelative(baseFile: string, specifier: string): strin
   const combined = baseDir ? `${baseDir}/${cleanSpec}` : cleanSpec;
   return normalizePosixPath(combined);
 }
+
+/**
+ * Canonical non-production path classification unified with WeldArbiter (findingAdjudicatorCore.ts).
+ * Pure zero-Node-dependency helpers safe for CLI, browser, and Cloudflare Workers (P7).
+ */
+export const NON_PRODUCTION_TEST_PATH_RE =
+  /(?:^|\/)(?:__tests__|__mocks__|e2e|tests?|\.storybook|stories|seeds?|examples?|demos?|playground|benchmarks?|mocks?)\/|(?:^|\/)(?!\.env\.)[^/]+\.(?:test|spec|stor(?:y|ies))\.[a-z0-9]+$|(?:^|\/)(?:prisma\/seed\.|supabase\/seed\.sql)/i;
+
+export const GENERATED_OR_VENDOR_PATH_RE =
+  /\.(?:generated|min|bundle)\.[a-z0-9]+$|\.d\.ts$|(?:^|\/)(?:__generated__|vendor|third_party)\//i;
+
+export const FIXTURE_PATH_RE = /(?:^|\/)fixtures?\//i;
+
+/**
+ * Ephemeral verification / canary / QA sweep scripts that spin up local test harnesses or probe
+ * local pages rather than shipping as production runtime servers, routers, or outbound edge clients.
+ */
+export const EPHEMERAL_VERIFICATION_SCRIPT_PATH_RE =
+  /(?:^|\/)(?:qa|verify)\/|(?:^|\/)scripts\/(?:browserAudit\/.+|(?:[^/]+\/)*(?:audit[^/]*|staticDistServer[^/]*|browserDiscovery[^/]*|[^/]*(?:canary|sweep|visuals?|contactsheet|sanity|smoke|verify)[^/]*)\.[cm]?[jt]sx?)$/i;
+
+export function isScanningFixtureRoot(repoRoot?: string): boolean {
+  if (!repoRoot) return false;
+  const normalized = normalizePosixPath(repoRoot).toLowerCase();
+  return /\/fixtures?(?:\/|$)/.test(normalized);
+}
+
+export function isNonProductionPath(relPath: string, repoRoot?: string): boolean {
+  const norm = normalizePosixPath(relPath);
+  if (!norm) return false;
+  if (NON_PRODUCTION_TEST_PATH_RE.test(norm)) return true;
+  if (GENERATED_OR_VENDOR_PATH_RE.test(norm)) return true;
+  if (!isScanningFixtureRoot(repoRoot) && FIXTURE_PATH_RE.test(norm)) return true;
+  return false;
+}
+
+export function isEphemeralVerificationScriptPath(relPath: string): boolean {
+  const norm = normalizePosixPath(relPath);
+  if (!norm) return false;
+  return EPHEMERAL_VERIFICATION_SCRIPT_PATH_RE.test(norm);
+}
+
+export function getProductionFiles<T extends { relPath: string }>(ctx: {
+  files: readonly T[];
+  productionFiles?: readonly T[];
+  repoRoot?: string;
+}): readonly T[] {
+  if (ctx.productionFiles) return ctx.productionFiles;
+  return ctx.files.filter((f) => !isNonProductionPath(f.relPath, ctx.repoRoot));
+}

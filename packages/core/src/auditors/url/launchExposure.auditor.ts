@@ -2,6 +2,7 @@ import {
   analyzeAiCrawlerAccess,
   ROBOTS_TXT_MAX_BYTES
 } from '../../analysis/aiCrawlerMatrix.js';
+import { getOrRunOriginProbe } from '../../analysis/urlParseSafe.js';
 import type { AuditFinding, ProdWeldUrlAuditor } from '../../types.js';
 
 interface ProbeResult {
@@ -98,9 +99,13 @@ export function createLaunchExposureAuditor(deps?: {
       const origin = new URL(ctx.url).origin;
       const isLocalDesktop = ctx.capabilities?.isLocalDesktopApp === true;
 
-      // 1. /.env exposure (signature-verified non-HTML)
+      // 1. /.env exposure (signature-verified non-HTML; origin-wide cached)
       checksEvaluated++;
-      const envProbe = await safeProbe(`${origin}/.env`, fetchFn);
+      const envProbe = await getOrRunOriginProbe(
+        ctx.originProbeCache,
+        `${origin}::launch-dot-env`,
+        () => safeProbe(`${origin}/.env`, fetchFn)
+      );
       if (envProbe.ok && !isHtmlBody(envProbe) && /^[A-Z0-9_]{2,}=.+$/m.test(envProbe.body)) {
         findings.push({
           id: 'exposure-dot-env',
@@ -115,9 +120,13 @@ export function createLaunchExposureAuditor(deps?: {
         });
       }
 
-      // 2. /.git/HEAD exposure (signature-verified non-HTML)
+      // 2. /.git/HEAD exposure (signature-verified non-HTML; origin-wide cached)
       checksEvaluated++;
-      const gitProbe = await safeProbe(`${origin}/.git/HEAD`, fetchFn);
+      const gitProbe = await getOrRunOriginProbe(
+        ctx.originProbeCache,
+        `${origin}::launch-dot-git`,
+        () => safeProbe(`${origin}/.git/HEAD`, fetchFn)
+      );
       if (gitProbe.ok && !isHtmlBody(gitProbe) && /^(?:ref:\s*refs\/|[0-9a-f]{40}\b)/i.test(gitProbe.body.trim())) {
         findings.push({
           id: 'exposure-dot-git',
@@ -132,7 +141,7 @@ export function createLaunchExposureAuditor(deps?: {
         });
       }
 
-      // 3. Exposed JS source maps (up to 5 loaded scripts)
+      // 3. Exposed JS source maps (up to 5 loaded scripts; cached per mapUrl)
       checksEvaluated++;
       const scriptUrls = [...new Set(
         ctx.telemetry.networkRecords
@@ -142,7 +151,11 @@ export function createLaunchExposureAuditor(deps?: {
       for (const sUrl of scriptUrls) {
         if (!sUrl.endsWith('.js') && !sUrl.endsWith('.mjs')) continue;
         const mapUrl = `${sUrl}.map`;
-        const mapProbe = await safeProbe(mapUrl, fetchFn);
+        const mapProbe = await getOrRunOriginProbe(
+          ctx.originProbeCache,
+          `${origin}::launch-sourcemap::${mapUrl}`,
+          () => safeProbe(mapUrl, fetchFn)
+        );
         if (mapProbe.ok && !isHtmlBody(mapProbe) && /"mappings"\s*:/.test(mapProbe.body) && /"sources"\s*:/.test(mapProbe.body)) {
           findings.push({
             id: `exposure-sourcemap-${encodeURIComponent(mapUrl).slice(0, 48)}`,
@@ -182,12 +195,20 @@ export function createLaunchExposureAuditor(deps?: {
         }
       }
 
-      // 5. robots.txt RFC 9309 + 18-Bot AI Crawler Matrix & /llms.txt readiness
+      // 5. robots.txt RFC 9309 + 18-Bot AI Crawler Matrix & /llms.txt readiness (origin-wide cached)
       checksEvaluated++;
-      const robotsProbe = await safeProbe(`${origin}/robots.txt`, fetchFn, true, ROBOTS_TXT_MAX_BYTES);
+      const robotsProbe = await getOrRunOriginProbe(
+        ctx.originProbeCache,
+        `${origin}::launch-robots-txt`,
+        () => safeProbe(`${origin}/robots.txt`, fetchFn, true, ROBOTS_TXT_MAX_BYTES)
+      );
       const llmsProbe = isLocalDesktop
         ? undefined
-        : await safeProbe(`${origin}/llms.txt`, fetchFn, false, 32_768);
+        : await getOrRunOriginProbe(
+            ctx.originProbeCache,
+            `${origin}::launch-llms-txt`,
+            () => safeProbe(`${origin}/llms.txt`, fetchFn, false, 32_768)
+          );
       const rootHtmlProbe = isLocalDesktop ? undefined : await safeProbe(ctx.url, fetchFn);
 
       const aiCrawlerMatrix = analyzeAiCrawlerAccess({
@@ -252,48 +273,62 @@ export function createLaunchExposureAuditor(deps?: {
         }
       }
 
-      // 7. Nested 2-segment 404 asset integrity check (/prodweld-probe/nested-404)
+      // 7. Nested 2-segment 404 asset integrity check (/prodweld-probe/nested-404; origin-wide cached)
       checksEvaluated++;
       const nested404Url = `${origin}/prodweld-probe/nested-404`;
-      const nestedProbe = await safeProbe(nested404Url, fetchFn, true);
-      if (nestedProbe.status === 404 && isHtmlBody(nestedProbe)) {
-        const assetRefs = extractHtmlAssetRefs(nestedProbe.body);
-        const relativeRefs: string[] = [];
-        const failedRefs: string[] = [];
-
-        for (const ref of assetRefs) {
-          if (isRelativeAssetRef(ref.rawUrl)) {
-            relativeRefs.push(`${ref.kind}: ${ref.rawUrl}`);
+      const nestedOutcome = await getOrRunOriginProbe(
+        ctx.originProbeCache,
+        `${origin}::launch-nested-404`,
+        async () => {
+          const nestedProbe = await safeProbe(nested404Url, fetchFn, true);
+          if (nestedProbe.status !== 404 || !isHtmlBody(nestedProbe)) {
+            return { relativeRefs: [] as string[], failedRefs: [] as string[] };
           }
-          try {
-            const resolved = new URL(ref.rawUrl, nested404Url).href;
-            const assetProbe = await safeProbe(resolved, fetchFn);
-            if (!assetProbe.ok || isHtmlBody(assetProbe)) {
-              failedRefs.push(`${ref.kind} ${ref.rawUrl} -> HTTP ${assetProbe.status}${isHtmlBody(assetProbe) ? ' (HTML fallback)' : ''}`);
+          const assetRefs = extractHtmlAssetRefs(nestedProbe.body);
+          const relativeRefs: string[] = [];
+          const failedRefs: string[] = [];
+
+          for (const ref of assetRefs) {
+            if (isRelativeAssetRef(ref.rawUrl)) {
+              relativeRefs.push(`${ref.kind}: ${ref.rawUrl}`);
             }
-          } catch {
-            failedRefs.push(`${ref.kind} ${ref.rawUrl} (unresolvable URL)`);
+            try {
+              const resolved = new URL(ref.rawUrl, nested404Url).href;
+              const assetProbe = await safeProbe(resolved, fetchFn);
+              if (!assetProbe.ok || isHtmlBody(assetProbe)) {
+                failedRefs.push(
+                  `${ref.kind} ${ref.rawUrl} -> HTTP ${assetProbe.status}${isHtmlBody(assetProbe) ? ' (HTML fallback)' : ''}`
+                );
+              }
+            } catch {
+              failedRefs.push(`${ref.kind} ${ref.rawUrl} (unresolvable URL)`);
+            }
           }
+          return { relativeRefs, failedRefs };
         }
+      );
 
-        if (relativeRefs.length > 0 || failedRefs.length > 0) {
-          const evidenceParts: string[] = [];
-          if (relativeRefs.length > 0) evidenceParts.push(`relative refs: ${relativeRefs.join(', ')}`);
-          if (failedRefs.length > 0) evidenceParts.push(`failed loads: ${failedRefs.join(', ')}`);
-          findings.push({
-            id: 'exposure-broken-nested-404-assets',
-            auditorId: 'launch-exposure',
-            bugClass: 'broken-nested-404-assets',
-            severity: 'P1',
-            title: 'Custom 404.html breaks on nested routes due to relative or failing CSS/JS assets',
-            detail:
-              'When served on a nested 2-segment missing path (/prodweld-probe/nested-404), relative ./ asset paths resolve under the nonexistent directory and fail to load.',
-            evidence: evidenceParts.join(' | '),
-            url: nested404Url,
-            recommendation:
-              'Use root-absolute asset paths (e.g., href="/404.css", src="/app.js") in 404.html and verify every referenced stylesheet/script returns HTTP 200.'
-          });
+      if (nestedOutcome.relativeRefs.length > 0 || nestedOutcome.failedRefs.length > 0) {
+        const evidenceParts: string[] = [];
+        if (nestedOutcome.relativeRefs.length > 0) {
+          evidenceParts.push(`relative refs: ${nestedOutcome.relativeRefs.join(', ')}`);
         }
+        if (nestedOutcome.failedRefs.length > 0) {
+          evidenceParts.push(`failed loads: ${nestedOutcome.failedRefs.join(', ')}`);
+        }
+        findings.push({
+          id: 'exposure-broken-nested-404-assets',
+          auditorId: 'launch-exposure',
+          bugClass: 'broken-nested-404-assets',
+          severity: 'P1',
+          title: 'Custom 404.html breaks on nested routes due to relative or failing CSS/JS assets',
+          detail:
+            'When served on a nested 2-segment missing path (/prodweld-probe/nested-404), relative ./ asset paths resolve under the nonexistent directory and fail to load.',
+          evidence: evidenceParts.join(' | '),
+          url: nested404Url,
+          recommendation:
+            'Use root-absolute asset paths (e.g., href="/404.css", src="/app.js") in 404.html and verify every referenced stylesheet/script returns HTTP 200.'
+        });
       }
 
       // 8. Empty pre-JS SPA crawl shell advisory

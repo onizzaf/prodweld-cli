@@ -1,5 +1,6 @@
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
 import { findLineNumber, getStrippedCode } from './lexingHelpers.js';
+import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'browser-extension-security';
 const BUG_HOST_PERMS = 'mv3-overbroad-host-permissions';
@@ -23,7 +24,7 @@ export const auditor: ProdWeldRepoAuditor = {
     'Audits Chrome/WebExtension manifests and content scripts for overbroad host permissions, wildcard externally_connectable rules, weak extension CSP, and unsafe DOM injection sinks.',
   bugClasses: [BUG_HOST_PERMS, BUG_EXT_CONN, BUG_CONTENT_DOM, BUG_WEAK_CSP],
   run(ctx) {
-    const manifestFiles = ctx.files.filter((f) => {
+    const manifestFiles = getProductionFiles(ctx).filter((f) => {
       const rel = f.relPath.replace(/\\/g, '/');
       if (SKIP_PATH_RE.test(rel)) return false;
       if (!/(?:^|\/)manifest\.json$/i.test(rel)) return false;
@@ -142,7 +143,7 @@ export const auditor: ProdWeldRepoAuditor = {
     }
 
     // 4. Content script unsafe DOM injection
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replace(/\\/g, '/');
       if (SKIP_PATH_RE.test(normPath)) continue;
       if (!/\.(?:ts|tsx|js|jsx|mjs|cjs)$/i.test(normPath)) continue;

@@ -1,6 +1,6 @@
 {
   "name": "prodweld",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "ProdWeld CLI — Anti-false-green AI-app security, reliability, and compound exploit-chain audit engine.",
   "type": "module",
   "license": "MIT",
@@ -15,8 +15,8 @@
   "files": [
     "dist/prodweld.mjs",
     "dist/templates",
-    "dist/USER_GUIDE.md",
     "dist/weldBenchPublic.json",
+    "dist/weldbench-v2-manifest.json",
     "LICENSE",
     "README.md"
   ],

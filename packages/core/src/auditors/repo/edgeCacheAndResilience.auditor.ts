@@ -8,6 +8,7 @@ import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
 import { crlfHashDriftChecks } from './checks/crlfHashDriftChecks.js';
 import { findLineNumber, getStrippedCode } from './lexingHelpers.js';
 import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
+import { getProductionFiles, isEphemeralVerificationScriptPath } from '../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'edge-cache-and-resilience';
 const BUG_CACHE_AUTH_LEAK = 'edge-cache-auth-leak';
@@ -465,7 +466,7 @@ export const auditor: ProdWeldRepoAuditor = {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replace(/\\/g, '/');
       if (SKIP_PATH_RE.test(normPath) || !SOURCE_FILE_RE.test(normPath)) continue;
 
@@ -502,8 +503,10 @@ export const auditor: ProdWeldRepoAuditor = {
         }
       }
 
-      // 2. Outbound fetch() missing timeout (scoped strictly to server/edge handler code)
+      // 2. Outbound fetch() missing timeout (scoped strictly to production server/edge handler code)
+      const isEphemeralVerificationHarness = isEphemeralVerificationScriptPath(normPath);
       const isServerOrEdgeFile =
+        !isEphemeralVerificationHarness &&
         !SERVER_EDGE_SKIP_RE.test(normPath) &&
         (SERVER_EDGE_PATH_RE.test(normPath) || SERVER_EDGE_EXPORT_RE.test(stripped));
 
@@ -704,7 +707,7 @@ export const auditor: ProdWeldRepoAuditor = {
       }
 
       // 8. fetch().json() called without checking res.ok or JSON Content-Type (Part A hygiene — AST-backed)
-      if (/\bfetch\s*\(/.test(stripped) && /\.json\s*\(\s*\)/.test(stripped)) {
+      if (!isEphemeralVerificationHarness && /\bfetch\s*\(/.test(stripped) && /\.json\s*\(\s*\)/.test(stripped)) {
         checksEvaluated++;
         const uncheckedHit = detectUncheckedFetchJsonAst(raw, normPath);
         if (uncheckedHit) {

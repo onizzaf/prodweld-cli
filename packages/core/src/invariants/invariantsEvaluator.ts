@@ -676,6 +676,7 @@ export function evaluateInvariants(params: {
         if (!consumeEval()) break;
         const sev =
           options.suppressedSeverities?.[sup.findingId] ??
+          sup.severity ??
           findingById.get(sup.findingId)?.severity ??
           (KNOWN_P0_BUG_CLASSES.has(sup.bugClass) ? 'P0' : undefined);
         if (sev && blockedSevs.has(sev as 'P0')) {

@@ -577,6 +577,22 @@ const DISCOVER_SAFE_CONTROLS_SCRIPT = `(() => {
   return results;
 })()`;
 
+const CAPTURE_CONTROL_TOGGLE_STATE_SCRIPT = `((selector) => {
+  const el = document.querySelector(selector);
+  if (!el) return null;
+  const role = (el.getAttribute('role') || '').trim().toLowerCase();
+  const hasExplicitToggle =
+    el.hasAttribute('aria-pressed') || el.hasAttribute('aria-checked') || role === 'switch';
+  const toggleValue = (el.getAttribute('aria-pressed') || '') + '|' + (el.getAttribute('aria-checked') || '');
+  const accessibleLabel = (
+    el.getAttribute('aria-label') ||
+    el.getAttribute('title') ||
+    el.textContent ||
+    ''
+  ).replace(/\\s+/g, ' ').trim().toLowerCase();
+  return { hasExplicitToggle, toggleValue, accessibleLabel };
+})`;
+
 const NORMALIZED_DOM_SNAPSHOT_SCRIPT = `(() => {
   const root = document.querySelector('main') || document.body;
   if (!root) return '';
@@ -591,6 +607,8 @@ const NORMALIZED_DOM_SNAPSHOT_SCRIPT = `(() => {
       node.removeAttribute('class');
       node.removeAttribute('style');
       node.removeAttribute('data-pw-probe-id');
+      node.removeAttribute('aria-pressed');
+      node.removeAttribute('aria-checked');
     }
   }
   const formState = [];
@@ -627,13 +645,61 @@ const NORMALIZED_DOM_SNAPSHOT_SCRIPT = `(() => {
     curNode = walker.nextNode();
   }
   const visibleText = textParts.join(' ').replace(/\\s+/g, ' ').trim();
+  // Capture persistent app-level preference state (localStorage, sessionStorage, root data-* & CSS vars)
+  // so legitimate preference/theme/decoration toggles are recognized without letting pure class toggles bypass.
+  const storageState = [];
+  const readStorage = (store, prefix) => {
+    try {
+      if (!store) return;
+      const limit = Math.min(store.length, 200);
+      for (let i = 0; i < limit; i++) {
+        const k = store.key(i);
+        if (!k) continue;
+        const v = String(store.getItem(k) ?? '').slice(0, 200);
+        storageState.push(prefix + ':' + k + '=' + v);
+      }
+    } catch {}
+  };
+  readStorage(window.localStorage, 'ls');
+  readStorage(window.sessionStorage, 'ss');
+  storageState.sort();
+
+  const rootDataAttrs = [];
+  const rootCssVars = [];
+  const readRootAttrs = (el, prefix) => {
+    if (!el || !el.attributes) return;
+    for (let i = 0; i < el.attributes.length; i++) {
+      const a = el.attributes[i];
+      if (!a) continue;
+      const name = a.name.toLowerCase();
+      if (name.startsWith('data-') && !name.startsWith('data-pw-')) {
+        rootDataAttrs.push(prefix + ':' + name + '=' + String(a.value || '').slice(0, 200));
+      }
+    }
+    if (el.style) {
+      for (let i = 0; i < el.style.length; i++) {
+        const prop = el.style[i];
+        if (prop && prop.startsWith('--')) {
+          rootCssVars.push(prefix + ':' + prop + '=' + el.style.getPropertyValue(prop).trim().slice(0, 200));
+        }
+      }
+    }
+  };
+  readRootAttrs(document.documentElement, 'html');
+  readRootAttrs(document.body, 'body');
+  rootDataAttrs.sort();
+  rootCssVars.sort();
+
   return JSON.stringify({
     href: window.location.href,
     scrollY: Math.round(window.scrollY || 0),
     dialogs,
     formState,
     html,
-    visibleText
+    visibleText,
+    storageState,
+    rootDataAttrs,
+    rootCssVars
   });
 })()`;
 
@@ -1621,6 +1687,11 @@ export const auditor: ProdWeldUrlAuditor = {
             cachedSnapHref === prep.href
               ? cachedSnap
               : await ctx.page.evaluate<string>(NORMALIZED_DOM_SNAPSHOT_SCRIPT);
+          const beforeToggle = await ctx.page
+            .evaluate<{ hasExplicitToggle: boolean; toggleValue: string; accessibleLabel: string } | null>(
+              `(${CAPTURE_CONTROL_TOGGLE_STATE_SCRIPT})(${JSON.stringify(selector)})`
+            )
+            .catch(() => null);
           const beforeMutVersion = prep.mutVersion;
           const beforeNet = networkEventCount;
           let clicked = false;
@@ -1689,7 +1760,20 @@ export const auditor: ProdWeldUrlAuditor = {
           }
           activeControlLabel = null;
 
-          if (beforeSnap === afterSnap && afterNet === beforeNet) {
+          const afterToggle = await ctx.page
+            .evaluate<{ hasExplicitToggle: boolean; toggleValue: string; accessibleLabel: string } | null>(
+              `(${CAPTURE_CONTROL_TOGGLE_STATE_SCRIPT})(${JSON.stringify(selector)})`
+            )
+            .catch(() => null);
+          const meaningfulToggleWithLabelChange = Boolean(
+            beforeToggle &&
+              afterToggle &&
+              (beforeToggle.hasExplicitToggle || afterToggle.hasExplicitToggle) &&
+              beforeToggle.toggleValue !== afterToggle.toggleValue &&
+              beforeToggle.accessibleLabel !== afterToggle.accessibleLabel
+          );
+
+          if (beforeSnap === afterSnap && afterNet === beforeNet && !meaningfulToggleWithLabelChange) {
             findings.push({
               id: `interact-dead-control-${ctrl.index}`,
               auditorId: 'interaction-resilience',
@@ -1783,17 +1867,25 @@ export const auditor: ProdWeldUrlAuditor = {
               );
             } else if (ctx.page.click) {
               try {
-                await ctx.page.click(locSel, { timeout: 400 });
+                await ctx.page.click(locSel, { timeout: 2000 });
                 toggled = true;
               } catch {
-                toggled = Boolean(
-                  await ctx.page.evaluate<boolean, string>((sel) => {
-                    const el = document.querySelector<HTMLElement>(sel);
-                    if (!el) return false;
-                    el.click();
-                    return true;
-                  }, locSel)
-                );
+                // Guard against double-toggling when a Playwright click times out right after dispatching
+                const midLocale = await ctx.page
+                  .evaluate<LocaleSurfaceSnapshot>(CAPTURE_LOCALE_SURFACE_SCRIPT)
+                  .catch(() => beforeLocale);
+                if (midLocale.mainText !== beforeLocale.mainText || midLocale.htmlLang !== beforeLocale.htmlLang) {
+                  toggled = true;
+                } else {
+                  toggled = Boolean(
+                    await ctx.page.evaluate<boolean, string>((sel) => {
+                      const el = document.querySelector<HTMLElement>(sel);
+                      if (!el) return false;
+                      el.click();
+                      return true;
+                    }, locSel)
+                  );
+                }
               }
             } else {
               toggled = Boolean(

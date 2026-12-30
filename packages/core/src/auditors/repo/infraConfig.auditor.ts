@@ -11,6 +11,7 @@ import {
   getStrippedCode,
   stripLeadingSqlCte
 } from './lexingHelpers.js';
+import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'infra-config';
 const SKIP_DIR_RE = /(?:^|\/)(?:node_modules|\.git|dist|out|coverage|fixtures|__tests__)\//i;
@@ -183,7 +184,7 @@ export const auditor: ProdWeldRepoAuditor = {
     const routeCodeFiles: Array<{ normPath: string; text: string; code: string }> = [];
     let reservedPlatformEvidence: string | undefined;
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replace(/\\/g, '/');
       if (SKIP_DIR_RE.test(normPath)) continue;
 

@@ -3,6 +3,7 @@ import { hostHeaderRebindingChecks } from './checks/hostHeaderRebindingChecks.js
 import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
 import { getStrippedCode } from './lexingHelpers.js';
 import { isBrowserClientFile } from './sharedClientPath.js';
+import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/;
 const API_ROUTE_RE = /(?:^|\/)(?:api|routes|server|functions)\//i;
@@ -72,7 +73,7 @@ export const auditor: ProdWeldRepoAuditor = {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const lower = file.relPath.toLowerCase();
       if (SKIP_API_FILE_RE.test(lower)) {
         continue;

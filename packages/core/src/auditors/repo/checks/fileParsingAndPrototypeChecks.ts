@@ -1,5 +1,6 @@
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../../types.js';
 import { extractEnclosingScope, findLineNumber, getStrippedCode } from '../lexingHelpers.js';
+import { getProductionFiles } from '../../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'file-parsing-prototype';
 const BUG_ZIP_SLIP = 'zip-slip-archive-extraction';
@@ -194,7 +195,7 @@ export const fileParsingAndPrototypeChecks: ProdWeldRepoAuditor = {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replace(/\\/g, '/');
       if (SKIP_PATH_RE.test(normPath)) continue;
       if (!CODE_EXT_RE.test(normPath)) continue;

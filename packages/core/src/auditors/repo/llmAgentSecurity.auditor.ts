@@ -6,6 +6,7 @@ import {
 } from '../../analysis/mcpManifestLock.js';
 import type { ArcContextGraphV2, AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
 import { getStrippedCode, stripJsCommentsPreserveLines } from './lexingHelpers.js';
+import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'llm-agent-security';
 const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
@@ -417,7 +418,7 @@ export const auditor: ProdWeldRepoAuditor = {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
-    const hasRepoMcpLockfile = ctx.files.some((f) =>
+    const hasRepoMcpLockfile = getProductionFiles(ctx).some((f) =>
       /(?:^|\/)mcp-lock\.json$/i.test(f.relPath.replace(/\\/g, '/'))
     );
     const registeredMcpToolsByName = new Map<string, Set<string>>();
@@ -475,7 +476,7 @@ export const auditor: ProdWeldRepoAuditor = {
       }
     }
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replace(/\\/g, '/');
       if (SKIP_PATH_RE.test(normPath)) continue;
 

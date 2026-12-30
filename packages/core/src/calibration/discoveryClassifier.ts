@@ -102,9 +102,11 @@ const DEFAULT_CWE_TOKENS: Readonly<Record<string, readonly string[]>> = {
   'CWE-89': ['sql-raw-query-interpolation', 'sql'],
   'CWE-94': ['xss-sink', 'code-injection'],
   'CWE-95': ['js-template-sandbox-escape', 'vm2-sandbox-escape-usage', 'dynamic-function-code-sink', 'python-code-injection-sink', 'code-injection'],
+  'CWE-116': ['xss-sink', 'csv-formula-injection', 'mv3-content-script-unsafe-dom', 'unsafe-template-compiler-sink'],
   'CWE-200': ['secret', 'env', 'leak', 'token'],
   'CWE-287': ['jwt', 'oauth', 'auth'],
   'CWE-290': ['host-header-dns-rebinding', 'dns-rebinding-unguarded-local-server', 'local-server-missing-host-or-token-guard'],
+  'CWE-295': ['tls-verification-disabled', 'expiring-tls-cert', 'mixed-content-asset'],
   'CWE-306': ['missing-auth', 'unauthenticated'],
   'CWE-311': ['tls-verification-disabled', 'db-backup-and-connection-safety-gap', 'missing-hsts'],
   'CWE-312': ['client-token-localstorage', 'committed-env', 'log-secret-leakage'],
@@ -118,7 +120,8 @@ const DEFAULT_CWE_TOKENS: Readonly<Record<string, readonly string[]>> = {
   'CWE-400': ['rate-limit', 'unbounded', 'redos'],
   'CWE-407': ['redos-catastrophic-regex', 'redos'],
   'CWE-434': ['unsafe-file-upload'],
-  'CWE-502': ['deserialization', 'pickle', 'yaml'],
+  'CWE-494': ['missing-or-invalid-sri', 'github-actions-unpinned-sha', 'unpinned-git-or-url-dependency', 'mcp-tool-rug-pull-unpinned'],
+  'CWE-502': ['js-template-sandbox-escape', 'dynamic-function-code-sink', 'python-code-injection-sink', 'prototype-pollution-unsafe-merge', 'xml-xxe-external-entity', 'deserialization', 'pickle', 'yaml'],
   'CWE-522': ['session-cookie-unsafe-options', 'insecure-cookie-flags', 'weak-password-hashing'],
   'CWE-532': ['log-secret-leakage', 'pii-in-url-query-string', 'secret-exposure'],
   'CWE-598': ['pii-in-url-query-string'],
@@ -129,11 +132,13 @@ const DEFAULT_CWE_TOKENS: Readonly<Record<string, readonly string[]>> = {
   'CWE-770': ['missing-api-rate-limit', 'llm-unbounded-token-cost', 'websocket-missing-payload-limit'],
   'CWE-789': ['websocket-missing-payload-limit', 'unsafe-file-upload-handling'],
   'CWE-798': ['hardcoded-secret', 'secrets'],
+  'CWE-829': ['missing-or-invalid-sri', 'unexpected-third-party-request', 'unpinned-git-or-url-dependency', 'github-actions-unpinned-sha', 'mcp-unpinned-remote-endpoint'],
   'CWE-862': ['missing-auth', 'api-auth-guard', 'nextjs-unprotected-server-action'],
   'CWE-863': ['idor-missing-owner-scope', 'missing-rls', 'authorization-idor'],
   'CWE-913': ['js-template-sandbox-escape', 'vm2-sandbox-escape-usage', 'prototype-pollution-unsafe-merge'],
   'CWE-918': ['ssrf'],
   'CWE-942': ['cors', 'postmessage', 'externally-connectable'],
+  'CWE-943': ['sql-raw-query-interpolation', 'trpc-missing-input-validation-or-idor', 'mass-assignment-orm-write'],
   'CWE-1236': ['csv-formula-injection'],
   'CWE-1286': ['host-header-dns-rebinding', 'dns-rebinding-unguarded-local-server', 'local-server-missing-host-or-token-guard'],
   'CWE-1321': ['prototype-pollution'],
@@ -158,14 +163,14 @@ const EXISTING_AUDITOR_DOMAIN_RULES: ReadonlyArray<{
 }> = [
   {
     pattern: /\b(?:template\s+(?:injection|escape|compiler)|ssti|sandbox\s+escape|vm2|new\s+function|cwe-95|cwe-1336)\b/i,
-    auditorId: 'js-sandbox-template',
-    rationale: 'Extends ArcCage JS sandbox escape, dynamic code evaluation, and server-side template compiler checks.',
+    auditorId: 'injection-and-upload',
+    rationale: 'Extends ArcCrucible JS sandbox escape, dynamic code evaluation, and server-side template compiler checks.',
     forgeChains: ['ForgeFoundry', 'ForgeOverlord']
   },
   {
     pattern: /\b(?:dns\s+rebind|host[- ]header|x-forwarded-host|cwe-290|cwe-346|cwe-1286)\b/i,
-    auditorId: 'host-header-rebinding',
-    rationale: 'Extends ArcHost Host header poisoning and DNS-rebinding allowlist validation.',
+    auditorId: 'api-abuse-cors',
+    rationale: 'Extends ArcThrottle Host header poisoning and DNS-rebinding allowlist validation.',
     forgeChains: ['ForgeBreach', 'ForgeSpindle']
   },
   {
@@ -188,14 +193,14 @@ const EXISTING_AUDITOR_DOMAIN_RULES: ReadonlyArray<{
   },
   {
     pattern: /\b(?:graphql|trpc|introspection|resolver|depth\s+limit|complexity\s+limit|cwe-674)\b/i,
-    auditorId: 'graphql-trpc-security',
-    rationale: 'Extends ArcSchema query depth, batching, and resolver authorization guards.',
+    auditorId: 'api-framework-security',
+    rationale: 'Extends ArcConduit GraphQL/tRPC query depth, batching, and resolver authorization guards.',
     forgeChains: ['ForgeMasterkey', 'ForgeFoundry']
   },
   {
     pattern: /\b(?:oauth|pkce|session\s+fixation|jwt|cookie|cwe-384|cwe-522)\b/i,
-    auditorId: 'oauth-session-security',
-    rationale: 'Extends ArcLatch session lifecycle, token pinning, and OAuth callback safety.',
+    auditorId: 'auth-crypto',
+    rationale: 'Extends ArcCipher session lifecycle, token pinning, and OAuth callback safety.',
     forgeChains: ['ForgeMasterkey', 'ForgeSiphon']
   },
   {
@@ -206,20 +211,20 @@ const EXISTING_AUDITOR_DOMAIN_RULES: ReadonlyArray<{
   },
   {
     pattern: /\b(?:zip[- ]slip|prototype\s+pollution|xxe|redos|catastrophic\s+regex|deserialization|pickle|yaml|cwe-502|cwe-407|cwe-1321|cwe-1333|cwe-611)\b/i,
-    auditorId: 'file-parsing-prototype',
-    rationale: 'Extends ArcParse archive, parser, deserialization, and algorithmic regex protections.',
+    auditorId: 'injection-and-upload',
+    rationale: 'Extends ArcCrucible archive, parser, deserialization, and algorithmic regex protections.',
     forgeChains: ['ForgeFoundry', 'ForgeTemper']
   },
   {
     pattern: /\b(?:permissions[- ]policy|csp|hsts|security\s+header|deprecated\s+header|sri|third[- ]party|core\s+web\s+vitals)\b/i,
     auditorId: 'security-perf',
-    rationale: 'Extends WeldShield live HTTP security header, CSP, and platform deprecation checks.',
+    rationale: 'Extends WeldEdge live HTTP security header, CSP, and platform deprecation checks.',
     forgeChains: ['ForgeHorizon', 'ForgeAssay']
   },
   {
     pattern: /\b(?:webhook|stripe|checkout|refund|idempotency|chargeback|payment\s+replay|cwe-345)\b/i,
-    auditorId: 'billing-webhook-replay',
-    rationale: 'Extends ArcMeter billing webhook signature, replay, and idempotency enforcement.',
+    auditorId: 'stripe-auth',
+    rationale: 'Extends ArcToll billing webhook signature, replay, and idempotency enforcement.',
     forgeChains: ['ForgeAssay', 'ForgeMasterkey']
   },
   {
@@ -229,15 +234,15 @@ const EXISTING_AUDITOR_DOMAIN_RULES: ReadonlyArray<{
     forgeChains: ['ForgeBreach', 'ForgeSpindle']
   },
   {
-    pattern: /\b(?:iac|terraform|k8s|kubernetes|iam|bucket|ingress|docker|container)\b/i,
-    auditorId: 'iac-cloud-exposure',
-    rationale: 'Extends ArcBastion cloud perimeter, least-privilege IAM, and container rules.',
+    pattern: /\b(?:iac|terraform|k8s|kubernetes|iam|bucket|ingress|docker|(?:docker|k8s|kubernetes|oci)\s+container)\b/i,
+    auditorId: 'infra-config',
+    rationale: 'Extends ArcChassis cloud perimeter, least-privilege IAM, and container rules.',
     forgeChains: ['ForgeFoundry', 'ForgeHorizon']
   },
   {
     pattern: /\b(?:crlf|line[- ]ending|hash[- ]drift|ci[- ]gate|flaky|false[- ]green)\b/i,
     auditorId: 'false-green',
-    rationale: 'Extends ArcTrue CI gate determinism and anti-false-green test integrity checks.',
+    rationale: 'Extends ArcPlumb CI gate determinism and anti-false-green test integrity checks.',
     forgeChains: ['ForgeTemper']
   }
 ];
@@ -256,10 +261,10 @@ const BUG_CLASS_TO_AUDITOR_HINT: Readonly<Record<string, string>> = {
   'non-constant-time-secret-compare': 'auth-crypto',
   'unverified-stripe-webhook': 'stripe-auth',
   'tls-verification-disabled': 'stripe-auth',
-  'webhook-replay-timestamp-unguarded': 'billing-webhook-replay',
+  'webhook-replay-timestamp-unguarded': 'stripe-auth',
   'webhook-missing-idempotency': 'stripe-auth',
   'webhook-parsed-json-before-verify': 'stripe-auth',
-  'stripe-billing-portal-or-cancel-idor': 'billing-webhook-replay',
+  'stripe-billing-portal-or-cancel-idor': 'stripe-auth',
   'missing-rls': 'supabase-firebase-rules',
   'open-firestore-rules': 'supabase-firebase-rules',
   'nextjs-unprotected-server-action': 'supabase-firebase-rules',
@@ -270,11 +275,11 @@ const BUG_CLASS_TO_AUDITOR_HINT: Readonly<Record<string, string>> = {
   'unsafe-file-upload-handling': 'injection-and-upload',
   'path-prefix-traversal': 'injection-and-upload',
   'js-template-sandbox-escape': 'injection-and-upload',
-  'vm2-sandbox-escape-usage': 'js-sandbox-template',
-  'dynamic-function-code-sink': 'js-sandbox-template',
-  'unsafe-template-compiler-sink': 'js-sandbox-template',
-  'untrusted-host-header-url': 'host-header-rebinding',
-  'dns-rebinding-unguarded-local-server': 'host-header-rebinding',
+  'vm2-sandbox-escape-usage': 'injection-and-upload',
+  'dynamic-function-code-sink': 'injection-and-upload',
+  'unsafe-template-compiler-sink': 'injection-and-upload',
+  'untrusted-host-header-url': 'api-abuse-cors',
+  'dns-rebinding-unguarded-local-server': 'api-abuse-cors',
   'secret-exposure': 'secrets',
   'committed-env': 'secrets',
   'log-secret-leakage': 'secrets',
@@ -284,21 +289,21 @@ const BUG_CLASS_TO_AUDITOR_HINT: Readonly<Record<string, string>> = {
   'local-server-non-loopback-bind': 'desktop-companion-security',
   'host-header-dns-rebinding': 'desktop-companion-security',
   'electron-unvalidated-ipc-or-shell': 'desktop-companion-security',
-  'postmessage-missing-origin-check': 'postmessage-origin',
+  'postmessage-missing-origin-check': 'hygiene',
   'websocket-missing-origin-check': 'websocket-security',
   'websocket-missing-payload-limit': 'websocket-security',
-  'zip-slip-archive-extraction': 'file-parsing-prototype',
-  'prototype-pollution-unsafe-merge': 'file-parsing-prototype',
-  'xml-xxe-external-entity': 'file-parsing-prototype',
-  'redos-catastrophic-regex': 'file-parsing-prototype',
-  'graphql-missing-depth-or-complexity-limit': 'graphql-trpc-security',
-  'graphql-resolver-missing-auth-guard': 'graphql-trpc-security',
-  'trpc-missing-input-validation-or-idor': 'graphql-trpc-security',
+  'zip-slip-archive-extraction': 'injection-and-upload',
+  'prototype-pollution-unsafe-merge': 'injection-and-upload',
+  'xml-xxe-external-entity': 'injection-and-upload',
+  'redos-catastrophic-regex': 'injection-and-upload',
+  'graphql-missing-depth-or-complexity-limit': 'api-framework-security',
+  'graphql-resolver-missing-auth-guard': 'api-framework-security',
+  'trpc-missing-input-validation-or-idor': 'api-framework-security',
   'graphql-introspection-or-depth-unbounded': 'api-framework-security',
-  'oauth-wildcard-redirect-uri': 'oauth-session-security',
-  'session-cookie-unsafe-options': 'oauth-session-security',
-  'session-fixation-missing-regenerate': 'oauth-session-security',
-  'jwt-missing-expiration-or-alg-pinning': 'oauth-session-security',
+  'oauth-wildcard-redirect-uri': 'auth-crypto',
+  'session-cookie-unsafe-options': 'auth-crypto',
+  'session-fixation-missing-regenerate': 'auth-crypto',
+  'jwt-missing-expiration-or-alg-pinning': 'auth-crypto',
   'llm-unbounded-token-cost': 'llm-agent-security',
   'llm-rag-missing-tenant-filter': 'llm-agent-security',
   'mcp-tool-unvalidated-sink': 'llm-agent-security',
@@ -318,6 +323,15 @@ const BUG_CLASS_TO_AUDITOR_HINT: Readonly<Record<string, string>> = {
   'mv3-wildcard-externally-connectable': 'browser-extension-security',
   'mixed-content-asset': 'domain-email-auth'
 };
+
+export function getDiscoveryClassifierReferencedAuditorIds(): string[] {
+  return [
+    ...new Set([
+      ...EXISTING_AUDITOR_DOMAIN_RULES.map((r) => r.auditorId),
+      ...Object.values(BUG_CLASS_TO_AUDITOR_HINT)
+    ])
+  ].sort();
+}
 
 const BASIC_SECRET_SCRUB_RE =
   /\b(?:sk_live_|rk_live_|whsec_|sk-ant-|sk-proj-|ghp_|github_pat_|AIza|AKIA)[A-Za-z0-9._-]{8,}/g;

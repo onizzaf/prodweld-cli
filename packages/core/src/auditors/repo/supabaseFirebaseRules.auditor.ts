@@ -3,6 +3,7 @@ import { extractDbSchemaGraph, stripSqlCommentsPreserveLines } from '../../analy
 import type { ArcContextGraphV2, AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
 import { extractDelimitedWindow, findLineNumber, stripJsCommentsPreserveLines } from './lexingHelpers.js';
 import { isBrowserClientFile } from './sharedClientPath.js';
+import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const OPEN_FIRESTORE_RE = new RegExp(`allow\\s+(?:read\\s*,\\s*write|write|create|update|delete)\\s*:\\s*if\\s+true\\b`, 'i');
 const AUTH_ONLY_FIRESTORE_RE = /allow\s+(?:read\s*,\s*write|write|update|delete)\s*:\s*if\s+request\.auth\s*!=\s*null\s*;/i;
@@ -549,7 +550,7 @@ export const auditor: ProdWeldRepoAuditor = {
     // Precompute chronological DbSchemaGraph (preferring ArcContextGraphV2.dbSchema when populated)
     // so earlier migrations whose permissive policies were later dropped/replaced are never false-flagged.
     const arcV2 = ctx.appContext as Partial<ArcContextGraphV2> | undefined;
-    const schemaGraph = arcV2?.dbSchema ?? extractDbSchemaGraph(ctx.files);
+    const schemaGraph = arcV2?.dbSchema ?? extractDbSchemaGraph(getProductionFiles(ctx));
 
     // Aggregate ENABLE ROW LEVEL SECURITY per normalized table name across ALL repo .sql migrations
     // so split migrations (e.g. 0001_tables.sql + 0002_rls.sql) produce zero false positives.
@@ -558,7 +559,7 @@ export const auditor: ProdWeldRepoAuditor = {
     let repoHasNonSupabaseOrmOnly = false;
     let repoHasExplicitOrmManifest = false;
 
-    for (const f of ctx.files) {
+    for (const f of getProductionFiles(ctx)) {
       const p = f.relPath.replace(/\\/g, '/').toLowerCase();
       if (p.includes('supabase/config.toml') || p.includes('supabase/migrations/')) {
         repoHasSupabaseSignal = true;
@@ -592,7 +593,7 @@ export const auditor: ProdWeldRepoAuditor = {
 
     const reportedPermissivePolicies = new Set<string>();
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       checksEvaluated++;
       const lower = file.relPath.toLowerCase();
 
@@ -639,7 +640,7 @@ export const auditor: ProdWeldRepoAuditor = {
         const rawTables = [...text.matchAll(CREATE_TABLE_RE)].map((m) => m[1] ?? 'unknown');
         const migrationDirMatch = /^(.*)\/migrations\/[^/]+\.sql$/i.exec(lower);
         const appRootPrefix = migrationDirMatch?.[1] ?? '';
-        const hasD1Wrangler = ctx.files.some((candidate) => {
+        const hasD1Wrangler = getProductionFiles(ctx).some((candidate) => {
           const cLower = candidate.relPath.toLowerCase();
           const inSameApp = appRootPrefix
             ? cLower === `${appRootPrefix}/wrangler.jsonc` ||
@@ -812,8 +813,21 @@ export const auditor: ProdWeldRepoAuditor = {
         const text = file.readText();
         const svcMatch = SERVICE_ROLE_RE.exec(text);
         if (svcMatch && isBrowserClientFile(file.relPath, text, ctx)) {
+          const findingId = `service-role-client-${file.relPath}`;
+          if (ctx.recordEphemeralSecret) {
+            const lineStart = text.lastIndexOf('\n', svcMatch.index) + 1;
+            const lineEnd = text.indexOf('\n', svcMatch.index);
+            const matchedLine = text.slice(lineStart, lineEnd === -1 ? text.length : lineEnd);
+            const litAssign = /(?:[:=]|\|\||\?\?)\s*(['"`])([^'"`\r\n]{13,512})\1/.exec(
+              matchedLine.slice(Math.max(0, svcMatch.index - lineStart + svcMatch[0].length))
+            );
+            const rawVal = litAssign?.[2]?.trim();
+            if (rawVal && !/\s/.test(rawVal) && !/^(?:your[_-]|placeholder|example|dummy)/i.test(rawVal)) {
+              ctx.recordEphemeralSecret(findingId, rawVal);
+            }
+          }
           findings.push({
-            id: `service-role-client-${file.relPath}`,
+            id: findingId,
             auditorId: 'supabase-firebase-rules',
             bugClass: 'client-service-role-key',
             severity: 'P0',

@@ -42,8 +42,68 @@ export interface MinedBugCluster {
   reposMatched: number;
   commitCount: number;
   sanitizedExample: string;
+  vulnerableSnippet?: string;
+  fixedSnippet?: string;
   emittedProposal: boolean;
   hasSecurityFix: boolean;
+}
+
+export interface ExtractedDiffCodeHunks {
+  vulnerableSnippet: string;
+  fixedSnippet: string;
+  hasCodeHunk: boolean;
+}
+
+/**
+ * Strips unified-diff metadata headers and leading `+`/`-`/` ` prefixes into
+ * clean, AST-parseable vulnerable (pre-fix) and fixed (post-fix) JS/TS snippets.
+ */
+export function extractParseableCodeHunksFromUnifiedDiff(
+  diffText: string
+): ExtractedDiffCodeHunks {
+  if (!diffText || !diffText.trim()) {
+    return { vulnerableSnippet: '', fixedSnippet: '', hasCodeHunk: false };
+  }
+  const vulnLines: string[] = [];
+  const fixedLines: string[] = [];
+  let sawDiffMarker = false;
+
+  for (const rawLine of diffText.split(/\r?\n/)) {
+    if (
+      rawLine.startsWith('diff --git ') ||
+      rawLine.startsWith('index ') ||
+      rawLine.startsWith('--- ') ||
+      rawLine.startsWith('+++ ') ||
+      rawLine.startsWith('@@ ') ||
+      rawLine.startsWith('\\ No newline')
+    ) {
+      continue;
+    }
+    if (rawLine.startsWith('-') && !rawLine.startsWith('---')) {
+      sawDiffMarker = true;
+      vulnLines.push(rawLine.slice(1));
+    } else if (rawLine.startsWith('+') && !rawLine.startsWith('+++')) {
+      sawDiffMarker = true;
+      fixedLines.push(rawLine.slice(1));
+    } else if (rawLine.startsWith(' ')) {
+      const ctx = rawLine.slice(1);
+      vulnLines.push(ctx);
+      fixedLines.push(ctx);
+    } else if (rawLine.trim().length > 0 && !sawDiffMarker) {
+      vulnLines.push(rawLine);
+      fixedLines.push(rawLine);
+    }
+  }
+
+  const vulnerableSnippet = vulnLines.join('\n').trim();
+  const fixedSnippet = fixedLines.join('\n').trim();
+  const hasCodeHunk = Boolean(
+    (vulnerableSnippet || fixedSnippet) &&
+      /[();={}]|\b(?:const|let|var|function|return|await|if|export|import)\b/.test(
+        `${vulnerableSnippet}\n${fixedSnippet}`
+      )
+  );
+  return { vulnerableSnippet, fixedSnippet, hasCodeHunk };
 }
 
 export type OssMiningMode = 'offline-fixtures' | 'online-github' | 'offline-skipped';
@@ -645,14 +705,25 @@ function clusterAndBuildProposals(
       false
     );
     const scrubbedDiffFull = scrubTextForProposal(bucket.representativeDiff, allRepoSlugs);
-    const scrubbedDiffLine = truncatePreservingRedactedTokens(
-      scrubbedDiffFull,
+    const hunks = extractParseableCodeHunksFromUnifiedDiff(scrubbedDiffFull);
+    const vulnerableSnippet = truncatePreservingRedactedTokens(
+      hunks.vulnerableSnippet,
       MAX_DIFF_EXCERPT_LEN,
       false
     );
+    const fixedSnippet = truncatePreservingRedactedTokens(
+      hunks.fixedSnippet,
+      MAX_DIFF_EXCERPT_LEN,
+      false
+    );
+    const preferredCodeSnippet = hunks.hasCodeHunk
+      ? vulnerableSnippet || fixedSnippet
+      : truncatePreservingRedactedTokens(scrubbedDiffFull, MAX_DIFF_EXCERPT_LEN, false);
     const sanitizedExample =
       truncatePreservingRedactedTokens(
-        [scrubbedMsgLine, scrubbedDiffLine].filter(Boolean).join('\n'),
+        hunks.hasCodeHunk
+          ? preferredCodeSnippet
+          : [scrubbedMsgLine, preferredCodeSnippet].filter(Boolean).join('\n'),
         MAX_SANITIZED_EXAMPLE_LEN,
         true
       ) || 'Sanitized structural diff matched generalized pattern.';
@@ -671,6 +742,8 @@ function clusterAndBuildProposals(
       reposMatched,
       commitCount,
       sanitizedExample,
+      ...(vulnerableSnippet ? { vulnerableSnippet } : {}),
+      ...(fixedSnippet ? { fixedSnippet } : {}),
       emittedProposal: shouldEmit,
       hasSecurityFix: bucket.hasSecurityFix
     };

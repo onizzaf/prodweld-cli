@@ -6,7 +6,6 @@ import {
   type McpLockToolInput,
   type McpToolAnnotations
 } from '../analysis/mcpManifestLock.js';
-import { extractDbSchemaGraph } from '../analysis/schemaExtractor.js';
 import type { DeterministicCodemodId } from '../autofix/autofixCatalog.js';
 import { MULTI_FILE_RECIPE_IDS, type MultiFileRecipeId } from '../autofix/recipes/index.js';
 import { rollbackJournalById } from '../autofix/rollbackJournal.js';
@@ -26,10 +25,10 @@ import {
   renderWeldedShutMarkdown,
   writeWeldedShutProofArtifacts
 } from '../report/weldedShutProofRenderer.js';
-import { buildAppContextGraphV2 } from '../runner/appContextGraph.js';
 import { simulateKeystoneFix } from '../runner/counterfactualSimulator.js';
-import { collectRepoFiles, loadProdWeldConfig, runAudit } from '../runner/runAudit.js';
+import { loadProdWeldConfig, runAudit } from '../runner/runAudit.js';
 import { addSuppressionToFile } from '../runner/suppressions.js';
+import { loadOrRefreshWarmContext } from './warmContextCache.js';
 import type { AuditFinding, AuditReport, CompoundExploitChain } from '../types.js';
 
 export const MCP_PROTOCOL_VERSION = '2024-11-05';
@@ -1490,9 +1489,11 @@ export async function callMcpTool(
       const repoPath = canonicalizeAndAssertInRoot(rawRepoPath, allowedRoot);
 
       const cfg = await loadProdWeldConfig(repoPath, { trustDeclarativeJson: true, tier: 'fast' });
-      const files = collectRepoFiles(repoPath, cfg.ignoreDirs, cfg.ignoreFiles);
-      const dbSchema = extractDbSchemaGraph(files);
-      const appContext = buildAppContextGraphV2(files, { dbSchema });
+      const warm = loadOrRefreshWarmContext(repoPath, {
+        ignoreDirs: cfg.ignoreDirs,
+        ignoreFiles: cfg.ignoreFiles
+      });
+      const appContext = warm.appContext;
       const report = await runAudit({
         tier: 'fast',
         repoPath,
@@ -1552,9 +1553,11 @@ export async function callMcpTool(
       }
 
       const cfg = await loadProdWeldConfig(repoPath, { trustDeclarativeJson: true, tier: 'fast' });
-      const files = collectRepoFiles(repoPath, cfg.ignoreDirs, cfg.ignoreFiles);
-      const dbSchema = extractDbSchemaGraph(files);
-      const appContext = buildAppContextGraphV2(files, { dbSchema });
+      const warm = loadOrRefreshWarmContext(repoPath, {
+        ignoreDirs: cfg.ignoreDirs,
+        ignoreFiles: cfg.ignoreFiles
+      });
+      const appContext = warm.appContext;
       const report = await runAudit({
         tier: 'fast',
         repoPath,
@@ -1569,7 +1572,8 @@ export async function callMcpTool(
         compoundChains: report.compoundChains,
         findings: report.findings,
         options: {
-          strictCve: asBool(args.strictCve) ?? false
+          strictCve: asBool(args.strictCve) ?? false,
+          ...(report.suppressedFindings ? { suppressedFindings: report.suppressedFindings } : {})
         }
       });
 
@@ -1635,9 +1639,11 @@ export async function callMcpTool(
       }
 
       const cfg = await loadProdWeldConfig(repoPath, { trustDeclarativeJson: true, tier: 'fast' });
-      const files = collectRepoFiles(repoPath, cfg.ignoreDirs, cfg.ignoreFiles);
-      const dbSchema = extractDbSchemaGraph(files);
-      const appContext = buildAppContextGraphV2(files, { dbSchema });
+      const warm = loadOrRefreshWarmContext(repoPath, {
+        ignoreDirs: cfg.ignoreDirs,
+        ignoreFiles: cfg.ignoreFiles
+      });
+      const appContext = warm.appContext;
       const report = await runAudit({
         tier: 'fast',
         repoPath,
@@ -1654,7 +1660,9 @@ export async function callMcpTool(
         appContext,
         results: report.results,
         scoreBefore: report.summary.score,
-        strictCve: asBool(args.strictCve) ?? false
+        strictCve: asBool(args.strictCve) ?? false,
+        ...(report.target.url ? { liveUrl: report.target.url } : {}),
+        ...(report.runtimeMitigation ? { runtimeMitigation: report.runtimeMitigation } : {})
       });
 
       return formatToolResult({

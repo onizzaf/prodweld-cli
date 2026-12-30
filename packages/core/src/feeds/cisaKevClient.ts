@@ -1,5 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  AUDIT_EXCHANGE_SCHEMA_VERSION,
+  type RuleGapProposal
+} from '../exchange/schema.js';
+import { sanitizeTextForWeldShield } from '../report/sanitization.js';
 import type { OsvAdvisory } from './osvAdvisoryClient.js';
 
 export const CISA_KEV_FEED_URL =
@@ -8,9 +13,20 @@ export const CISA_KEV_FEED_URL =
 const DEFAULT_TIMEOUT_MS = 8_000;
 const CVE_ID_RE = /^CVE-\d{4}-\d{4,}$/i;
 
+export interface CisaKevEntry {
+  cveId: string;
+  vendorProject: string;
+  product: string;
+  vulnerabilityName: string;
+  shortDescription: string;
+  dateAdded?: string;
+  cwes: string[];
+}
+
 export interface CisaKevCatalogResult {
   ok: boolean;
   cveIds: Set<string>;
+  entries?: CisaKevEntry[];
   catalogVersion?: string;
   dateReleased?: string;
   count?: number;
@@ -50,19 +66,35 @@ export function parseCisaKevCatalog(json: unknown): CisaKevCatalogResult {
   }
 
   const cveIds = new Set<string>();
+  const entries: CisaKevEntry[] = [];
   for (const entry of obj.vulnerabilities) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-    const rawId = (entry as Record<string, unknown>).cveID;
+    const rec = entry as Record<string, unknown>;
+    const rawId = rec.cveID;
     if (typeof rawId !== 'string') continue;
     const trimmed = rawId.trim().toUpperCase();
     if (CVE_ID_RE.test(trimmed)) {
       cveIds.add(trimmed);
+      const rawCwes = Array.isArray(rec.cwes) ? rec.cwes : [];
+      const cwes = rawCwes
+        .filter((c): c is string => typeof c === 'string' && /^CWE-\d+$/i.test(c.trim()))
+        .map((c) => c.trim().toUpperCase());
+      entries.push({
+        cveId: trimmed,
+        vendorProject: typeof rec.vendorProject === 'string' ? rec.vendorProject.trim() : '',
+        product: typeof rec.product === 'string' ? rec.product.trim() : '',
+        vulnerabilityName: typeof rec.vulnerabilityName === 'string' ? rec.vulnerabilityName.trim() : trimmed,
+        shortDescription: typeof rec.shortDescription === 'string' ? rec.shortDescription.trim() : '',
+        ...(typeof rec.dateAdded === 'string' && rec.dateAdded.trim() ? { dateAdded: rec.dateAdded.trim() } : {}),
+        cwes
+      });
     }
   }
 
   return {
     ok: true,
     cveIds,
+    entries,
     count: cveIds.size,
     ...(typeof obj.catalogVersion === 'string' && obj.catalogVersion.trim()
       ? { catalogVersion: obj.catalogVersion.trim() }
@@ -184,9 +216,51 @@ export interface CisaKevSnapshot {
 
 export interface CisaKevDeltaResult {
   addedCveIds: string[];
+  addedEntries: CisaKevEntry[];
   removedCveIds: string[];
   totalCurrent: number;
   catalogVersion?: string;
+}
+
+const WEB_JS_API_KEV_RE =
+  /\b(?:node\.?js|javascript|typescript|next\.?js|react|express|fastify|hono|webpack|vite|graphql|oauth|jwt|webhook|cors|csrf|ssrf|xss|sql\s+injection|path\s+traversal|open\s+redirect|deserialization|template\s+injection|web\s+application|http\s+server|api\s+gateway|nginx|caddy|cloudflare|vercel|supabase|firebase|postgres|prisma|drizzle|fastapi|django|flask|python\s+web|electron|chromium|browser\s+extension|wordpress|drupal|strapi|ghost|cms|rest\s+api)\b/i;
+
+const OUT_OF_SCOPE_NATIVE_KEV_RE =
+  /\b(?:linux\s+kernel|windows\s+kernel|android\s+kernel|ios\s+|macos\s+|firmware|bios|uefi|cisco\s+ios|fortios|palo\s+alto\s+pan-os|ivanti\s+connect|juniper|mikrotik|router|switch\s+firmware|printer\s+driver|bluetooth|baseband|use[- ]after[- ]free\s+in\s+(?:kernel|driver)|buffer\s+overflow\s+in\s+(?:firmware|driver))\b/i;
+
+export function buildWebJsApiKevGapProposals(
+  entries: readonly CisaKevEntry[],
+  nowIso = new Date().toISOString()
+): RuleGapProposal[] {
+  const proposals: RuleGapProposal[] = [];
+  for (const entry of entries) {
+    const corpus = `${entry.vendorProject} ${entry.product} ${entry.vulnerabilityName} ${entry.shortDescription} ${entry.cwes.join(' ')}`;
+    if (!WEB_JS_API_KEV_RE.test(corpus)) continue;
+    if (OUT_OF_SCOPE_NATIVE_KEV_RE.test(corpus)) continue;
+    const cweTag = entry.cwes[0] ?? '';
+    const slug = entry.cveId.toLowerCase().replace(/[^a-z0-9-]+/g, '-');
+    proposals.push({
+      schemaVersion: AUDIT_EXCHANGE_SCHEMA_VERSION,
+      gapId: `kev-${slug}`,
+      sourceTool: 'cisa-kev-watcher',
+      discoveredAt: nowIso,
+      title: sanitizeTextForWeldShield(
+        `CISA KEV (${entry.cveId}${cweTag ? ` / ${cweTag}` : ''}): ${entry.vulnerabilityName || entry.product}`
+      ).slice(0, 140),
+      ruleFamily: cweTag ? `kev-${cweTag.toLowerCase()}` : `kev-${slug}`,
+      severity: 'P0',
+      genericPattern: sanitizeTextForWeldShield(
+        `${entry.vendorProject} ${entry.product}: ${entry.shortDescription || entry.vulnerabilityName}`
+      ).slice(0, 300),
+      whyMissed: `Newly added CISA KEV actively exploited web/JS/API vulnerability (${entry.cveId}) detected by delta watcher.`,
+      sanitizedExample: `${entry.cveId}${cweTag ? ` (${cweTag})` : ''}`,
+      suggestedRuleId: `kev-${slug}-guard`,
+      generalizable: true,
+      status: 'proposed',
+      seenCount: 1
+    });
+  }
+  return proposals;
 }
 
 export function loadCisaKevSnapshot(filePath: string): CisaKevSnapshot | null {
@@ -234,8 +308,11 @@ export function computeCisaKevDelta(
   for (const id of prev) {
     if (!current.cveIds.has(id)) removedCveIds.push(id);
   }
+  const addedSet = new Set(addedCveIds);
+  const addedEntries = (current.entries ?? []).filter((e) => addedSet.has(e.cveId));
   return {
     addedCveIds: addedCveIds.sort(),
+    addedEntries,
     removedCveIds: removedCveIds.sort(),
     totalCurrent: current.cveIds.size,
     ...(current.catalogVersion ? { catalogVersion: current.catalogVersion } : {})

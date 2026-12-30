@@ -17,3 +17,16 @@ export function parseOriginSafe(raw: string, base?: string): string | null {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
   return parsed.origin.toLowerCase();
 }
+
+export function getOrRunOriginProbe<T>(
+  cache: Map<string, Promise<unknown>> | undefined,
+  key: string,
+  loader: () => Promise<T>
+): Promise<T> {
+  if (!cache) return loader();
+  const existing = cache.get(key);
+  if (existing) return existing as Promise<T>;
+  const pending = Promise.resolve().then(loader);
+  cache.set(key, pending);
+  return pending;
+}

@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
+import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const IGNORED_PYTHON_DIR_SEGMENTS = new Set(['.venv', 'venv', '__pycache__']);
 const LOCKFILE_BASENAMES = new Set(['poetry.lock', 'uv.lock', 'Pipfile.lock']);
@@ -507,7 +508,7 @@ export const auditor: ProdWeldRepoAuditor = {
     'python-llm-tenant-id-confusion'
   ] as const,
   run(ctx) {
-    const candidateFiles = ctx.files.filter(
+    const candidateFiles = getProductionFiles(ctx).filter(
       (f) => !isIgnoredPythonPath(f.relPath) && isPythonBackendFile(f.relPath)
     );
 
@@ -523,7 +524,7 @@ export const auditor: ProdWeldRepoAuditor = {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
-    const hasLockfile = ctx.files.some(
+    const hasLockfile = getProductionFiles(ctx).some(
       (f) => !isIgnoredPythonPath(f.relPath) && LOCKFILE_BASENAMES.has(path.posix.basename(f.relPath))
     );
 

@@ -10,12 +10,14 @@
 
 ## 30-Second Quickstart (Zero Browser Binaries Required)
 
+`typescript` is a runtime dependency powering JS/TS/JSX AST analysis, with zero browser download required for static repository checks.
+
 ```bash
-# Fast static pre-commit / local security sweep (secrets, RLS, auth, webhooks, XSS, CI, supply chain)
+# Fast static pre-commit / local security sweep (stdout-only unless --out is passed)
 npx prodweld check:fast .
 
-# Pre-push sweep (adds lockfile hygiene, dependency checks, SARIF 2.1.0 & PR comment output)
-npx prodweld check:push . --base-ref origin/main --pr-comment --sarif
+# Pre-push sweep writing SARIF 2.1.0 & PR comment artifacts to out/audit
+npx prodweld check:push . --base-ref origin/main --pr-comment --sarif --out out/audit
 
 # Full release sweep including live URL / static build checks (lazily loads browser automation only when needed)
 npx prodweld check:release --repo . --url https://your-app.example.com --out out/audit
@@ -46,14 +48,14 @@ npx prodweld init-hooks --ide <claude|cursor|windsurf|git> --write
 
 ---
 
-## Offline `WeldBench v2` Verification
+## Offline `WeldBench v2` Scorecard Check
 
-Every published benchmark metric on [prodweld.com](https://prodweld.com) ships with two-sided **95% Wilson confidence intervals**, SPDX-allowlisted manifests, and offline SHA-256 verification:
+Published synthetic unit regression metrics on [prodweld.com](https://prodweld.com) include two-sided **95% Wilson confidence intervals**, SPDX-allowlisted manifests, and offline schema/digest verification:
 
-- **Synthetic unit regression suite (`WeldBench`):** `132` paired vulnerable/clean synthetic fixture snippets (`91` dev-tune / `41` held-out blind) — **100.0% TPR** (95% CI `97.2%–100.0%`), **0.0% FPR** (95% CI `0.0%–2.8%`), **Youden J 1.00**. This is a deterministic unit regression suite, **not** an external wild-repo accuracy guarantee.
-- **Configured corpus catalog (`WeldCorpus v2` manifest):** `120` SPDX-allowlisted OSS repos (`80` dev-tune / `40` blind holdout), tracked separately from the synthetic unit regression suite above.
+- **Synthetic unit regression suite (`WeldBench`):** `132` synthetic unit regression fixture pairs (`91` dev / `41` blind — **not** wild repositories) — **100.0% TPR** (95% CI `97.2%–100.0%`), **0.0% FPR** (95% CI `0.0%–2.8%`), **Youden J 1.00**. In the per-auditor matrix, `9/38` auditors currently meet `minSampleGate >= 5` while `29/38` report `N/A`. This is a deterministic unit regression suite, **not** an external wild-repo accuracy guarantee.
+- **OSS catalog queued for labeling (`WeldCorpus v2` manifest):** `120` SPDX-allowlisted OSS repos queued for labeling — tracked strictly as an unlabeled catalog, **not** a scored blind benchmark.
 
-Verify the published benchmark scorecard and manifest digest offline:
+Verify scorecard schema, SPDX allowlist, byte budget, and bundled manifest SHA-256 digest offline (**0 fixtures executed**; full fixture replay runs via `npm run bench:external` in the upstream monorepo):
 
 ```bash
 npx prodweld bench:verify
@@ -66,7 +68,7 @@ npx prodweld bench:verify
 | Capability | License / Tier |
 | :--- | :--- |
 | Full `prodweld` CLI (`38` auditors, `276` bug classes, SARIF 2.1.0, CycloneDX SBOM, compound exploit chains) | **Free & MIT** (`npx prodweld`) |
-| 18-tool local stdio MCP server (plus `3`-tool `--profile agent`) + pre-ship hooks + `WeldBench v2` offline verifier | **Free & MIT** (`npx prodweld mcp`) |
+| 18-tool local stdio MCP server (plus `3`-tool `--profile agent`) + pre-ship hooks + `WeldBench v2` offline scorecard schema/digest check | **Free & MIT** (`npx prodweld mcp`) |
 | Hosted Cloud Console, GitHub App automated PR loops, continuous Drift Watch & done-for-you hardening sprints | **Proprietary / Paid** ([prodweld.com](https://prodweld.com)) |
 
 ---

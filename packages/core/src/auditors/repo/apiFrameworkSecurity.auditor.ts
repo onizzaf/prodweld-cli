@@ -4,6 +4,7 @@ import type { ArcContextGraphV2, AuditFinding, ProdWeldRepoAuditor } from '../..
 import { graphqlTrpcSecurityChecks } from './checks/graphqlTrpcSecurityChecks.js';
 import { getStrippedCode } from './lexingHelpers.js';
 import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
+import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'api-framework-security';
 const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
@@ -209,7 +210,7 @@ export const auditor: ProdWeldRepoAuditor = {
       const nextMiddlewares: Array<{ filePath: string; matchers: string[]; earlyNext: boolean }> = [];
       const nextApiRoutes: Array<{ filePath: string; routePath: string; hasOwnAuth: boolean }> = [];
 
-      for (const file of ctx.files) {
+      for (const file of getProductionFiles(ctx)) {
         const normPath = file.relPath.replace(/\\/g, '/');
         if (SKIP_PATH_RE.test(normPath) || !CODE_EXT_RE.test(normPath)) continue;
         const rawText = file.readText();
@@ -382,7 +383,7 @@ export const auditor: ProdWeldRepoAuditor = {
       }
     }
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replace(/\\/g, '/');
       if (SKIP_PATH_RE.test(normPath)) continue;
       if (!CODE_EXT_RE.test(normPath)) continue;

@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AuditFinding, AuditReport } from '../types.js';
-import type { ArcBeaconSummary } from '../feeds/cweTrendFeed.js';
+import {
+  clusterCweTrends,
+  type ArcBeaconSummary,
+  type CweInputItem
+} from '../feeds/cweTrendFeed.js';
 import { buildVirtualPatchPlan } from './virtualPatchPlanner.js';
 
 export interface AutonomousLoopAdvisorySummary {
@@ -404,6 +408,33 @@ function summarizeEvolutionSchedule(repoRoot: string): AutonomousLoopSummary['ev
   };
 }
 
+function buildOfflineReportBeaconFallback(
+  latestReport: AuditReport | undefined,
+  now: () => string
+): ArcBeaconSummary {
+  if (!latestReport || latestReport.findings.length === 0) {
+    return { available: false, topCwes: [], recentReleases: [] };
+  }
+  const items: CweInputItem[] = [];
+  const publishedAt = latestReport.generatedAt || now();
+  for (const finding of latestReport.findings) {
+    const hay = `${finding.title} ${finding.detail} ${finding.evidence}`;
+    const matches = hay.match(/\bCWE-\d+\b/gi);
+    if (!matches || matches.length === 0) continue;
+    items.push({
+      id: finding.id,
+      cweIds: matches,
+      publishedAt
+    });
+  }
+  const topCwes = items.length > 0 ? clusterCweTrends(items, 90, now).slice(0, 10) : [];
+  return {
+    available: false,
+    topCwes,
+    recentReleases: []
+  };
+}
+
 export function buildAutonomousLoopSummary(
   opts: BuildAutonomousLoopSummaryOptions = {}
 ): AutonomousLoopSummary {
@@ -418,6 +449,6 @@ export function buildAutonomousLoopSummary(
     fuzz: summarizeFuzz(opts.latestReport),
     patches: summarizePatches(repoRoot, opts.latestReport),
     evolutionSchedule: summarizeEvolutionSchedule(repoRoot),
-    beacon: opts.beacon ?? { available: false, topCwes: [], recentReleases: [] }
+    beacon: opts.beacon ?? buildOfflineReportBeaconFallback(opts.latestReport, now)
   };
 }

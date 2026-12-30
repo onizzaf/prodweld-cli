@@ -8,7 +8,7 @@ import {
   type MetaCspTag
 } from '../../analysis/cspPolicyAnalyzer.js';
 import { findDeprecatedPermissionsPolicyTokens } from '../../feeds/deprecatedWebFeatures.js';
-import { parseOriginSafe } from '../../analysis/urlParseSafe.js';
+import { getOrRunOriginProbe, parseOriginSafe } from '../../analysis/urlParseSafe.js';
 import type { AuditFinding, ProdWeldUrlAuditor } from '../../types.js';
 
 const HSTS_MIN_MAX_AGE_SECONDS = 15_552_000; // 180 days
@@ -744,52 +744,72 @@ export function createSecurityAndPerfAuditor(deps?: {
           continue;
         }
 
-        try {
-          const res = await fetchFn(sub.url, {
-            method: 'GET',
-            redirect: 'follow',
-            signal: AbortSignal.timeout(5000)
-          });
-          if (!res.ok) {
+        const sriFetchRes = await getOrRunOriginProbe(
+          ctx.originProbeCache,
+          `${pageOrigin ?? 'global'}::sec-sri::${sub.url}`,
+          async (): Promise<
+            | { ok: true; bytes: Uint8Array }
+            | { ok: false; status: number }
+            | { ok: false; error: string }
+          > => {
+            try {
+              const res = await fetchFn(sub.url, {
+                method: 'GET',
+                redirect: 'follow',
+                signal: AbortSignal.timeout(5000)
+              });
+              if (!res.ok) {
+                return { ok: false, status: res.status };
+              }
+              const bytes = new Uint8Array(await res.arrayBuffer());
+              return { ok: true, bytes };
+            } catch (err) {
+              return { ok: false, error: err instanceof Error ? err.message : String(err) };
+            }
+          }
+        );
+
+        if (!sriFetchRes.ok) {
+          if ('status' in sriFetchRes) {
             findings.push({
               id: `sec-invalid-sri-fetch-${idx}`,
               auditorId: 'security-perf',
               bugClass: 'missing-or-invalid-sri',
               severity: 'P1',
-              title: `Third-party <${sub.tag}> failed SRI byte fetch (HTTP ${res.status})`,
+              title: `Third-party <${sub.tag}> failed SRI byte fetch (HTTP ${sriFetchRes.status})`,
               detail: 'Could not retrieve third-party resource bytes to verify its Subresource Integrity digest.',
-              evidence: `HTTP ${res.status} fetching ${sub.url}`,
+              evidence: `HTTP ${sriFetchRes.status} fetching ${sub.url}`,
               url: sub.url,
               recommendation: 'Verify the external asset URL and pin an accurate sha384 SRI hash.'
             });
-            continue;
-          }
-          const bytes = new Uint8Array(await res.arrayBuffer());
-          const check = verifySriIntegrityBytes(sub.integrity, bytes);
-          if (!check.ok) {
+          } else {
             findings.push({
-              id: `sec-invalid-sri-digest-${idx}`,
+              id: `sec-invalid-sri-err-${idx}`,
               auditorId: 'security-perf',
               bugClass: 'missing-or-invalid-sri',
               severity: 'P1',
-              title: `Third-party <${sub.tag}> Subresource Integrity (SRI) digest mismatch`,
-              detail: 'Recomputed SHA digest of fetched bytes did not match the declared integrity attribute.',
-              evidence: `${sub.url} — ${check.reason ?? 'digest mismatch'}`,
+              title: `Third-party <${sub.tag}> unreachable during SRI verification`,
+              detail: 'Subresource Integrity verification could not fetch the remote asset.',
+              evidence: `${sub.url} — ${sriFetchRes.error}`,
               url: sub.url,
-              recommendation: 'Regenerate the sha384 SRI hash from the exact pinned asset version or self-host the asset.'
+              recommendation: 'Self-host third-party assets or verify CDN availability and SRI hashes.'
             });
           }
-        } catch (err) {
+          continue;
+        }
+
+        const check = verifySriIntegrityBytes(sub.integrity, sriFetchRes.bytes);
+        if (!check.ok) {
           findings.push({
-            id: `sec-invalid-sri-err-${idx}`,
+            id: `sec-invalid-sri-digest-${idx}`,
             auditorId: 'security-perf',
             bugClass: 'missing-or-invalid-sri',
             severity: 'P1',
-            title: `Third-party <${sub.tag}> unreachable during SRI verification`,
-            detail: 'Subresource Integrity verification could not fetch the remote asset.',
-            evidence: `${sub.url} — ${err instanceof Error ? err.message : String(err)}`,
+            title: `Third-party <${sub.tag}> Subresource Integrity (SRI) digest mismatch`,
+            detail: 'Recomputed SHA digest of fetched bytes did not match the declared integrity attribute.',
+            evidence: `${sub.url} — ${check.reason ?? 'digest mismatch'}`,
             url: sub.url,
-            recommendation: 'Self-host third-party assets or verify CDN availability and SRI hashes.'
+            recommendation: 'Regenerate the sha384 SRI hash from the exact pinned asset version or self-host the asset.'
           });
         }
       }
@@ -1018,39 +1038,48 @@ export function createSecurityAndPerfAuditor(deps?: {
       if (shouldProbeApi404 && pageOrigin) {
         checksEvaluated++;
         const probeUrl = `${pageOrigin}/api/__prodweld_nonexistent__`;
-        try {
-          const apiRes = await fetchFn(probeUrl, {
-            method: 'GET',
-            redirect: 'manual',
-            signal: AbortSignal.timeout(3000)
-          });
-          const ct = (apiRes.headers.get('content-type') ?? '').toLowerCase();
-          const poweredBy = (apiRes.headers.get('x-powered-by') ?? '').toLowerCase();
-          if (ct.includes('text/html')) {
-            const bodySnippet = (await apiRes.text().catch(() => '')).slice(0, 600);
-            const isSpa200CatchAll = apiRes.status === 200;
-            const isExpressDefaultHtml =
-              /cannot\s+get\s+\/api\/__prodweld_nonexistent__/i.test(bodySnippet) ||
-              poweredBy.includes('express') ||
-              poweredBy.includes('next.js');
-            if (isSpa200CatchAll || isExpressDefaultHtml || hasApiTraffic || Boolean(deps?.fetchFn)) {
-              findings.push({
-                id: 'sec-live-api-html-404-fallback',
-                auditorId: 'security-perf',
-                bugClass: 'live-api-html-404-fallback',
-                severity: isSpa200CatchAll ? 'P1' : 'P2',
-                title: `Unmatched /api/* route returns HTML (HTTP ${apiRes.status} text/html) instead of JSON 404`,
-                detail:
-                  'Probing an unknown /api/* route returned text/html (SPA fallback or Express default HTML error page) instead of a structured JSON 404 payload.',
-                evidence: `GET ${probeUrl} -> HTTP ${apiRes.status} Content-Type: ${ct}`,
-                url: probeUrl,
-                recommendation:
-                  'Add an explicit JSON 404 handler for unmatched /api/* routes returning HTTP 404 with Content-Type: application/json and Cache-Control: no-store.'
+        const apiProbeRes = await getOrRunOriginProbe(
+          ctx.originProbeCache,
+          `${pageOrigin}::sec-api-html-404`,
+          async () => {
+            try {
+              const apiRes = await fetchFn(probeUrl, {
+                method: 'GET',
+                redirect: 'manual',
+                signal: AbortSignal.timeout(3000)
               });
+              const ct = (apiRes.headers.get('content-type') ?? '').toLowerCase();
+              const poweredBy = (apiRes.headers.get('x-powered-by') ?? '').toLowerCase();
+              const bodySnippet = ct.includes('text/html')
+                ? (await apiRes.text().catch(() => '')).slice(0, 600)
+                : '';
+              return { status: apiRes.status, ct, poweredBy, bodySnippet };
+            } catch {
+              return null;
             }
           }
-        } catch {
-          // Non-fatal if origin is unreachable in offline/mock runs
+        );
+        if (apiProbeRes && apiProbeRes.ct.includes('text/html')) {
+          const isSpa200CatchAll = apiProbeRes.status === 200;
+          const isExpressDefaultHtml =
+            /cannot\s+get\s+\/api\/__prodweld_nonexistent__/i.test(apiProbeRes.bodySnippet) ||
+            apiProbeRes.poweredBy.includes('express') ||
+            apiProbeRes.poweredBy.includes('next.js');
+          if (isSpa200CatchAll || isExpressDefaultHtml || hasApiTraffic || Boolean(deps?.fetchFn)) {
+            findings.push({
+              id: 'sec-live-api-html-404-fallback',
+              auditorId: 'security-perf',
+              bugClass: 'live-api-html-404-fallback',
+              severity: isSpa200CatchAll ? 'P1' : 'P2',
+              title: `Unmatched /api/* route returns HTML (HTTP ${apiProbeRes.status} text/html) instead of JSON 404`,
+              detail:
+                'Probing an unknown /api/* route returned text/html (SPA fallback or Express default HTML error page) instead of a structured JSON 404 payload.',
+              evidence: `GET ${probeUrl} -> HTTP ${apiProbeRes.status} Content-Type: ${apiProbeRes.ct}`,
+              url: probeUrl,
+              recommendation:
+                'Add an explicit JSON 404 handler for unmatched /api/* routes returning HTTP 404 with Content-Type: application/json and Cache-Control: no-store.'
+            });
+          }
         }
       }
 

@@ -11,6 +11,7 @@ import { fileParsingAndPrototypeChecks } from './checks/fileParsingAndPrototypeC
 import { jsSandboxTemplateChecks } from './checks/jsSandboxTemplateChecks.js';
 import { getStrippedCode, stripJsCommentsPreserveLines } from './lexingHelpers.js';
 import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
+import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'injection-and-upload';
 const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
@@ -1007,9 +1008,9 @@ export const auditor: ProdWeldRepoAuditor = {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
     const arcV2 = ctx.appContext as Partial<ArcContextGraphV2> | undefined;
-    const dbSchema = arcV2?.dbSchema ?? extractDbSchemaGraph(ctx.files);
+    const dbSchema = arcV2?.dbSchema ?? extractDbSchemaGraph(getProductionFiles(ctx));
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replace(/\\/g, '/');
       if (SKIP_PATH_RE.test(normPath)) continue;
       if (!CODE_EXT_RE.test(normPath)) continue;

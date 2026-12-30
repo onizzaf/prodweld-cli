@@ -1,5 +1,6 @@
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../../types.js';
 import { findLineNumber, getStrippedCode } from '../lexingHelpers.js';
+import { getProductionFiles, isEphemeralVerificationScriptPath } from '../../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'host-header-rebinding';
 const BUG_UNTRUSTED_HOST_URL = 'untrusted-host-header-url';
@@ -78,7 +79,7 @@ export const hostHeaderRebindingChecks: ProdWeldRepoAuditor = {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const norm = file.relPath.replace(/\\/g, '/');
       if (SKIP_PATH_RE.test(norm) || !SOURCE_FILE_RE.test(norm)) continue;
 
@@ -108,9 +109,10 @@ export const hostHeaderRebindingChecks: ProdWeldRepoAuditor = {
       }
 
       // 2. DNS-rebinding-prone local/bridge HTTP server missing Host allowlist (CWE-290 / CWE-1286)
-      // Skip strictly ephemeral port-0 QA/verification/visual-check scripts under scripts/, qa/, or verify/.
+      // Skip ephemeral QA/verification/canary/sweep scripts under scripts/, qa/, or verify/.
       const isEphemeralQaScript =
-        EPHEMERAL_SCRIPT_PATH_RE.test(norm) && EPHEMERAL_PORT_ZERO_RE.test(clean);
+        isEphemeralVerificationScriptPath(norm) ||
+        (EPHEMERAL_SCRIPT_PATH_RE.test(norm) && EPHEMERAL_PORT_ZERO_RE.test(clean));
       if (
         !isEphemeralQaScript &&
         LOOPBACK_SERVER_LISTEN_RE.test(clean) &&

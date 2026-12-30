@@ -6,6 +6,7 @@ import {
   getStrippedCode,
   stripJsCommentsPreserveLines
 } from '../lexingHelpers.js';
+import { getProductionFiles } from '../../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'test-env-isolation';
 
@@ -342,7 +343,7 @@ export const testEnvIsolationChecks: ProdWeldRepoAuditor = {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
-    const envModules = indexEnvDependentModules(ctx.files);
+    const envModules = indexEnvDependentModules(getProductionFiles(ctx));
 
     for (const file of ctx.files) {
       const normPath = file.relPath.replace(/\\/g, '/');

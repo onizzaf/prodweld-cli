@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { sanitizeTextForWeldShield } from '../report/sanitization.js';
@@ -135,6 +136,21 @@ function sanitizeFpProposal(
     ...(sanitizedTarget !== undefined ? { target: sanitizedTarget } : {}),
     seenCount: Math.max(1, proposal.seenCount)
   };
+}
+
+export function buildDeterministicFpId(parts: {
+  auditorId: string;
+  ruleId: string;
+  reason: string;
+  sanitizedSnippet: string;
+}): string {
+  const norm = (v: string): string => v.trim().toLowerCase().replace(/\s+/g, ' ');
+  const digest = crypto
+    .createHash('sha256')
+    .update([norm(parts.auditorId), norm(parts.ruleId), norm(parts.reason), norm(parts.sanitizedSnippet)].join('::'))
+    .digest('hex')
+    .slice(0, 12);
+  return `fp-${digest}`;
 }
 
 function normalizeDedupKey(fp: Pick<FalsePositiveProposal, 'auditorId' | 'ruleId' | 'reason' | 'sanitizedSnippet'>): string {

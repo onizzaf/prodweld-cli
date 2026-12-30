@@ -1,4 +1,8 @@
-import { FORGE_V4_LIMITS, normalizePosixPath } from './posixPathUtils.js';
+import {
+  FORGE_V4_LIMITS,
+  isEphemeralVerificationScriptPath,
+  normalizePosixPath
+} from './posixPathUtils.js';
 import { buildAndTraverseSecurityGraphV4, type SecurityGraphV4Result } from './securityGraphV4.js';
 import type {
   AppContextGraph,
@@ -55,16 +59,19 @@ function fnv1aHex(text: string): string {
 }
 
 function normalizeTarget(raw: string): string {
-  const clean = normalizePosixPath(raw).trim();
-  if (!clean) return 'app-wide';
-  if (/^https?:\/\//i.test(clean)) {
+  const trimmed = raw.trim();
+  if (!trimmed) return 'app-wide';
+  if (/^https?:\/\//i.test(trimmed)) {
     try {
-      const u = new URL(clean);
-      return u.pathname || '/';
+      const u = new URL(trimmed);
+      const pathname = u.pathname && u.pathname !== '/' ? u.pathname : '';
+      return `${u.origin}${pathname}`;
     } catch {
-      return clean;
+      return trimmed;
     }
   }
+  const clean = normalizePosixPath(trimmed).trim();
+  if (!clean) return 'app-wide';
   return clean.replace(/:\d+$/, '').trim() || 'app-wide';
 }
 
@@ -946,6 +953,7 @@ export function solveMinCutKeystones(input: MinCutKeystoneInput): MinCutKeystone
   while (selected.length < maxItems && remaining.size > 0) {
     let best: CandidateGroup | null = null;
     let bestScoreTuple = {
+      isProductionRuntime: -1,
       isChokeRank: -1,
       isChokepoint: -1,
       newChains: -1,
@@ -1027,8 +1035,17 @@ export function solveMinCutKeystones(input: MinCutKeystoneInput): MinCutKeystone
             ? 1
             : 0;
       const isChokepoint = cand.isUpstreamChokepoint ? 1 : 0;
+      const allCoveredFindingsEphemeral =
+        coveredFids.size > 0 &&
+        [...coveredFids].every((fid) => {
+          const f = findingById.get(fid);
+          return Boolean(f?.filePath && isEphemeralVerificationScriptPath(f.filePath));
+        });
+      const isProductionRuntime =
+        isEphemeralVerificationScriptPath(cand.target) || allCoveredFindingsEphemeral ? 0 : 1;
 
       const tuple = {
+        isProductionRuntime,
         isChokeRank,
         isChokepoint,
         newChains,
@@ -1042,7 +1059,9 @@ export function solveMinCutKeystones(input: MinCutKeystoneInput): MinCutKeystone
 
       let isBetter = !best;
       if (best) {
-        if (tuple.newChains !== bestScoreTuple.newChains) {
+        if (tuple.isProductionRuntime !== bestScoreTuple.isProductionRuntime) {
+          isBetter = tuple.isProductionRuntime > bestScoreTuple.isProductionRuntime;
+        } else if (tuple.newChains !== bestScoreTuple.newChains) {
           isBetter = tuple.newChains > bestScoreTuple.newChains;
         } else if (tuple.newP0Chains !== bestScoreTuple.newP0Chains) {
           isBetter = tuple.newP0Chains > bestScoreTuple.newP0Chains;
@@ -1218,6 +1237,14 @@ export function solveMinCutKeystones(input: MinCutKeystoneInput): MinCutKeystone
       formula: `(${chainsBrokenWeighted.toFixed(2)} * ${blastRadius.toFixed(2)} * ${weldPatchMultiplier.toFixed(1)}) / ${fixEffort.toFixed(1)}`
     };
 
+    const targetFiles = dedupe([
+      ...(best.target && best.target !== 'app-wide' ? [best.target] : []),
+      ...(best.primaryNode.filePath ? [normalizeTarget(best.primaryNode.filePath)] : []),
+      ...sortedFindings
+        .map((f) => (f.filePath ? normalizeTarget(f.filePath) : f.url ? normalizeTarget(f.url) : ''))
+        .filter((t) => Boolean(t) && t !== 'app-wide')
+    ]);
+
     selected.push({
       target: best.target,
       chainsBrokenCount: exploitCount,
@@ -1237,7 +1264,8 @@ export function solveMinCutKeystones(input: MinCutKeystoneInput): MinCutKeystone
       weldPatchVerifiable,
       codemodOrRecipeIds,
       scoringBasis,
-      ...(best.cutRole === 'MIN_CUT_MEMBER' && minCutGroupId ? { minCutGroupId } : {})
+      ...(best.cutRole === 'MIN_CUT_MEMBER' && minCutGroupId ? { minCutGroupId } : {}),
+      ...(targetFiles.length > 0 ? { targetFiles } : {})
     });
   }
 

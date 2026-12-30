@@ -183,8 +183,18 @@ export async function buildCli(options: BuildCliOptions = {}): Promise<BuildCliR
     fs.copyFileSync(srcGuideMd, path.join(outDir, 'USER_GUIDE.md'));
   }
   const srcWeldBench = path.join(repoRoot, 'apps', 'web', 'src', 'data', 'weldBenchPublic.json');
-  if (fs.existsSync(srcWeldBench)) {
-    fs.copyFileSync(srcWeldBench, path.join(outDir, 'weldBenchPublic.json'));
+  const fallbackWeldBench = path.join(repoRoot, 'calibration', 'weldBenchPublic.json');
+  const resolvedWeldBench = fs.existsSync(srcWeldBench)
+    ? srcWeldBench
+    : fs.existsSync(fallbackWeldBench)
+      ? fallbackWeldBench
+      : undefined;
+  if (resolvedWeldBench) {
+    fs.copyFileSync(resolvedWeldBench, path.join(outDir, 'weldBenchPublic.json'));
+  }
+  const srcWeldBenchManifest = path.join(repoRoot, 'calibration', 'manifests', 'weldbench-v2-manifest.json');
+  if (fs.existsSync(srcWeldBenchManifest)) {
+    fs.copyFileSync(srcWeldBenchManifest, path.join(outDir, 'weldbench-v2-manifest.json'));
   }
   const srcGuidePdf = path.join(repoRoot, 'dist', 'USER_GUIDE.pdf');
   const dstGuidePdf = path.join(outDir, 'USER_GUIDE.pdf');
@@ -235,13 +245,16 @@ export async function buildCli(options: BuildCliOptions = {}): Promise<BuildCliR
       fs.rmSync(cliPkgTemplates, { recursive: true, force: true });
       fs.cpSync(dstTemplatesDir, cliPkgTemplates, { recursive: true });
     }
-    const dstGuideMd = path.join(outDir, 'USER_GUIDE.md');
-    if (fs.existsSync(dstGuideMd)) {
-      fs.copyFileSync(dstGuideMd, path.join(cliPkgDist, 'USER_GUIDE.md'));
-    }
+    // Strip internal operator manual from the public npm CLI package (keep docs/USER_GUIDE.md in monorepo)
+    fs.rmSync(path.join(cliPkgDist, 'USER_GUIDE.md'), { force: true });
+    fs.rmSync(path.join(cliPkgDist, 'USER_GUIDE.pdf'), { force: true });
     const dstWeldBench = path.join(outDir, 'weldBenchPublic.json');
     if (fs.existsSync(dstWeldBench)) {
       fs.copyFileSync(dstWeldBench, path.join(cliPkgDist, 'weldBenchPublic.json'));
+    }
+    const dstWeldBenchManifest = path.join(outDir, 'weldbench-v2-manifest.json');
+    if (fs.existsSync(dstWeldBenchManifest)) {
+      fs.copyFileSync(dstWeldBenchManifest, path.join(cliPkgDist, 'weldbench-v2-manifest.json'));
     }
   }
 

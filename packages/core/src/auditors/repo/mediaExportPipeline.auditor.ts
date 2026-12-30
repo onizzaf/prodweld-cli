@@ -1,5 +1,6 @@
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
 import { findLineNumber, getStrippedCode } from './lexingHelpers.js';
+import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'media-export-pipeline';
 const BUG_UNSAFE_CMD = 'unsafe-media-command-interpolation';
@@ -111,7 +112,7 @@ export const auditor: ProdWeldRepoAuditor = {
     let pdfGenFile: string | undefined;
     let sawPdfVerifier = false;
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replace(/\\/g, '/');
       if (SKIP_PATH_RE.test(normPath)) continue;
       if (!CODE_EXT_RE.test(normPath)) continue;

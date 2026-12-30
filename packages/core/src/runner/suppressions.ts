@@ -261,6 +261,7 @@ export function applyGovernedSuppressions(
       suppressedFindings.push({
         findingId: finding.id,
         bugClass: finding.bugClass,
+        severity: finding.severity,
         ...(finding.filePath ? { filePath: finding.filePath } : {}),
         reason: match.reason,
         owner: match.owner,

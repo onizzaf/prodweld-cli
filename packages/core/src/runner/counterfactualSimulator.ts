@@ -1,7 +1,10 @@
 import { computeScoreSummary, isBlockingChain } from '../report/scoring.js';
+import { correlateAgenticFlowChains } from './agenticFlowCorrelator.js';
 import { correlateCompoundChains } from './compoundChainCorrelator.js';
+import { correlateContractDriftChains } from './contractDriftCorrelator.js';
 import { FORGE_V4_LIMITS, fileKeysMatch, normalizeFileKey, normalizePosixPath } from './posixPathUtils.js';
 import { buildAndTraverseSecurityGraphV4, type SecurityGraphV4Result } from './securityGraphV4.js';
+import { correlateTaintLiteChains } from './taintLiteCorrelator.js';
 import type {
   AppContextGraph,
   ArcContextGraphV2,
@@ -10,6 +13,7 @@ import type {
   CompoundExploitChain,
   CompoundExploitChainV4,
   CounterfactualFixDiff,
+  RuntimeMitigationProfile,
   SecurityGraphEdge,
   SecurityGraphNode
 } from '../types.js';
@@ -18,11 +22,15 @@ export interface SimulateKeystoneFixInput {
   findings: readonly AuditFinding[];
   chains: readonly CompoundExploitChain[];
   targetNodeIds: readonly string[];
+  /** Optional fallback file/URL paths resolved from KeystoneFixRecommendationV2 for graph-free callers (e.g. Dashboard). */
+  fallbackTargetFiles?: readonly string[];
   recipeIds?: readonly string[];
   appContext?: ArcContextGraphV2 | AppContextGraph;
   results?: readonly AuditorResult[];
   scoreBefore?: number;
   strictCve?: boolean;
+  liveUrl?: string;
+  runtimeMitigation?: RuntimeMitigationProfile;
   graph?: SecurityGraphV4Result;
 }
 
@@ -56,7 +64,8 @@ function canonicalChainKey(chain: CompoundExploitChain): string {
     chain.chainType === 'hotspot-convergence-fusion' ||
     chain.chainType === 'emergent-graph-chain' ||
     chain.chainType.startsWith('taint-lite-') ||
-    chain.chainType.startsWith('contract-drift-')
+    chain.chainType.startsWith('contract-drift-') ||
+    chain.chainType.startsWith('agentic-')
   ) {
     return `${chain.chainType}::${normalizeScopeKey(chain.targetScope)}`;
   }
@@ -64,16 +73,49 @@ function canonicalChainKey(chain: CompoundExploitChain): string {
 }
 
 function normalizeTargetPath(raw: string): string {
-  const clean = normalizePosixPath(raw).trim();
-  if (!clean) return '';
-  if (/^https?:\/\//i.test(clean)) {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) {
     try {
-      return new URL(clean).pathname || '/';
+      const u = new URL(trimmed);
+      const pathname = u.pathname && u.pathname !== '/' ? u.pathname : '';
+      return `${u.origin}${pathname}`;
     } catch {
-      return clean;
+      return trimmed;
     }
   }
+  const clean = normalizePosixPath(trimmed).trim();
+  if (!clean) return '';
   return clean.replace(/:\d+$/, '').trim();
+}
+
+function extractPathFromGraphNodeId(raw: string): string | null {
+  const trimmed = raw.trim();
+  const sinkMatch = /^sink::[^:]+::(.*)$/i.exec(trimmed);
+  if (sinkMatch?.[1]) {
+    const sinkRest = sinkMatch[1].trim();
+    if (!sinkRest) return null;
+    if (/^https?:\/\//i.test(sinkRest)) return sinkRest;
+    const sinkPath = sinkRest.split('::')[0]?.trim() ?? '';
+    return sinkPath || null;
+  }
+  const match =
+    /^(?:target|entry|route|file|file-sym|middleware|mw|mw-inline|action|sym|symbol|credential|dataasset|financialsurface|externalsink|trustboundary|authguard)::(.*)$/i.exec(
+      trimmed
+    );
+  if (!match?.[1]) return null;
+  const rest = match[1].trim();
+  if (!rest) return null;
+  if (/^https?:\/\//i.test(rest)) return rest;
+  const firstPart = rest.split('::')[0]?.trim() ?? '';
+  return firstPart || null;
+}
+
+function targetMatchesScopePath(target: string, scopePath: string): boolean {
+  const normTarget = normalizeFileKey(normalizeTargetPath(target));
+  const normScope = normalizeFileKey(normalizeTargetPath(scopePath));
+  if (!normTarget || !normScope) return false;
+  return normScope === normTarget || fileKeysMatch(normScope, normTarget);
 }
 
 function targetMatchesFinding(target: string, finding: AuditFinding): boolean {
@@ -176,20 +218,45 @@ export function simulateKeystoneFix(input: SimulateKeystoneFixInput): Counterfac
   // Match appliedTargets to graph nodes (by nodeId, filePath, or label) & directly remediated findingIds
   const cutNodeIds = new Set<string>();
   const normalizedTargets: string[] = [];
+  const pushNormalizedTarget = (candidate: string): void => {
+    const trimmed = candidate.trim();
+    if (trimmed && !normalizedTargets.includes(trimmed)) {
+      normalizedTargets.push(trimmed);
+    }
+  };
   for (const t of appliedTargets) {
     if (nodeById.has(t)) {
       cutNodeIds.add(t);
       const node = nodeById.get(t)!;
-      if (node.filePath) normalizedTargets.push(node.filePath);
+      if (node.filePath) pushNormalizedTarget(node.filePath);
+      else if (node.label) pushNormalizedTarget(node.label);
     } else {
-      normalizedTargets.push(t);
-      const normT = normalizeFileKey(normalizeTargetPath(t));
+      const extracted = extractPathFromGraphNodeId(t);
+      if (extracted) {
+        cutNodeIds.add(t);
+        pushNormalizedTarget(extracted);
+      } else {
+        pushNormalizedTarget(t);
+      }
+      const normT = normalizeFileKey(normalizeTargetPath(extracted ?? t));
       if (graph && normT) {
         for (const node of graph.nodes) {
           const nf = node.filePath ? normalizeFileKey(node.filePath) : null;
           if (nf && (nf === normT || fileKeysMatch(nf, normT))) {
             cutNodeIds.add(node.id);
           }
+        }
+      }
+    }
+  }
+  for (const fb of input.fallbackTargetFiles ?? []) {
+    pushNormalizedTarget(fb);
+    const normFb = normalizeFileKey(normalizeTargetPath(fb));
+    if (graph && normFb) {
+      for (const node of graph.nodes) {
+        const nf = node.filePath ? normalizeFileKey(node.filePath) : null;
+        if (nf && (nf === normFb || fileKeysMatch(nf, normFb))) {
+          cutNodeIds.add(node.id);
         }
       }
     }
@@ -249,7 +316,7 @@ export function simulateKeystoneFix(input: SimulateKeystoneFixInput): Counterfac
   // Identify all remediated findings (direct file/URL match + findings exclusively hosted on cut nodes)
   const remediatedFindingIds = new Set<string>();
   for (const finding of input.findings) {
-    if (appliedTargets.some((t) => targetMatchesFinding(t, finding))) {
+    if (normalizedTargets.some((t) => targetMatchesFinding(t, finding))) {
       remediatedFindingIds.add(finding.id);
     }
   }
@@ -317,18 +384,90 @@ export function simulateKeystoneFix(input: SimulateKeystoneFixInput): Counterfac
   }
 
   const remainingFindings = input.findings.filter((f) => !remediatedFindingIds.has(f.id));
+  const arcV2 =
+    input.appContext && (input.appContext as Partial<ArcContextGraphV2>).schemaVersion === '2.0.0'
+      ? (input.appContext as ArcContextGraphV2)
+      : undefined;
+
+  const isContextChainTouched = (chain: CompoundExploitChain): boolean => {
+    const v4 = chain as CompoundExploitChainV4;
+    if (chain.findingIds.some((fid) => remediatedFindingIds.has(fid))) {
+      return true;
+    }
+    for (const nid of v4.cuttableNodeIds ?? []) {
+      if (cutNodeIds.has(nid) || appliedTargets.includes(nid)) return true;
+      const extracted = extractPathFromGraphNodeId(nid);
+      if (extracted && normalizedTargets.some((t) => targetMatchesScopePath(t, extracted))) {
+        return true;
+      }
+    }
+    for (const nid of v4.graphPath?.nodeIds ?? []) {
+      if (cutNodeIds.has(nid) || appliedTargets.includes(nid)) return true;
+      const extracted = extractPathFromGraphNodeId(nid);
+      if (extracted && normalizedTargets.some((t) => targetMatchesScopePath(t, extracted))) {
+        return true;
+      }
+    }
+    for (const link of chain.links) {
+      if (normalizedTargets.some((t) => targetMatchesScopePath(t, link.target))) {
+        return true;
+      }
+    }
+    for (const rawScopePart of chain.targetScope.split(/->|,/)) {
+      const cleaned = rawScopePart.trim();
+      if (cleaned && normalizedTargets.some((t) => targetMatchesScopePath(t, cleaned))) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const afterTaintChains = arcV2?.taintSummaries
+    ? correlateTaintLiteChains(arcV2, remainingFindings).filter((c) => !isContextChainTouched(c))
+    : beforeExploitChains
+        .filter((c) => c.chainType.startsWith('taint-lite-') && !isContextChainTouched(c))
+        .map((c) => c as CompoundExploitChainV4);
+  const afterContractDriftChains = arcV2
+    ? correlateContractDriftChains(arcV2, remainingFindings).filter((c) => !isContextChainTouched(c))
+    : beforeExploitChains
+        .filter((c) => c.chainType.startsWith('contract-drift-') && !isContextChainTouched(c))
+        .map((c) => c as CompoundExploitChainV4);
+  const afterAgenticChains = arcV2
+    ? correlateAgenticFlowChains(arcV2, remainingFindings).filter((c) => !isContextChainTouched(c))
+    : beforeExploitChains
+        .filter((c) => c.chainType.startsWith('agentic-') && !isContextChainTouched(c))
+        .map((c) => c as CompoundExploitChainV4);
+
   const afterCorrelation = correlateCompoundChains(remainingFindings, {
     appContext: input.appContext,
-    strictCve: input.strictCve
+    strictCve: input.strictCve,
+    ...(input.liveUrl ? { liveUrl: input.liveUrl } : {}),
+    ...(input.runtimeMitigation ? { runtimeMitigation: input.runtimeMitigation } : {}),
+    taintChains: afterTaintChains,
+    contractDriftChains: afterContractDriftChains,
+    agenticChains: afterAgenticChains
   });
-  const afterExploitChains = afterCorrelation.compoundChains.filter(
+  const afterCompoundChains = [...afterCorrelation.compoundChains];
+  if (!arcV2) {
+    const existingAfterKeys = new Set(afterCompoundChains.map((c) => canonicalChainKey(c)));
+    for (const bc of beforeExploitChains) {
+      if (bc.chainType !== 'emergent-graph-chain') continue;
+      if (isContextChainTouched(bc)) continue;
+      const key = canonicalChainKey(bc);
+      if (!existingAfterKeys.has(key)) {
+        existingAfterKeys.add(key);
+        afterCompoundChains.push(bc);
+      }
+    }
+  }
+  const afterExploitChains = afterCompoundChains.filter(
     (c) => c.fusionKind !== 'corroborated-root-cause'
   );
   const afterResults = filterResultsByFindings(input.results, remainingFindings);
   const afterSummary = computeScoreSummary(
     afterResults,
     remainingFindings,
-    afterCorrelation.compoundChains,
+    afterCompoundChains,
     { strictCve: input.strictCve }
   );
 

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { findCallExpressions, parseSourceFile } from '../analysis/astHelper.js';
+import { extractParseableCodeHunksFromUnifiedDiff } from '../calibration/ossBugMiner.js';
 import { classifyGapLane } from '../exchange/gapLaneRouter.js';
 import type { RuleGapProposal } from '../exchange/schema.js';
 import { AUDITOR_PROPRIETARY_REGISTRY } from '../report/sanitization.js';
@@ -27,6 +28,8 @@ export interface ResearchDiffSignal {
   targetProprietaryName?: string;
   /** False when no concrete AST sink call could be extracted from a gap proposal (blocks synthetic toy-stub promotion). */
   hasConcreteAstSink?: boolean;
+  /** Explicit synthesis status: non-code GHSA / feed advisories without parseable AST sinks are marked `needs-human-spec`. */
+  synthesisStatus?: 'synthesized' | 'needs-human-spec';
 }
 
 export interface ClusteredResearchTopic {
@@ -39,6 +42,7 @@ export interface ClusteredResearchTopic {
   targetAuditorId?: string;
   targetProprietaryName?: string;
   hasConcreteAstSink: boolean;
+  synthesisStatus: 'synthesized' | 'needs-human-spec';
   signals: ResearchDiffSignal[];
 }
 
@@ -66,6 +70,7 @@ export interface SynthesizedAuditorBundle {
   bugClass: string;
   ruleFamily: string;
   severity: FindingSeverity;
+  synthesisStatus: 'synthesized' | 'needs-human-spec';
   synthesisTargetMode: 'upgrade-existing' | 'new-auditor';
   targetAuditorId?: string;
   ruleSnippet?: string;
@@ -233,13 +238,30 @@ export function ruleGapProposalToResearchSignal(
   const ruleFamily = toKebab(gap.ruleFamily || bugClass);
   const framework = targetAuditorId ?? ruleFamily.split('-')[0] ?? 'web';
 
+  // Strip unified-diff +/- prefixes if present so AST parsing inspects clean JS/TS hunks.
+  const rawExample = gap.sanitizedExample.trim();
+  const isUnifiedDiffLike = /(?:^|\n)[+-](?![+-]{2})/.test(rawExample);
+  const diffHunks = isUnifiedDiffLike
+    ? extractParseableCodeHunksFromUnifiedDiff(rawExample)
+    : undefined;
+  const example =
+    diffHunks && diffHunks.hasCodeHunk
+      ? diffHunks.vulnerableSnippet || diffHunks.fixedSnippet
+      : rawExample;
+
+  // Non-code GHSA / feed / KEV advisories with only CVE/GHSA IDs or prose are explicitly marked needs-human-spec.
+  const isAdvisorySource = /\b(?:ghsa|feed|kev|advisory)\b/i.test(gap.sourceTool);
+  const looksLikeAdvisoryIdOnly = /^(?:(?:CVE-\d{4}-\d+|GHSA-[a-z0-9-]+)(?:\s*[,;()]\s*|\s+)*)+$/i.test(example);
+
   // Extract a real non-guard AST CallExpression sink from sanitizedExample; never silently promote a fake stub sink
   let detectedSink = '';
   let detectedSinkCallText = '';
-  const example = gap.sanitizedExample.trim();
   const exampleNoComments = stripCommentsPreservingStrings(example);
-  const parsed = parseSourceFile('example.ts', example);
-  if (parsed) {
+  const parsed = looksLikeAdvisoryIdOnly ? null : parseSourceFile('example.ts', example);
+  const parseDiagnostics = (parsed?.sourceFile as { parseDiagnostics?: readonly unknown[] } | undefined)
+    ?.parseDiagnostics;
+  const hasSyntaxErrors = Array.isArray(parseDiagnostics) && parseDiagnostics.length > 0;
+  if (parsed && !(isAdvisorySource && hasSyntaxErrors)) {
     const { ts, sourceFile } = parsed;
     const visit = (node: any): void => {
       if (detectedSink) return;
@@ -255,7 +277,10 @@ export function ruleGapProposalToResearchSignal(
     };
     visit(sourceFile);
   }
-  const hasConcreteAstSink = Boolean(detectedSink);
+  const hasConcreteAstSink = Boolean(detectedSink) && !(isAdvisorySource && (looksLikeAdvisoryIdOnly || hasSyntaxErrors));
+  const synthesisStatus: 'synthesized' | 'needs-human-spec' = hasConcreteAstSink
+    ? 'synthesized'
+    : 'needs-human-spec';
   const sink = detectedSink || `${kebabToCamel(bugClass)}Sink`;
   const guardMatch = exampleNoComments.match(KNOWN_GUARD_RE);
   const guardToken = guardMatch?.[0] ?? 'validateInput';
@@ -265,7 +290,14 @@ export function ruleGapProposalToResearchSignal(
 
   let vulnerableCode: string;
   let fixedCode: string;
-  if (hasConcreteAstSink && example) {
+  if (diffHunks && diffHunks.hasCodeHunk && diffHunks.vulnerableSnippet && diffHunks.fixedSnippet && hasConcreteAstSink) {
+    vulnerableCode = /\b(?:export\s+)?(?:async\s+)?function\b/.test(diffHunks.vulnerableSnippet)
+      ? diffHunks.vulnerableSnippet
+      : `export ${asyncKw}function handlePlantedDefect(res: any, input: any) {\n  ${diffHunks.vulnerableSnippet}\n}`;
+    fixedCode = /\b(?:export\s+)?(?:async\s+)?function\b/.test(diffHunks.fixedSnippet)
+      ? diffHunks.fixedSnippet
+      : `export ${asyncKw}function handleCleanControl(res: any, input: any) {\n  ${diffHunks.fixedSnippet}\n}`;
+  } else if (hasConcreteAstSink && example) {
     KNOWN_GUARD_RE.lastIndex = 0;
     const sinkCallContainsGuard =
       Boolean(detectedSinkCallText) && KNOWN_GUARD_RE.test(stripCommentsPreservingStrings(detectedSinkCallText));
@@ -304,6 +336,7 @@ export function ruleGapProposalToResearchSignal(
     vulnerableCode,
     fixedCode,
     hasConcreteAstSink,
+    synthesisStatus,
     ...(targetAuditorId ? { targetAuditorId } : {}),
     ...(targetProprietaryName ? { targetProprietaryName } : {})
   };
@@ -330,6 +363,10 @@ export function clusterResearchSignals(
         bugClass: toKebab(sig.bugClass),
         severity: sig.severity,
         hasConcreteAstSink: sig.hasConcreteAstSink !== false,
+        synthesisStatus:
+          sig.synthesisStatus === 'needs-human-spec' || sig.hasConcreteAstSink === false
+            ? 'needs-human-spec'
+            : 'synthesized',
         ...(sig.targetAuditorId ? { targetAuditorId: sig.targetAuditorId } : {}),
         ...(sig.targetProprietaryName ? { targetProprietaryName: sig.targetProprietaryName } : {}),
         signals: []
@@ -337,8 +374,9 @@ export function clusterResearchSignals(
       map.set(key, cluster);
     }
     cluster.signals.push(sig);
-    if (sig.hasConcreteAstSink === false) {
+    if (sig.hasConcreteAstSink === false || sig.synthesisStatus === 'needs-human-spec') {
       cluster.hasConcreteAstSink = false;
+      cluster.synthesisStatus = 'needs-human-spec';
     }
     if (!cluster.targetAuditorId && sig.targetAuditorId) {
       cluster.targetAuditorId = sig.targetAuditorId;
@@ -1055,6 +1093,10 @@ describe('${baseName}.auditor (synthesized)', () => {
       bugClass: cluster.bugClass,
       ruleFamily: cluster.ruleFamily,
       severity: cluster.severity,
+      synthesisStatus:
+        hasConcreteAstSink && cluster.synthesisStatus !== 'needs-human-spec'
+          ? 'synthesized'
+          : 'needs-human-spec',
       synthesisTargetMode: isUpgradeMode ? 'upgrade-existing' : 'new-auditor',
       ...(resolvedTargetId ? { targetAuditorId: resolvedTargetId } : {}),
       ...(isUpgradeMode ? { ruleSnippet, pairedTestStub } : {}),

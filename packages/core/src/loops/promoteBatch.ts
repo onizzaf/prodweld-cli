@@ -4,6 +4,10 @@ import path from 'node:path';
 import { analyzeAuditorTestCoverage } from '../auditors/repo/falseGreen.auditor.js';
 import { buildRuleCatalog } from '../exchange/catalog.js';
 import {
+  loadFusionProposals,
+  type FusionChainProposal
+} from '../exchange/fusionProposals.js';
+import {
   classifyGapLane,
   type GapLaneClassification
 } from '../exchange/gapLaneRouter.js';
@@ -69,6 +73,8 @@ export interface GapPromotionBatchPlan {
     gap: RuleGapProposal;
     classification: GapLaneClassification;
   }>;
+  /** Accepted Forge* fusion proposals from audit-exchange/fusion-proposals.json (strictly research-only until clean-control verified). */
+  acceptedFusionProposals?: FusionChainProposal[];
   scaffolds?: GapPromotionScaffoldArtifact[];
   executionBrief: string;
   planJsonPath?: string;
@@ -255,6 +261,24 @@ export function renderBatchPromotionPlanMarkdown(plan: GapPromotionBatchPlan): s
     lines.push('');
   }
 
+  if (plan.acceptedFusionProposals && plan.acceptedFusionProposals.length > 0) {
+    lines.push(
+      '## Accepted Forge* Fusion Proposals (Research-Only Until Clean-Control Verified)',
+      '',
+      '_Note: These `status: "accepted"` proposals from `audit-exchange/fusion-proposals.json` remain strictly research-only until verified against real clean controls (`bench:messy` + paired TP/TN tests)._',
+      '',
+      '| Sev | Proposal ID | Suggested Chain | Auditors | Co-Occurrences | Rationale |',
+      '| :---: | :--- | :--- | :--- | ---: | :--- |'
+    );
+    for (const fp of plan.acceptedFusionProposals) {
+      const safeRationale = fp.rationale.replaceAll('|', '\\|');
+      lines.push(
+        `| ${fp.severity} | \`${fp.proposalId}\` | ${fp.suggestedMegaAuditorName} (\`${fp.suggestedMegaAuditorCode}\`) | \`${fp.auditorIds.join('` + `')}\` | ${fp.coOccurrenceCount} | ${safeRationale} |`
+      );
+    }
+    lines.push('');
+  }
+
   lines.push('## Copy-Paste Agent Execution Brief', '', '```markdown', plan.executionBrief, '```', '');
   return lines.join('\n');
 }
@@ -410,6 +434,10 @@ export async function buildGapPromotionBatchPlan(
   const highestBlindSpotId = detectHighestLedgerId(rootDir, 'docs/AUDIT_BLIND_SPOT_LEDGER.md', 'BS');
   const recommendedBranch = `audit-bridge/promote-${formatUtcDateSlug(nowIso)}`;
 
+  const acceptedFusionProposals = loadFusionProposals(exchangeDir)
+    .filter((p) => p.status === 'accepted')
+    .sort((a, b) => b.coOccurrenceCount - a.coOccurrenceCount || a.proposalId.localeCompare(b.proposalId));
+
   const partialPlan: Omit<GapPromotionBatchPlan, 'executionBrief'> = {
     generatedAt: nowIso,
     exchangeDir,
@@ -422,7 +450,8 @@ export async function buildGapPromotionBatchPlan(
     eligibleCount: eligiblePairs.length,
     outOfLaneCount: outOfLaneGaps.length,
     groups,
-    outOfLaneGaps
+    outOfLaneGaps,
+    ...(acceptedFusionProposals.length > 0 ? { acceptedFusionProposals } : {})
   };
 
   const executionBrief = buildExecutionBrief(partialPlan);

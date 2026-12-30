@@ -7,6 +7,7 @@ import {
   findLineNumber,
   getStrippedCode
 } from '../lexingHelpers.js';
+import { getProductionFiles } from '../../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'deprecated-permissions-policy';
 
@@ -249,7 +250,7 @@ export const deprecatedPermissionsPolicyChecks: ProdWeldRepoAuditor = {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replace(/\\/g, '/');
       if (SKIP_PATH_RE.test(normPath) || TEST_OR_DOC_RE.test(normPath) || SELF_FEED_EXCLUDE_RE.test(normPath)) {
         continue;

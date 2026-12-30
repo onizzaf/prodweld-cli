@@ -8,6 +8,7 @@ import {
   getStrippedCode
 } from '../lexingHelpers.js';
 import { isProdWeldInternalCheckModule } from '../mergedAuditorHelper.js';
+import { getProductionFiles } from '../../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'billing-webhook-replay';
 const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
@@ -1063,7 +1064,7 @@ export const billingWebhookReplayChecks: ProdWeldRepoAuditor = {
     const machineCallbackFiles: Array<{ normPath: string; line: number }> = [];
     let hasDocumentedZeroTrustBypass = false;
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replace(/\\/g, '/');
       if (SKIP_PATH_RE.test(normPath)) continue;
 

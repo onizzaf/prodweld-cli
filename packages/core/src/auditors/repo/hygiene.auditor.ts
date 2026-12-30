@@ -7,6 +7,7 @@ import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
 import { postmessageOriginChecks } from './checks/postmessageOriginChecks.js';
 import { findLineNumber, getStrippedCode } from './lexingHelpers.js';
 import { isProdWeldInternalCheckModule, mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
+import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const XSS_SINK_RE = new RegExp(`(?:${'dangerouslySetInnerHTML'}|(?<!\\.)\\beval\\s*\\(|\\b(?:window|globalThis|self)\\.eval\\s*\\(|new\\s+Function\\s*\\()`);
 const CANONICAL_JSON_LD_JSX_RE =
@@ -44,20 +45,20 @@ export const auditor: ProdWeldRepoAuditor = {
         return false;
       }
     })();
-    const hasRootPackageJson = ctx.files.some((f) => f.relPath === 'package.json');
+    const hasRootPackageJson = getProductionFiles(ctx).some((f) => f.relPath === 'package.json');
     const isStandaloneNonGitFolder = !hasRootGit && !hasRootPackageJson;
     const skippedBugClasses: string[] = [];
 
     // .gitignore check (skipped on standalone non-git local folders without package.json)
     if (!isStandaloneNonGitFolder) {
       checksEvaluated++;
-      const gitignoreFile = ctx.files.find((f) => f.relPath === '.gitignore');
+      const gitignoreFile = getProductionFiles(ctx).find((f) => f.relPath === '.gitignore');
       if (!gitignoreFile) {
         findings.push({
           id: 'hygiene-missing-gitignore',
           auditorId: 'hygiene',
           bugClass: 'missing-gitignore',
-          severity: 'P1',
+          severity: 'P2',
           title: 'Missing .gitignore file',
           detail: 'Without a .gitignore file, node_modules, build artifacts, and .env secrets are easily committed.',
           evidence: 'No .gitignore found at repository root',
@@ -70,7 +71,7 @@ export const auditor: ProdWeldRepoAuditor = {
             id: 'hygiene-incomplete-gitignore',
             auditorId: 'hygiene',
             bugClass: 'missing-gitignore',
-            severity: 'P1',
+            severity: 'P2',
             title: 'Incomplete .gitignore rules',
             detail: '.gitignore should explicitly exclude both node_modules and .env files.',
             evidence: '.gitignore missing .env or node_modules entry',
@@ -83,7 +84,7 @@ export const auditor: ProdWeldRepoAuditor = {
       skippedBugClasses.push('missing-gitignore');
     }
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const lower = file.relPath.toLowerCase();
       if (SKIP_HYGIENE_FILE_RE.test(lower)) {
         continue;

@@ -59,9 +59,11 @@ export const CWE_RULE_TOKENS: Readonly<Record<string, readonly string[]>> = {
   'CWE-89': ['sql-raw-query-interpolation', 'sql'],
   'CWE-94': ['xss-sink', 'eval', 'code-injection'],
   'CWE-95': ['js-template-sandbox-escape', 'vm2-sandbox-escape-usage', 'dynamic-function-code-sink', 'python-code-injection-sink', 'code-injection', 'xss-sink'],
+  'CWE-116': ['xss-sink', 'csv-formula-injection', 'mv3-content-script-unsafe-dom', 'unsafe-template-compiler-sink'],
   'CWE-200': ['secret', 'env', 'leak', 'token'],
   'CWE-287': ['jwt', 'oauth', 'auth'],
   'CWE-290': ['host-header-dns-rebinding', 'dns-rebinding-unguarded-local-server', 'local-server-missing-host-or-token-guard', 'oauth-wildcard-redirect-uri'],
+  'CWE-295': ['tls-verification-disabled', 'expiring-tls-cert', 'mixed-content-asset'],
   'CWE-306': ['missing-auth', 'unauthenticated'],
   'CWE-311': ['tls-verification-disabled', 'db-backup-and-connection-safety-gap', 'missing-hsts', 'mixed-content-asset'],
   'CWE-312': [
@@ -99,7 +101,17 @@ export const CWE_RULE_TOKENS: Readonly<Record<string, readonly string[]>> = {
   'CWE-400': ['rate-limit', 'unbounded', 'depth-or-complexity', 'redos'],
   'CWE-407': ['redos-catastrophic-regex', 'graphql-missing-depth-or-complexity-limit', 'redos'],
   'CWE-434': ['unsafe-file-upload'],
-  'CWE-502': ['deserialization', 'pickle', 'yaml'],
+  'CWE-494': ['missing-or-invalid-sri', 'github-actions-unpinned-sha', 'unpinned-git-or-url-dependency', 'mcp-tool-rug-pull-unpinned'],
+  'CWE-502': [
+    'js-template-sandbox-escape',
+    'dynamic-function-code-sink',
+    'python-code-injection-sink',
+    'prototype-pollution-unsafe-merge',
+    'xml-xxe-external-entity',
+    'deserialization',
+    'pickle',
+    'yaml'
+  ],
   'CWE-522': [
     'client-token-localstorage',
     'session-cookie-unsafe-options',
@@ -130,6 +142,13 @@ export const CWE_RULE_TOKENS: Readonly<Record<string, readonly string[]>> = {
   ],
   'CWE-789': ['websocket-missing-payload-limit', 'unsafe-file-upload-handling', 'unbounded-media-process-spawn'],
   'CWE-798': ['hardcoded-secret', 'secrets'],
+  'CWE-829': [
+    'missing-or-invalid-sri',
+    'unexpected-third-party-request',
+    'unpinned-git-or-url-dependency',
+    'github-actions-unpinned-sha',
+    'mcp-unpinned-remote-endpoint'
+  ],
   'CWE-862': [
     'missing-auth',
     'unprotected-trpc-or-cron-endpoint',
@@ -147,6 +166,7 @@ export const CWE_RULE_TOKENS: Readonly<Record<string, readonly string[]>> = {
   'CWE-913': ['js-template-sandbox-escape', 'vm2-sandbox-escape-usage', 'prototype-pollution-unsafe-merge', 'mass-assignment-orm-write'],
   'CWE-918': ['ssrf'],
   'CWE-942': ['cors', 'externally-connectable', 'postmessage'],
+  'CWE-943': ['sql-raw-query-interpolation', 'trpc-missing-input-validation-or-idor', 'mass-assignment-orm-write'],
   'CWE-1236': ['csv-formula-injection'],
   'CWE-1286': ['host-header-dns-rebinding', 'dns-rebinding-unguarded-local-server', 'local-server-missing-host-or-token-guard', 'local-server-non-loopback-bind'],
   'CWE-1321': ['prototype-pollution'],

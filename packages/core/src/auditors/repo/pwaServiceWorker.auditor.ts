@@ -13,6 +13,7 @@ import {
   splitTopLevelArgs,
   getStrippedCode
 } from './lexingHelpers.js';
+import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'pwa-service-worker';
 const BUG_SW_SENSITIVE = 'sw-caches-sensitive-api-or-token';
@@ -871,7 +872,7 @@ export const auditor: ProdWeldRepoAuditor = {
     const manifestLinkedHtmlFiles: Array<{ file: RepoFileEntry; normPath: string }> = [];
     let repoUsesCookieOrZeroTrustAuth = false;
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replace(/\\/g, '/');
       if (SKIP_PATH_RE.test(normPath)) continue;
 

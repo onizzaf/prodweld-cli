@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { getOrRunOriginProbe } from '../../analysis/urlParseSafe.js';
 import type {
   AuditFinding,
   EphemeralScanHints,
@@ -113,6 +114,7 @@ export interface LiveBundleAndApiProbeOptions {
   ephemeralHints?: EphemeralScanHints;
   scanSalt?: Buffer;
   manifestPaths?: readonly string[];
+  originProbeCache?: Map<string, Promise<unknown>>;
 }
 
 export interface LiveBundleAndApiProbeResult {
@@ -175,13 +177,57 @@ function checkEphemeralHmacMatch(
       redactedHint: fp.redactedHint
     });
   }
-  const tokenRe = /\b[A-Za-z0-9._-]{16,128}\b/g;
+  const seen = new Set<string>();
+  const testToken = (tok: string): { findingId: string; redactedHint: string } | null => {
+    if (tok.length <= 12 || seen.has(tok)) return null;
+    seen.add(tok);
+    const digest = computeEphemeralSecretFingerprint(tok, scanSalt);
+    return byDigest.get(digest) ?? null;
+  };
+  const testTokenWithSubparts = (rawTok: string): { findingId: string; redactedHint: string } | null => {
+    const directHit = testToken(rawTok);
+    if (directHit) return directHit;
+    const eqIdx = rawTok.indexOf('=');
+    if (eqIdx > 0 && eqIdx < rawTok.length - 13) {
+      const rhsHit = testToken(rawTok.slice(eqIdx + 1));
+      if (rhsHit) return rhsHit;
+    }
+    if (rawTok.includes('/')) {
+      for (const seg of rawTok.split('/')) {
+        const segHit = testToken(seg);
+        if (segHit) return segHit;
+        const segEq = seg.indexOf('=');
+        if (segEq > 0 && segEq < seg.length - 13) {
+          const segRhsHit = testToken(seg.slice(segEq + 1));
+          if (segRhsHit) return segRhsHit;
+        }
+      }
+    }
+    return null;
+  };
+  // Scan quoted string literals first (handles secrets with punctuation/special chars and full DB URIs)
+  const quotedRe = /(['"`])([^\s'"`\r\n]{13,512})\1/g;
+  let qm: RegExpExecArray | null;
+  while ((qm = quotedRe.exec(text)) !== null) {
+    const lit = qm[2];
+    if (!lit) continue;
+    const litHit = testToken(lit);
+    if (litHit) return litHit;
+    const qMark = lit.indexOf('?');
+    if (qMark >= 0 && qMark < lit.length - 14) {
+      for (const pair of lit.slice(qMark + 1).split('&')) {
+        const pEq = pair.indexOf('=');
+        if (pEq > 0) {
+          const pHit = testToken(pair.slice(pEq + 1));
+          if (pHit) return pHit;
+        }
+      }
+    }
+  }
+  const tokenRe = /(?<![A-Za-z0-9._+/=-])[A-Za-z0-9._+/=-]{13,512}(?![A-Za-z0-9._+/=-])/g;
   let m: RegExpExecArray | null;
-  let checked = 0;
-  while ((m = tokenRe.exec(text)) !== null && checked < 400) {
-    checked++;
-    const digest = computeEphemeralSecretFingerprint(m[0], scanSalt);
-    const hit = byDigest.get(digest);
+  while ((m = tokenRe.exec(text)) !== null) {
+    const hit = testTokenWithSubparts(m[0]);
     if (hit) return hit;
   }
   return null;
@@ -273,11 +319,56 @@ async function fetchWithTimeout(
   }
 }
 
-function isAuthRedirectResponse(res: Response, origin: string): { hit: boolean; location: string } {
+interface CachedHttpProbeResponse {
+  ok: boolean;
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+  bodyError?: boolean;
+}
+
+async function fetchSnapshotWithTimeout(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  redirect: RequestRedirect = 'follow',
+  maxBodyBytes = MAX_SCRIPT_BYTES,
+  readBodyWhenNotOk = false
+): Promise<CachedHttpProbeResponse | null> {
+  const res = await fetchWithTimeout(fetchFn, url, init, timeoutMs, redirect);
+  if (!res) return null;
+  const headers: Record<string, string> = {};
+  res.headers.forEach((v, k) => {
+    headers[k.toLowerCase()] = v;
+  });
+  let body = '';
+  let bodyError = false;
+  if (res.ok || readBodyWhenNotOk) {
+    try {
+      const raw = await res.text();
+      body = raw.length > maxBodyBytes ? raw.slice(0, maxBodyBytes) : raw;
+    } catch {
+      bodyError = true;
+    }
+  }
+  return {
+    ok: res.ok,
+    status: res.status,
+    headers,
+    body,
+    ...(bodyError ? { bodyError } : {})
+  };
+}
+
+function isAuthRedirectSnapshot(
+  res: CachedHttpProbeResponse,
+  origin: string
+): { hit: boolean; location: string } {
   if (res.status < 300 || res.status >= 400) {
     return { hit: false, location: '' };
   }
-  const location = (res.headers.get('location') ?? '').trim();
+  const location = (res.headers['location'] ?? '').trim();
   if (!location) {
     return { hit: false, location: '' };
   }
@@ -303,6 +394,7 @@ export async function runLiveBundleAndApiProbe(
   const fetchFn = opts.fetchFn ?? fetch;
   const timeoutMs = opts.timeoutMs ?? PROBE_TIMEOUT_MS;
   const scanSalt = opts.scanSalt ?? crypto.randomBytes(16);
+  const probeCache = opts.originProbeCache;
   const findings: AuditFinding[] = [];
   let checksEvaluated = 0;
   let truncated = false;
@@ -470,7 +562,11 @@ export async function runLiveBundleAndApiProbe(
 
   for (const scriptUrl of scriptUrls) {
     checksEvaluated++;
-    const res = await fetchWithTimeout(fetchFn, scriptUrl, { method: 'GET' }, timeoutMs);
+    const res = await getOrRunOriginProbe(
+      probeCache,
+      `${origin}::live-bundle-script::${scriptUrl}`,
+      () => fetchSnapshotWithTimeout(fetchFn, scriptUrl, { method: 'GET' }, timeoutMs, 'follow', MAX_SCRIPT_BYTES)
+    );
     if (!res || !res.ok) {
       if (explicitManifestSet.has(scriptUrl) || discoveredLazyUrls.includes(scriptUrl)) {
         truncated = true;
@@ -478,16 +574,11 @@ export async function runLiveBundleAndApiProbe(
       continue;
     }
 
-    let body = '';
-    try {
-      body = await res.text();
-    } catch {
+    if (res.bodyError) {
       truncated = true;
       continue;
     }
-    if (body.length > MAX_SCRIPT_BYTES) {
-      body = body.slice(0, MAX_SCRIPT_BYTES);
-    }
+    const body = res.body;
 
     if (hasServiceRoleJwt(body)) {
       findings.push({
@@ -556,18 +647,25 @@ export async function runLiveBundleAndApiProbe(
 
   for (const probeUrl of corsTargets) {
     checksEvaluated++;
-    const res = await fetchWithTimeout(
-      fetchFn,
-      probeUrl,
-      { method: 'GET', headers: { Origin: UNTRUSTED_ORIGIN } },
-      timeoutMs
+    const res = await getOrRunOriginProbe(
+      probeCache,
+      `${origin}::live-bundle-cors::${probeUrl}`,
+      () =>
+        fetchSnapshotWithTimeout(
+          fetchFn,
+          probeUrl,
+          { method: 'GET', headers: { Origin: UNTRUSTED_ORIGIN } },
+          timeoutMs,
+          'follow',
+          0
+        )
     );
     if (!res) continue;
 
-    const acao = (res.headers.get('access-control-allow-origin') ?? '').trim().toLowerCase();
-    const acac = (res.headers.get('access-control-allow-credentials') ?? '').trim().toLowerCase();
-    const vary = (res.headers.get('vary') ?? '').trim().toLowerCase();
-    const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+    const acao = (res.headers['access-control-allow-origin'] ?? '').trim().toLowerCase();
+    const acac = (res.headers['access-control-allow-credentials'] ?? '').trim().toLowerCase();
+    const vary = (res.headers['vary'] ?? '').trim().toLowerCase();
+    const contentType = (res.headers['content-type'] ?? '').toLowerCase();
 
     if (acao === UNTRUSTED_ORIGIN.toLowerCase() && (acac === 'true' || contentType.includes('application/json'))) {
       findings.push({
@@ -599,21 +697,18 @@ export async function runLiveBundleAndApiProbe(
     }
   }
 
-  // 3. Exposed API docs / GraphQL IDE / admin diagnostics probe (SPA-fallback guarded)
+  // 3. Exposed API docs / GraphQL IDE / admin diagnostics probe (SPA-fallback guarded; origin-wide cached)
   for (const probe of API_DOCS_PROBES) {
     checksEvaluated++;
     const probeUrl = `${origin}${probe.path}`;
-    const res = await fetchWithTimeout(fetchFn, probeUrl, { method: 'GET' }, timeoutMs);
-    if (!res || res.status !== 200) continue;
+    const res = await getOrRunOriginProbe(
+      probeCache,
+      `${origin}::live-bundle-api-doc::${probe.path}`,
+      () => fetchSnapshotWithTimeout(fetchFn, probeUrl, { method: 'GET' }, timeoutMs, 'follow', 64_000)
+    );
+    if (!res || res.status !== 200 || res.bodyError) continue;
 
-    let body = '';
-    try {
-      body = await res.text();
-    } catch {
-      continue;
-    }
-
-    if (probe.signature.test(body.slice(0, 64_000))) {
+    if (probe.signature.test(res.body)) {
       findings.push({
         id: `live-exposed-doc-${probe.path}`,
         auditorId: 'live-bundle-api-probe',
@@ -649,16 +744,22 @@ export async function runLiveBundleAndApiProbe(
 
   for (const [manifestUrl, observedInNetwork] of manifestProbeTargets.entries()) {
     checksEvaluated++;
-    const res = await fetchWithTimeout(
-      fetchFn,
-      manifestUrl,
-      { method: 'GET', headers: { Accept: 'application/manifest+json, application/json' } },
-      timeoutMs,
-      'manual'
+    const res = await getOrRunOriginProbe(
+      probeCache,
+      `${origin}::live-bundle-manifest::${manifestUrl}`,
+      () =>
+        fetchSnapshotWithTimeout(
+          fetchFn,
+          manifestUrl,
+          { method: 'GET', headers: { Accept: 'application/manifest+json, application/json' } },
+          timeoutMs,
+          'manual',
+          64_000
+        )
     );
     if (!res) continue;
 
-    const redirectCheck = isAuthRedirectResponse(res, origin);
+    const redirectCheck = isAuthRedirectSnapshot(res, origin);
     if (redirectCheck.hit) {
       findings.push({
         id: `live-pwa-manifest-auth-redirect-${new URL(manifestUrl).pathname}`,
@@ -676,14 +777,9 @@ export async function runLiveBundleAndApiProbe(
       continue;
     }
 
-    if (res.status === 200) {
-      const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
-      let body = '';
-      try {
-        body = await res.text();
-      } catch {
-        continue;
-      }
+    if (res.status === 200 && !res.bodyError) {
+      const contentType = (res.headers['content-type'] ?? '').toLowerCase();
+      const body = res.body;
       let validJson = false;
       try {
         const parsed = JSON.parse(body);
@@ -755,34 +851,34 @@ export async function runLiveBundleAndApiProbe(
     | { kind: 'other' }
   > => {
     checksEvaluated++;
-    const res = await fetchWithTimeout(
-      fetchFn,
-      webhookUrl,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: '{}'
-      },
-      timeoutMs,
-      'manual'
+    const res = await getOrRunOriginProbe(
+      probeCache,
+      `${origin}::live-bundle-webhook::${webhookUrl}`,
+      () =>
+        fetchSnapshotWithTimeout(
+          fetchFn,
+          webhookUrl,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: '{}'
+          },
+          timeoutMs,
+          'manual',
+          32_000
+        )
     );
     if (!res) return { kind: 'other' };
 
-    const redirectCheck = isAuthRedirectResponse(res, origin);
+    const redirectCheck = isAuthRedirectSnapshot(res, origin);
     if (redirectCheck.hit) {
       return { kind: 'redirect', status: res.status, location: redirectCheck.location };
     }
 
     if (res.status === 200) {
-      const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
-      if (contentType.includes('text/html')) {
-        let body = '';
-        try {
-          body = await res.text();
-        } catch {
-          body = '';
-        }
-        if (AUTH_LOGIN_HTML_RE.test(body.slice(0, 32_000))) {
+      const contentType = (res.headers['content-type'] ?? '').toLowerCase();
+      if (contentType.includes('text/html') && !res.bodyError) {
+        if (AUTH_LOGIN_HTML_RE.test(res.body.slice(0, 32_000))) {
           return { kind: 'login-html', status: res.status };
         }
       }
@@ -913,7 +1009,8 @@ export const auditor: ProdWeldUrlAuditor = {
       {
         ...(extCtx.ephemeralHints ? { ephemeralHints: extCtx.ephemeralHints } : {}),
         ...(extCtx.scanSalt ? { scanSalt: extCtx.scanSalt } : {}),
-        ...(filteredManifestPaths.length > 0 ? { manifestPaths: filteredManifestPaths } : {})
+        ...(filteredManifestPaths.length > 0 ? { manifestPaths: filteredManifestPaths } : {}),
+        ...(ctx.originProbeCache ? { originProbeCache: ctx.originProbeCache } : {})
       }
     );
     const hasFail = findings.some((f) => f.severity === 'P0' || f.severity === 'P1');

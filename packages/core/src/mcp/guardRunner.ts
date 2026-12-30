@@ -11,8 +11,24 @@ import {
 } from '../invariants/invariantsEvaluator.js';
 import { validateInvariantsFile } from '../invariants/invariantsSchema.js';
 import { discoverAuditors } from '../registry/auditorLoader.js';
+import { correlateAgenticFlowChains } from '../runner/agenticFlowCorrelator.js';
+import { correlateCompoundChains } from '../runner/compoundChainCorrelator.js';
+import { correlateContractDriftChains } from '../runner/contractDriftCorrelator.js';
+import { isNonProductionPath } from '../runner/posixPathUtils.js';
 import { DEFAULT_IGNORE_DIRS } from '../runner/runAudit.js';
-import type { AuditFinding, RepoAuditContext, RepoFileEntry } from '../types.js';
+import {
+  applyGovernedSuppressions,
+  extractInlineSuppressions,
+  loadSuppressionsFile
+} from '../runner/suppressions.js';
+import { correlateTaintLiteChains } from '../runner/taintLiteCorrelator.js';
+import type {
+  AuditFinding,
+  CompoundExploitChainV4,
+  RepoAuditContext,
+  RepoFileEntry,
+  SuppressedFindingRecord
+} from '../types.js';
 import {
   expandFilesWithOneHopImporters,
   loadOrRefreshWarmContext
@@ -296,6 +312,7 @@ export async function runPreShipGuard(
     scope: 'repo',
     repoRoot,
     files: auditorFiles,
+    productionFiles: auditorFiles.filter((f) => !isNonProductionPath(f.relPath, repoRoot)),
     ignoreDirs,
     ignoreFiles,
     online: false,
@@ -372,6 +389,29 @@ export async function runPreShipGuard(
     }
   }
 
+  // Apply governed suppressions (file + inline) so guard mode mirrors runAudit and feeds no-new-suppression invariants
+  let suppressedFindings: SuppressedFindingRecord[] | undefined;
+  const suppressedSeverities: Record<string, 'P0' | 'P1' | 'P2'> = {};
+  {
+    const loadedSup = loadSuppressionsFile(repoRoot);
+    const inlineSups = extractInlineSuppressions(auditorFiles);
+    const combinedSups = [...loadedSup.entries, ...inlineSups];
+    if (combinedSups.length > 0 || loadedSup.loadError) {
+      const sevById = new Map(effectiveFindings.map((f) => [f.id, f.severity] as const));
+      const supRes = applyGovernedSuppressions(effectiveFindings, combinedSups, {
+        loadError: loadedSup.loadError
+      });
+      effectiveFindings = supRes.activeFindings;
+      if (supRes.suppressedFindings.length > 0) {
+        suppressedFindings = supRes.suppressedFindings;
+        for (const s of supRes.suppressedFindings) {
+          const sev = sevById.get(s.findingId);
+          if (sev) suppressedSeverities[s.findingId] = sev;
+        }
+      }
+    }
+  }
+
   // Evaluate `prodweld.invariants.json` (invariants/v1) over warmContextCache v2 `ArcContextGraphV2`
   let invariantViolations: InvariantViolation[] | undefined;
   const invariantsPath = path.join(repoRoot, 'prodweld.invariants.json');
@@ -387,8 +427,8 @@ export async function runPreShipGuard(
           {
             id: 'guard-invalid-invariants-file',
             auditorId: 'invariants',
-            bugClass: 'invariants-contract-invalid',
-            severity: 'P1',
+            bugClass: 'invariant-contract-invalid',
+            severity: 'P0',
             title: 'Invalid prodweld.invariants.json contract',
             detail: errMsg,
             evidence: 'prodweld.invariants.json',
@@ -397,10 +437,30 @@ export async function runPreShipGuard(
           }
         ];
       } else {
+        const needsChainEval = validated.value.invariants.some(
+          (inv) => inv.rule.kind === 'max-compound-chains'
+        );
+        let guardCompoundChains: CompoundExploitChainV4[] | undefined;
+        if (needsChainEval) {
+          const taintChains = correlateTaintLiteChains(warm.appContext, effectiveFindings);
+          const contractDriftChains = correlateContractDriftChains(warm.appContext, effectiveFindings);
+          const agenticChains = correlateAgenticFlowChains(warm.appContext, effectiveFindings);
+          guardCompoundChains = correlateCompoundChains(effectiveFindings, {
+            appContext: warm.appContext,
+            taintChains,
+            contractDriftChains,
+            agenticChains
+          }).compoundChains as CompoundExploitChainV4[];
+        }
         const invEval = evaluateInvariants({
           invariantsFile: validated.value,
           appContext: warm.appContext,
-          findings: effectiveFindings
+          ...(guardCompoundChains ? { compoundChains: guardCompoundChains } : {}),
+          findings: effectiveFindings,
+          options: {
+            ...(suppressedFindings ? { suppressedFindings } : {}),
+            ...(Object.keys(suppressedSeverities).length > 0 ? { suppressedSeverities } : {})
+          }
         });
         if (invEval.violations.length > 0) {
           invariantViolations = invEval.violations;
@@ -431,6 +491,20 @@ export async function runPreShipGuard(
     } catch (err) {
       const errMsg = `Failed to parse prodweld.invariants.json: ${err instanceof Error ? err.message : String(err)}`;
       blockedReasons.push(errMsg);
+      effectiveFindings = [
+        ...effectiveFindings,
+        {
+          id: 'guard-invalid-invariants-parse-error',
+          auditorId: 'invariants',
+          bugClass: 'invariant-contract-invalid',
+          severity: 'P0',
+          title: 'Invalid prodweld.invariants.json contract',
+          detail: errMsg,
+          evidence: 'prodweld.invariants.json',
+          filePath: 'prodweld.invariants.json',
+          recommendation: 'Fix JSON syntax errors in prodweld.invariants.json or re-infer with prodweld_invariants_infer.'
+        }
+      ];
     }
   }
 

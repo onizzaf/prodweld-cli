@@ -4,6 +4,10 @@ import { buildAndWriteDiscoveryFeed } from './exchange/discoveryFeed.js';
 import { ingestFusionProposals } from './exchange/fusionProposals.js';
 import { ingestGapProposals, promoteGap } from './exchange/gapQueue.js';
 import {
+  buildFpTriagePlan,
+  verifyAndCloseFalsePositives
+} from './loops/fpTriage.js';
+import {
   buildGapPromotionBatchPlan,
   verifyAndCloseImplementedGaps
 } from './loops/promoteBatch.js';
@@ -22,7 +26,13 @@ import { runCorpusHarvest } from './calibration/corpusHarvester.js';
 import { runAudit } from './runner/runAudit.js';
 import { runResearchSynthesisPipeline, type ResearchDiffSignal } from './loops/researchSynthesizer.js';
 import { mineExternalRuleFeeds } from './calibration/ruleFeedMiner.js';
-import { computeCisaKevDelta, fetchCisaKevCatalog, loadCisaKevSnapshot, saveCisaKevSnapshot } from './feeds/cisaKevClient.js';
+import {
+  buildWebJsApiKevGapProposals,
+  computeCisaKevDelta,
+  fetchCisaKevCatalog,
+  loadCisaKevSnapshot,
+  saveCisaKevSnapshot
+} from './feeds/cisaKevClient.js';
 import { finalizeFixLoop, startFixLoop, stepFixLoop } from './loops/fixLoop.js';
 import { runClientPack } from './loops/clientPack.js';
 import { parseProspectList, runProspectBatch } from './loops/prospectBatch.js';
@@ -96,7 +106,10 @@ Exchange, Feedback & Autonomous Evolution:
   fp:record --auditor <id> --bug-class <id> --severity <P0|P1|P2> --reason "<why>" [--file <relPath>] [--snippet "<codeSnippet>"] [--exchange-dir dir]
   report-fp --from <path-to-fps.json> [--exchange-dir dir]
   resolve-fp <fpId> [--status resolved|confirmed-fix|wont-fix] [--exchange-dir dir]
-  fusion:mine --in <reportsDir> [--min-count N] [--evaluate] [--ingest] [--exchange-dir <dir>]
+  fp:triage [--exchange-dir <dir>] [--reports-dir <dir>] [--messy-benchmark <file>] [--out <dir>]
+  fp:plan [--exchange-dir <dir>] [--reports-dir <dir>] [--messy-benchmark <file>] [--out <dir>]
+  fp:verify-close [--ids <id1,id2>] [--exchange-dir <dir>]
+  fusion:mine --in <reportsDir> [--controls-dir <dir>] [--min-count N] [--evaluate] [--ingest] [--exchange-dir <dir>]
   discovery:classify [--exchange-dir <dir>] [--corpus-summary <path>]
   research:synthesize --signals <signals.json> [--out <dir>] [--write]
   feed:mine [--online] [--kev-state <file>] [--ingest] [--exchange-dir <dir>]
@@ -116,7 +129,7 @@ Operator Loops, Cloud Bridge & Local Console:
   lab:replay --timeline <timeline.json> [--repo <path>] [--max-pairs 25] [--anchors 8] [--concurrency 2] [--cache dir] [--out dir]
   lab:report --in <runDir> [--out dir]
   lab:mine [--watchlist <path>] [--online] [--ingest] [--exchange-dir <dir>] [--out <dir>]
-  corpus-harvest [--max-repos N] [--max-urls N] [--online] [--ingest] [--exchange-dir <dir>] [--out <dir>]
+  corpus-harvest [--max-repos N] [--max-urls N] [--tier fast|push|release] [--online] [--cached] [--ingest] [--exchange-dir <dir>] [--out <dir>]
   ui [--port 4310 | --prefer-port 4310] [--companion-origin https://host] [--exchange-dir dir] [--data-dir path] [--workspace-root path] [--block-private-targets] [--ui-dir path]
 `);
 }
@@ -749,7 +762,7 @@ async function main(): Promise<void> {
     const watchlistFlag = getFlag(mineArgs, '--watchlist');
     const online = hasFlag(mineArgs, '--online');
     const shouldIngest = hasFlag(mineArgs, '--ingest');
-    const exchangeDir = parseExchangeDirFlag(mineArgs);
+    const exchangeDir = parseExchangeDirFlag(mineArgs) ?? (shouldIngest ? path.resolve('audit-exchange') : undefined);
     const outDir = path.resolve(getFlag(mineArgs, '--out') ?? path.join('out', 'oss-mining'));
     const watchlistPath = path.resolve(
       watchlistFlag ?? path.join('calibration', 'watchlists', 'oss-public.json')
@@ -817,22 +830,29 @@ async function main(): Promise<void> {
     const harvestArgs = expandEqualsFlags(rest);
     const maxRepos = Number.parseInt(getFlag(harvestArgs, '--max-repos') ?? '6', 10);
     const maxUrls = Number.parseInt(getFlag(harvestArgs, '--max-urls') ?? '10', 10);
+    const rawTier = (getFlag(harvestArgs, '--tier') ?? 'fast').trim().toLowerCase();
+    const tier: AuditTier =
+      rawTier === 'push' || rawTier === 'release' || rawTier === 'fast' ? rawTier : 'fast';
     const online = hasFlag(harvestArgs, '--online');
+    const useCachedReposWhenOffline = hasFlag(harvestArgs, '--cached');
     const shouldIngest = hasFlag(harvestArgs, '--ingest');
-    const exchangeDir = parseExchangeDirFlag(harvestArgs);
+    const exchangeDir =
+      parseExchangeDirFlag(harvestArgs) ?? (shouldIngest ? path.resolve('audit-exchange') : undefined);
     const outDir = path.resolve(getFlag(harvestArgs, '--out') ?? 'calibration');
 
     const summary = await runCorpusHarvest({
       maxRepos: Number.isFinite(maxRepos) ? maxRepos : 6,
       maxUrls: Number.isFinite(maxUrls) ? maxUrls : 10,
+      tier,
       online,
+      useCachedReposWhenOffline,
       ingest: shouldIngest,
       outDir,
       ...(exchangeDir ? { exchangeDir } : {})
     });
 
     console.log(
-      `WeldCorpus Harvest: repos=${summary.reposScanned}/${summary.reposConfigured}, urls=${summary.passiveUrlsAudited}, ghsa=${summary.ghsaAdvisoriesAnalyzed} (${summary.ghsaUncoveredClusters} uncovered), arbiter=${summary.findingsConfirmed} confirmed / ${summary.findingsOverturnedByArbiter} overturned`
+      `WeldCorpus Harvest (tier=${tier}): repos=${summary.reposScanned}/${summary.reposConfigured}, reports=${summary.persistedReportsCount ?? 0}, urls=${summary.passiveUrlsAudited}, ghsa=${summary.ghsaAdvisoriesAnalyzed} (${summary.ghsaUncoveredClusters} uncovered), arbiter=${summary.findingsConfirmed} confirmed / ${summary.findingsOverturnedByArbiter} overturned`
     );
     for (const w of summary.warnings) {
       console.warn(`  [WARN] ${w}`);
@@ -912,6 +932,7 @@ async function main(): Promise<void> {
   if (command === 'fusion:mine') {
     const mineArgs = expandEqualsFlags(rest);
     const inDir = path.resolve(getFlag(mineArgs, '--in') ?? 'out');
+    const controlsDirFlag = getFlag(mineArgs, '--controls-dir');
     const minCount = Number.parseInt(getFlag(mineArgs, '--min-count') ?? '2', 10);
     const shouldIngest = hasFlag(mineArgs, '--ingest');
     const shouldEvaluate = hasFlag(mineArgs, '--evaluate');
@@ -919,11 +940,44 @@ async function main(): Promise<void> {
     const parsedMin = Number.isFinite(minCount) && minCount >= 1 ? minCount : 2;
 
     if (shouldEvaluate) {
+      const cleanControlReports: Awaited<ReturnType<typeof runAudit>>[] = [];
+      if (!controlsDirFlag) {
+        const defaultCleanControlDirs = [
+          path.resolve('fixtures', 'clean-app'),
+          path.resolve('fixtures', 'clean-nextjs-fastapi-app')
+        ];
+        const messyFixturesRoot = path.resolve('fixtures', 'bench-messy');
+        if (fs.existsSync(messyFixturesRoot)) {
+          for (const entry of fs.readdirSync(messyFixturesRoot, { withFileTypes: true })) {
+            if (entry.isDirectory()) {
+              defaultCleanControlDirs.push(path.join(messyFixturesRoot, entry.name));
+            }
+          }
+        }
+        for (const ctrlDir of defaultCleanControlDirs) {
+          if (!fs.existsSync(ctrlDir)) continue;
+          try {
+            const ctrlReport = await runAudit({
+              tier: 'push',
+              repoPath: ctrlDir,
+              label: path.basename(ctrlDir),
+              online: false,
+              adjudicate: true,
+              skipGitHistory: true
+            });
+            cleanControlReports.push(ctrlReport);
+          } catch {
+            // Skip unavailable clean control directory cleanly
+          }
+        }
+      }
       const evalRes = mineAndEvaluateFusionProposalsFromDir(inDir, {
-        minCoOccurrences: parsedMin
+        minCoOccurrences: parsedMin,
+        ...(controlsDirFlag ? { cleanControlsDir: path.resolve(controlsDirFlag) } : {}),
+        ...(cleanControlReports.length > 0 ? { cleanControlReports } : {})
       });
       console.log(
-        `WeldChain Fusion Miner (Precision-Gated): scanned ${evalRes.reportsScanned} report(s), evaluated ${evalRes.evaluated.length} candidate(s) (promoted=${evalRes.promotedProposals.length}, rejected=${evalRes.rejectedProposals.length}).`
+        `WeldChain Fusion Miner (Precision-Gated): scanned ${evalRes.reportsScanned} report(s) + ${evalRes.cleanControlsEvaluated} real clean control(s), evaluated ${evalRes.evaluated.length} candidate(s) (promoted=${evalRes.promotedProposals.length}, rejected=${evalRes.rejectedProposals.length}).`
       );
       if (shouldIngest && evalRes.proposals.length > 0) {
         const res = ingestFusionProposals(exchangeDir, evalRes.proposals);
@@ -945,6 +999,53 @@ async function main(): Promise<void> {
       console.log(
         `Ingested fusion proposals into ${exchangeDir} (added=${res.added}, updated=${res.updated}, total=${res.total}).`
       );
+    }
+    return;
+  }
+
+  if (command === 'fp:triage' || command === 'fp:plan') {
+    const triageArgs = expandEqualsFlags(rest);
+    const exchangeDir = parseExchangeDirFlag(triageArgs) ?? path.resolve('audit-exchange');
+    const reportsDirFlag = getFlag(triageArgs, '--reports-dir');
+    const messyFlag = getFlag(triageArgs, '--messy-benchmark');
+    const outDir = path.resolve(
+      getFlag(triageArgs, '--out') ?? path.join(exchangeDir, 'evolution-plan')
+    );
+    const thresholdRaw = Number.parseFloat(getFlag(triageArgs, '--threshold') ?? '0.4');
+    const plan = await buildFpTriagePlan({
+      exchangeDir,
+      ...(reportsDirFlag ? { reportsDir: path.resolve(reportsDirFlag) } : {}),
+      ...(messyFlag ? { messyBenchmarkPath: path.resolve(messyFlag) } : {}),
+      outDir,
+      wildOutlierThreshold: Number.isFinite(thresholdRaw) ? thresholdRaw : 0.4,
+      writeFiles: true
+    });
+    console.log(
+      `WeldPrecision FP Triage: openInboxFps=${plan.openInboxFpCount}, wildReports=${plan.wildReportsScanned}, outliers=${plan.wildOutlierClusterCount}, rankedClusters=${plan.clusters.length} -> ${plan.planMarkdownPath}`
+    );
+    return;
+  }
+
+  if (command === 'fp:verify-close') {
+    const closeArgs = expandEqualsFlags(rest);
+    const exchangeDir = parseExchangeDirFlag(closeArgs) ?? path.resolve('audit-exchange');
+    const idsRaw = getFlag(closeArgs, '--ids');
+    const fpIds = idsRaw
+      ? idsRaw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
+    const res = await verifyAndCloseFalsePositives({
+      exchangeDir,
+      ...(fpIds && fpIds.length > 0 ? { fpIds } : {})
+    });
+    console.log(res.summary);
+    if (!res.ok) {
+      for (const r of res.refused) {
+        console.error(`  [REFUSED] ${r.fpId} (${r.auditorId}/${r.ruleId}): ${r.reasons.join(' | ')}`);
+      }
+      process.exitCode = 1;
     }
     return;
   }
@@ -1049,7 +1150,9 @@ async function main(): Promise<void> {
     const online = hasFlag(feedArgs, '--online');
     const shouldIngest = hasFlag(feedArgs, '--ingest');
     const exchangeDir = parseExchangeDirFlag(feedArgs) ?? path.resolve('audit-exchange');
-    const kevStatePath = path.resolve(getFlag(feedArgs, '--kev-state') ?? path.join('calibration', 'cisa-kev-snapshot.json'));
+    const kevStatePath = path.resolve(
+      getFlag(feedArgs, '--kev-state') ?? path.join(exchangeDir, 'cisa-kev-snapshot.json')
+    );
 
     const ruleRes = await mineExternalRuleFeeds({ online });
     console.log(
@@ -1070,8 +1173,60 @@ async function main(): Promise<void> {
         const prev = loadCisaKevSnapshot(kevStatePath);
         const delta = computeCisaKevDelta(prev?.cveIds ?? [], kev);
         saveCisaKevSnapshot(kevStatePath, kev);
+
+        // Route newly added web/JS/API KEV entries into gap-inbox.json & evolution-history.json
+        // (On cold bootstrap with no prior snapshot, inspect only recent 14-day additions so history is not flooded.)
+        const cutoffMs = Date.now() - 14 * 24 * 60 * 60 * 1000;
+        const candidateEntries = prev
+          ? delta.addedEntries
+          : delta.addedEntries.filter((e) => {
+              const t = e.dateAdded ? Date.parse(e.dateAdded) : Number.NaN;
+              return Number.isFinite(t) && t >= cutoffMs;
+            });
+        const kevProposals = buildWebJsApiKevGapProposals(candidateEntries);
+        if (shouldIngest && kevProposals.length > 0) {
+          const kevIng = await ingestGapProposals({
+            proposals: kevProposals,
+            exchangeDir
+          });
+          console.log(
+            `Ingested ${kevProposals.length} web/JS/API CISA KEV proposal(s) into ${exchangeDir} (new=${kevIng.ingestedNew}, merged=${kevIng.mergedExisting}, aliased=${kevIng.aliasedToCatalog}).`
+          );
+        }
+
+        const historyPath = path.join(exchangeDir, 'evolution-history.json');
+        let history: { schemaVersion: string; updatedAt?: string; runs: Array<Record<string, unknown>> } = {
+          schemaVersion: 'audit-exchange/v1',
+          runs: []
+        };
+        if (fs.existsSync(historyPath)) {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(historyPath, 'utf8')) as typeof history;
+            if (parsed && Array.isArray(parsed.runs)) history = parsed;
+          } catch {
+            // ignore corrupted history file
+          }
+        }
+        const nowIso = new Date().toISOString();
+        history.updatedAt = nowIso;
+        history.runs = [
+          ...history.runs.slice(-49),
+          {
+            kind: 'cisa-kev-delta',
+            recordedAt: nowIso,
+            catalogVersion: delta.catalogVersion ?? 'unknown',
+            totalCurrent: delta.totalCurrent,
+            addedCount: delta.addedCveIds.length,
+            removedCount: delta.removedCveIds.length,
+            webJsApiGapProposals: kevProposals.length,
+            bootstrapped: prev === null
+          }
+        ];
+        fs.mkdirSync(exchangeDir, { recursive: true });
+        fs.writeFileSync(historyPath, `${JSON.stringify(history, null, 2)}\n`, 'utf8');
+
         console.log(
-          `CISA KEV Delta Watcher: total=${delta.totalCurrent}, added=${delta.addedCveIds.length}, removed=${delta.removedCveIds.length}`
+          `CISA KEV Delta Watcher: total=${delta.totalCurrent}, added=${delta.addedCveIds.length}, webJsApiProposals=${kevProposals.length}, removed=${delta.removedCveIds.length}`
         );
       }
     }

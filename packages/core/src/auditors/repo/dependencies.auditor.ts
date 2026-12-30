@@ -495,9 +495,25 @@ export function createDependenciesAuditor(deps?: {
         const npmOriginalEvidenceByFinding = new Map<AuditFinding, string>();
         const mergedNpmFindings = new Set<AuditFinding>();
 
-        if (hasPackageLock) {
-          checksEvaluated++;
-          const auditRes = await runNpmAudit(ctx.repoRoot);
+        const parsedDeps = parseRepoDependencies(ctx.files);
+        if (hasPackageLock) checksEvaluated++;
+        if (parsedDeps.length > 0) checksEvaluated++;
+
+        // Overlap I/O-bound npm audit, OSV.dev batch query, and CISA KEV catalog fetch concurrently,
+        // then process results in deterministic order (npm audit first, then OSV/KEV merge).
+        const [auditRes, osvRes, kevRes] = await Promise.all([
+          hasPackageLock ? runNpmAudit(ctx.repoRoot) : Promise.resolve(null),
+          parsedDeps.length > 0 ? queryOsv(parsedDeps) : Promise.resolve(null),
+          parsedDeps.length > 0
+            ? fetchKev().catch((): CisaKevCatalogResult => ({
+                ok: false,
+                cveIds: new Set(),
+                unavailableReason: 'CISA KEV fetch threw unexpectedly'
+              }))
+            : Promise.resolve(null)
+        ]);
+
+        if (auditRes) {
           const trimmedStdout = auditRes.stdout.trim();
           let parsed: NpmAuditJsonReport | undefined;
 
@@ -535,17 +551,7 @@ export function createDependenciesAuditor(deps?: {
           }
         }
 
-        const parsedDeps = parseRepoDependencies(ctx.files);
-        if (parsedDeps.length > 0) {
-          checksEvaluated++;
-          const [osvRes, kevRes] = await Promise.all([
-            queryOsv(parsedDeps),
-            fetchKev().catch((): CisaKevCatalogResult => ({
-              ok: false,
-              cveIds: new Set(),
-              unavailableReason: 'CISA KEV fetch threw unexpectedly'
-            }))
-          ]);
+        if (parsedDeps.length > 0 && osvRes && kevRes) {
           if (osvRes.ok) {
             const escalated = kevRes.ok
               ? applyCisaKevEscalation(osvRes.advisories, kevRes.cveIds).advisories

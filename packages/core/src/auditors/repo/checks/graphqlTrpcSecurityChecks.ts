@@ -6,6 +6,7 @@ import {
   getStrippedCode
 } from '../lexingHelpers.js';
 import { isProdWeldInternalCheckModule } from '../mergedAuditorHelper.js';
+import { getProductionFiles } from '../../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'graphql-trpc-security';
 const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
@@ -152,7 +153,7 @@ export const graphqlTrpcSecurityChecks: ProdWeldRepoAuditor = {
     let checksEvaluated = 0;
 
     const arcV2 = ctx.appContext as Partial<ArcContextGraphV2> | undefined;
-    const dbSchema = arcV2?.dbSchema ?? extractDbSchemaGraph(ctx.files);
+    const dbSchema = arcV2?.dbSchema ?? extractDbSchemaGraph(getProductionFiles(ctx));
     const tenantKeyedTables = new Map<string, DbTableSchema>();
     for (const tbl of Object.values(dbSchema.tables)) {
       if (tbl.columns.some((c) => c.isTenantKey)) {
@@ -201,7 +202,7 @@ export const graphqlTrpcSecurityChecks: ProdWeldRepoAuditor = {
       }
     };
 
-    for (const file of ctx.files) {
+    for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replace(/\\/g, '/');
       if (SKIP_PATH_RE.test(normPath)) continue;
       if (!CODE_EXT_RE.test(normPath)) continue;

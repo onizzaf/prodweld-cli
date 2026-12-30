@@ -3,18 +3,26 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isAstCacheActive, runWithAstCache } from '../analysis/astHelper.js';
 import { extractDbSchemaGraph } from '../analysis/schemaExtractor.js';
+import {
+  expandTaintSummariesForChangedFiles,
+  extractTaintSummaries
+} from '../analysis/taintSummaryExtractor.js';
 import { computeEngineFingerprint } from '../calibration/calibrationCache.js';
 import {
   buildAppContextGraphV2
 } from '../runner/appContextGraph.js';
-import { normalizeRepoRootKey } from '../runner/posixPathUtils.js';
+import { isNonProductionPath, normalizeRepoRootKey } from '../runner/posixPathUtils.js';
 import { collectRepoFiles, DEFAULT_IGNORE_DIRS } from '../runner/runAudit.js';
 import type {
+  AgenticCapabilityGraph,
   AppContextGraph,
   AppContextRouteV2,
   ArcContextGraphV2,
-  RepoFileEntry
+  FileTaintSummary,
+  RepoFileEntry,
+  RscBoundaryGraph
 } from '../types.js';
 
 export interface FileStatFingerprint {
@@ -25,6 +33,7 @@ export interface FileStatFingerprint {
 interface PersistedWarmContextV2 {
   schemaVersion: 'prodweld-guard-cache/v2';
   repoRoot: string;
+  ignoreKey: string;
   engineFingerprint: string;
   invariantsDigest?: string;
   updatedAt: number;
@@ -33,9 +42,12 @@ interface PersistedWarmContextV2 {
 }
 
 interface MemoryWarmEntry {
+  ignoreKey: string;
   engineFingerprint: string;
   invariantsDigest?: string;
   updatedAt: number;
+  files: RepoFileEntry[];
+  productionFiles: RepoFileEntry[];
   fileStats: Record<string, FileStatFingerprint>;
   appContext: ArcContextGraphV2;
   reverseImports: Map<string, string[]>;
@@ -44,7 +56,7 @@ interface MemoryWarmEntry {
 export interface WarmContextOptions {
   ignoreDirs?: readonly string[];
   ignoreFiles?: readonly string[];
-  /** Explicit changed file hints (relative or absolute) for fast incremental refresh. */
+  /** Explicit changed file hints (relative or absolute) for fast sub-10ms incremental refresh. */
   hintFiles?: readonly string[];
   forceRefresh?: boolean;
   cacheDir?: string;
@@ -56,6 +68,7 @@ export interface WarmContextResult {
   cacheHit: 'memory' | 'disk' | 'cold';
   cacheFilePath: string;
   files: RepoFileEntry[];
+  productionFiles: RepoFileEntry[];
   appContext: ArcContextGraphV2;
   reverseImports: Map<string, string[]>;
   changedFilesDetected: string[];
@@ -68,7 +81,39 @@ const WARM_CACHE_SCHEMA_VERSION = 'prodweld-guard-cache/v2' as const;
 const MEMORY_CACHE = new Map<string, MemoryWarmEntry>();
 const MAX_INCREMENTAL_MERGE_FILES = 12;
 const CONFIG_OR_GRAPH_TRIGGER_RE =
-  /(?:^|\/)(?:tsconfig(?:\.[^/]+)?\.json|jsconfig(?:\.[^/]+)?\.json|package\.json|svelte\.config\.[a-z]+|vite\.config\.[a-z]+|middleware\.[jt]sx?|proxy\.[jt]sx?|_middleware\.[jt]sx?|hooks\.server\.[jt]s|prodweld\.invariants\.json|schema\.prisma)$|\.(?:sql|prisma)$/i;
+  /(?:^|\/)(?:tsconfig(?:\.[^/]+)?\.json|jsconfig(?:\.[^/]+)?\.json|package\.json|svelte\.config\.[a-z]+|vite\.config\.[a-z]+|middleware\.[jt]sx?|proxy\.[jt]sx?|_middleware\.[jt]sx?|hooks\.server\.[jt]s|prodweld\.invariants\.json|schema\.prisma|schema\.[jt]sx?)$|\.(?:sql|prisma)$/i;
+const DRIZZLE_SCHEMA_CONTENT_RE = /\b(?:pgTable|sqliteTable|mysqlTable|pgSchema)\s*\(/;
+const INLINE_USE_SERVER_RE = /(['"])use server\1/;
+
+function touchesStructuralGraph(
+  prevContext: ArcContextGraphV2,
+  rel: string,
+  entry?: RepoFileEntry
+): boolean {
+  if (
+    prevContext.globalSecurity.configFiles.includes(rel) ||
+    CONFIG_OR_GRAPH_TRIGGER_RE.test(rel)
+  ) {
+    return true;
+  }
+  const tables = prevContext.dbSchema?.tables;
+  if (tables) {
+    for (const tbl of Object.values(tables)) {
+      if (tbl.filePath === rel) return true;
+    }
+  }
+  if (entry && /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i.test(rel)) {
+    const text = entry.readText();
+    if (DRIZZLE_SCHEMA_CONTENT_RE.test(text)) return true;
+    if (
+      (prevContext.rscBoundaries?.inlineServerActionCount ?? 0) > 0 &&
+      INLINE_USE_SERVER_RE.test(text)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 let cachedDefaultEngineFingerprint: string | undefined;
 
@@ -109,14 +154,108 @@ function toPosix(p: string): string {
   return p.split(path.sep).join('/');
 }
 
+const BINARY_EXTENSIONS = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.pdf', '.zip', '.tar', '.gz',
+  '.woff', '.woff2', '.ttf', '.eot', '.mp4', '.mp3', '.wav', '.wasm', '.exe', '.dll', '.node'
+]);
+
+let cachedDefaultIgnoreKey: string | undefined;
+
+function getDefaultIgnoreKey(): string {
+  if (!cachedDefaultIgnoreKey) {
+    cachedDefaultIgnoreKey = computeIgnoreCacheKey(DEFAULT_IGNORE_DIRS, []);
+  }
+  return cachedDefaultIgnoreKey;
+}
+
+function canonicalizeIgnoreList(items: readonly string[]): string[] {
+  const cleaned = new Set<string>();
+  for (const raw of items) {
+    const norm = toPosix(raw).trim().replace(/^\.\//, '').replace(/^\/+|\/+$/g, '');
+    if (norm) cleaned.add(norm);
+  }
+  return [...cleaned].sort();
+}
+
+export function computeIgnoreCacheKey(
+  ignoreDirs: readonly string[] = DEFAULT_IGNORE_DIRS,
+  ignoreFiles: readonly string[] = []
+): string {
+  const canonicalDirs = canonicalizeIgnoreList(ignoreDirs);
+  const canonicalFiles = canonicalizeIgnoreList(ignoreFiles);
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify({ dirs: canonicalDirs, files: canonicalFiles }))
+    .digest('hex')
+    .slice(0, 12);
+}
+
+function isIgnoredByConfig(
+  relPath: string,
+  ignoreDirs: readonly string[],
+  ignoreFiles: readonly string[]
+): boolean {
+  const norm = toPosix(relPath).replace(/^\.\//, '').replace(/^\/+|\/+$/g, '');
+  if (!norm) return true;
+  for (const f of ignoreFiles) {
+    if (toPosix(f).replace(/^\.\//, '').replace(/^\/+|\/+$/g, '') === norm) return true;
+  }
+  const segments = norm.split('/');
+  const dirSegments = segments.slice(0, -1);
+  for (const ig of ignoreDirs) {
+    const cleanIg = toPosix(ig).replace(/^\/+|\/+$/g, '');
+    if (!cleanIg) continue;
+    if (cleanIg.includes('/')) {
+      if (norm === cleanIg || norm.startsWith(`${cleanIg}/`)) return true;
+    } else if (dirSegments.includes(cleanIg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function createRepoFileEntry(relPath: string, absPath: string, sizeBytes: number): RepoFileEntry {
+  let cachedText: string | undefined;
+  return {
+    relPath,
+    absPath,
+    sizeBytes,
+    readText: () => {
+      if (cachedText !== undefined) return cachedText;
+      const ext = path.extname(relPath).toLowerCase();
+      if (BINARY_EXTENSIONS.has(ext) || sizeBytes > 2_000_000) {
+        cachedText = '';
+        return cachedText;
+      }
+      cachedText = fs.readFileSync(absPath, 'utf8');
+      return cachedText;
+    }
+  };
+}
+
+function withAstCacheSync<T>(fn: () => T): T {
+  return isAstCacheActive() ? fn() : runWithAstCache(fn);
+}
+
 export function getDefaultGuardCacheDir(): string {
   return path.join(os.tmpdir(), 'prodweld-guard-cache');
 }
 
-export function getGuardCacheFilePath(repoRoot: string, cacheDir?: string): string {
+export function getGuardCacheFilePath(
+  repoRoot: string,
+  cacheDir?: string,
+  ignoreDirs?: readonly string[],
+  ignoreFiles?: readonly string[]
+): string {
   const normalized = normalizeRepoRootKey(path.resolve(repoRoot));
-  const hash = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 16);
-  return path.join(cacheDir ?? getDefaultGuardCacheDir(), `${hash}.json`);
+  const rootHash = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 16);
+  const ignoreKey =
+    ignoreDirs !== undefined || ignoreFiles !== undefined
+      ? computeIgnoreCacheKey(ignoreDirs ?? DEFAULT_IGNORE_DIRS, ignoreFiles ?? [])
+      : getDefaultIgnoreKey();
+  const fileName =
+    ignoreKey === getDefaultIgnoreKey() ? `${rootHash}.json` : `${rootHash}-${ignoreKey}.json`;
+  return path.join(cacheDir ?? getDefaultGuardCacheDir(), fileName);
 }
 
 function buildReverseImportsMap(appContext: AppContextGraph): Map<string, string[]> {
@@ -146,7 +285,7 @@ function statRepoFiles(files: readonly RepoFileEntry[]): Record<string, FileStat
     try {
       const st = fs.statSync(f.absPath);
       stats[f.relPath] = {
-        mtimeMs: Math.round(st.mtimeMs),
+        mtimeMs: st.mtimeMs,
         sizeBytes: st.size
       };
     } catch {
@@ -299,7 +438,58 @@ function mergeIncrementalAppContext(
 
   const nextDbLayers = [...new Set([...base.dbLayers, ...patch.dbLayers])].sort();
 
-  return {
+  const nextAgenticSurface: AgenticCapabilityGraph | undefined =
+    base.agenticSurface || patch.agenticSurface
+      ? {
+          untrustedInputs: [
+            ...(base.agenticSurface?.untrustedInputs ?? []).filter((x) => !invalidated.has(x.filePath)),
+            ...(patch.agenticSurface?.untrustedInputs ?? [])
+          ],
+          llmCalls: [
+            ...(base.agenticSurface?.llmCalls ?? []).filter((x) => !invalidated.has(x.filePath)),
+            ...(patch.agenticSurface?.llmCalls ?? [])
+          ],
+          mcpTools: [
+            ...(base.agenticSurface?.mcpTools ?? []).filter((x) => !invalidated.has(x.filePath)),
+            ...(patch.agenticSurface?.mcpTools ?? [])
+          ]
+        }
+      : undefined;
+
+  const nextRscBoundaries: RscBoundaryGraph | undefined =
+    base.rscBoundaries || patch.rscBoundaries
+      ? {
+          useClientFiles: [
+            ...new Set([
+              ...(base.rscBoundaries?.useClientFiles ?? []).filter((f) => !invalidated.has(f)),
+              ...(patch.rscBoundaries?.useClientFiles ?? [])
+            ])
+          ].sort(),
+          useServerFiles: [
+            ...new Set([
+              ...(base.rscBoundaries?.useServerFiles ?? []).filter((f) => !invalidated.has(f)),
+              ...(patch.rscBoundaries?.useServerFiles ?? [])
+            ])
+          ].sort(),
+          serverToClientPropEdges: [
+            ...(base.rscBoundaries?.serverToClientPropEdges ?? []).filter(
+              (e) => !invalidated.has(e.serverFile)
+            ),
+            ...(patch.rscBoundaries?.serverToClientPropEdges ?? [])
+          ],
+          inlineServerActionCount:
+            (base.rscBoundaries?.inlineServerActionCount ?? 0) +
+            (patch.rscBoundaries?.inlineServerActionCount ?? 0)
+        }
+      : undefined;
+
+  const nextBarrelExports: ArcContextGraphV2['barrelExports'] = { ...base.barrelExports };
+  for (const rel of invalidated) delete nextBarrelExports[rel];
+  for (const [k, v] of Object.entries(patch.barrelExports)) {
+    if (changedSet.has(k)) nextBarrelExports[k] = v;
+  }
+
+  const mergedBase: ArcContextGraphV2 = {
     schemaVersion: '2.0.0',
     authGuards: nextAuthGuards,
     globalSecurity: {
@@ -328,7 +518,7 @@ function mergeIncrementalAppContext(
     exportedSanitizers: nextSanitizers,
     aliasRules: base.aliasRules,
     symbolEdges: nextSymbolEdges,
-    barrelExports: { ...base.barrelExports, ...patch.barrelExports },
+    barrelExports: nextBarrelExports,
     middlewareMounts: base.middlewareMounts,
     matcherBypassHints: base.matcherBypassHints,
     securityTheaterStubs: nextStubs,
@@ -336,15 +526,38 @@ function mergeIncrementalAppContext(
     envBindings: nextEnvBindings,
     ...(base.dbSchema ? { dbSchema: base.dbSchema } : {}),
     dbTableRefs: nextDbTableRefs,
+    ...(nextRscBoundaries ? { rscBoundaries: nextRscBoundaries } : {}),
+    ...(nextAgenticSurface ? { agenticSurface: nextAgenticSurface } : {}),
     externalOrMcpRefs: nextExternalRefs,
     pythonFastApiDetected: base.pythonFastApiDetected || patch.pythonFastApiDetected,
     ...(base.truncationFlags ? { truncationFlags: base.truncationFlags } : {})
   };
+
+  // Incrementally maintain taintSummaries for changed/removed files AND lazily expand up to 3 hops
+  // along any newly introduced outgoing call edges so previously unparsed helpers stay in parity.
+  const nextTaintSummaries: Record<string, FileTaintSummary> = {
+    ...(base.taintSummaries ?? {})
+  };
+  for (const rel of invalidated) {
+    delete nextTaintSummaries[rel];
+  }
+  expandTaintSummariesForChangedFiles(
+    allFiles,
+    mergedBase,
+    nextTaintSummaries,
+    changedEntries.map((e) => e.relPath)
+  );
+  if (Object.keys(nextTaintSummaries).length > 0) {
+    mergedBase.taintSummaries = nextTaintSummaries;
+  }
+
+  return mergedBase;
 }
 
 function readDiskCache(
   cacheFilePath: string,
   repoRoot: string,
+  ignoreKey: string,
   engineFingerprint: string,
   invariantsDigest?: string
 ): PersistedWarmContextV2 | null {
@@ -357,6 +570,7 @@ function readDiskCache(
       parsed.schemaVersion !== WARM_CACHE_SCHEMA_VERSION ||
       typeof parsed.repoRoot !== 'string' ||
       normalizeRepoRootKey(parsed.repoRoot) !== normalizeRepoRootKey(repoRoot) ||
+      parsed.ignoreKey !== ignoreKey ||
       parsed.engineFingerprint !== engineFingerprint ||
       (parsed.invariantsDigest ?? '') !== (invariantsDigest ?? '') ||
       !parsed.appContext ||
@@ -382,12 +596,34 @@ function writeDiskCache(cacheFilePath: string, data: PersistedWarmContextV2): vo
   }
 }
 
+function buildColdAppContext(files: readonly RepoFileEntry[]): ArcContextGraphV2 {
+  return withAstCacheSync(() => {
+    const dbSchema = extractDbSchemaGraph(files);
+    const appContext = buildAppContextGraphV2(files, { dbSchema });
+    const taintSummaries = extractTaintSummaries(files, appContext);
+    if (Object.keys(taintSummaries).length > 0) {
+      appContext.taintSummaries = taintSummaries;
+    }
+    return appContext;
+  });
+}
+
+function normalizeHintRelPath(absRoot: string, rawHint: string): string | null {
+  const trimmed = rawHint.trim();
+  if (!trimmed) return null;
+  const abs = path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(absRoot, trimmed);
+  const rel = path.relative(absRoot, abs);
+  if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+  return toPosix(rel).replace(/^\.\//, '');
+}
+
 /**
- * Dual-layer warm context cache v2 for WeldMCP Pre-Ship Guard:
- * - Bumps schemaVersion to 'prodweld-guard-cache/v2'
+ * Dual-layer warm context cache v2 for WeldMCP Pre-Ship Guard, CLI, and runAudit:
+ * - Isolates memory + disk cache keys by canonical (repoRoot, ignoreDirs, ignoreFiles)
  * - Validates engineFingerprint (calibrationCache) + invariantsDigest + POSIX root key
- * - Layer 1: In-memory Map for persistent WeldMCP stdio sessions (<300ms)
- * - Layer 2: Ephemeral disk cache in os.tmpdir()/prodweld-guard-cache/<repoHash>.json
+ * - Preserves dbSchema, agenticSurface, rscBoundaries, taintSummaries, and productionFiles
+ * - Fast hintFiles path avoids full-repo directory walks/stats for sub-10ms warm refreshes
+ * - Runs cold & incremental AST builds inside runWithAstCache
  */
 export function loadOrRefreshWarmContext(
   repoRoot: string,
@@ -395,14 +631,172 @@ export function loadOrRefreshWarmContext(
 ): WarmContextResult {
   const start = Date.now();
   const absRoot = path.resolve(repoRoot);
-  const key = normalizeRepoRootKey(absRoot);
-  const cacheFilePath = getGuardCacheFilePath(absRoot, opts.cacheDir);
   const ignoreDirs = opts.ignoreDirs ?? DEFAULT_IGNORE_DIRS;
   const ignoreFiles = opts.ignoreFiles ?? [];
+  const ignoreKey = computeIgnoreCacheKey(ignoreDirs, ignoreFiles);
+  const rootKey = normalizeRepoRootKey(absRoot);
+  const memKey = `${rootKey}::${ignoreKey}`;
+  const cacheFilePath = getGuardCacheFilePath(absRoot, opts.cacheDir, ignoreDirs, ignoreFiles);
   const engineFingerprint = opts.engineFingerprint ?? getDefaultEngineFingerprint();
   const invariantsDigest = computeInvariantsDigest(absRoot);
 
+  // Ultra-fast <10ms hintFiles memory path: stat ONLY the hinted files without walking the whole repo!
+  if (!opts.forceRefresh && opts.hintFiles && opts.hintFiles.length > 0) {
+    const mem = MEMORY_CACHE.get(memKey);
+    if (
+      mem &&
+      mem.ignoreKey === ignoreKey &&
+      mem.engineFingerprint === engineFingerprint &&
+      (mem.invariantsDigest ?? '') === (invariantsDigest ?? '')
+    ) {
+      const hintRels: string[] = [];
+      for (const raw of opts.hintFiles) {
+        const rel = normalizeHintRelPath(absRoot, raw);
+        if (!rel || isIgnoredByConfig(rel, ignoreDirs, ignoreFiles)) continue;
+        if (!hintRels.includes(rel)) hintRels.push(rel);
+      }
+
+      if (hintRels.length === 0) {
+        return {
+          cacheHit: 'memory',
+          cacheFilePath,
+          files: mem.files,
+          productionFiles: mem.productionFiles,
+          appContext: mem.appContext,
+          reverseImports: mem.reverseImports,
+          changedFilesDetected: [],
+          engineFingerprint,
+          ...(invariantsDigest ? { invariantsDigest } : {}),
+          durationMs: Date.now() - start
+        };
+      }
+
+      if (hintRels.length <= MAX_INCREMENTAL_MERGE_FILES) {
+        const changedEntries: RepoFileEntry[] = [];
+        const changedRels: string[] = [];
+        const removedRels: string[] = [];
+        let nextStats: Record<string, FileStatFingerprint> | null = null;
+        let touchesConfigOrGraph = false;
+
+        for (const rel of hintRels) {
+          const absPath = path.join(absRoot, rel);
+          const prevSt = mem.fileStats[rel];
+          let st: fs.Stats | null = null;
+          try {
+            st = fs.statSync(absPath);
+            if (!st.isFile()) st = null;
+          } catch {
+            st = null;
+          }
+
+          if (!st) {
+            if (prevSt) {
+              removedRels.push(rel);
+              if (!nextStats) nextStats = { ...mem.fileStats };
+              delete nextStats[rel];
+              if (touchesStructuralGraph(mem.appContext, rel)) {
+                touchesConfigOrGraph = true;
+              }
+            }
+          } else {
+            const mtimeMs = st.mtimeMs;
+            const sizeBytes = st.size;
+            if (!prevSt || prevSt.mtimeMs !== mtimeMs || prevSt.sizeBytes !== sizeBytes) {
+              changedRels.push(rel);
+              const entry = createRepoFileEntry(rel, absPath, sizeBytes);
+              changedEntries.push(entry);
+              if (!nextStats) nextStats = { ...mem.fileStats };
+              nextStats[rel] = { mtimeMs, sizeBytes };
+              if (touchesStructuralGraph(mem.appContext, rel, entry)) {
+                touchesConfigOrGraph = true;
+              }
+            }
+          }
+        }
+
+        if (!touchesConfigOrGraph) {
+          if (changedRels.length === 0 && removedRels.length === 0) {
+            return {
+              cacheHit: 'memory',
+              cacheFilePath,
+              files: mem.files,
+              productionFiles: mem.productionFiles,
+              appContext: mem.appContext,
+              reverseImports: mem.reverseImports,
+              changedFilesDetected: [],
+              engineFingerprint,
+              ...(invariantsDigest ? { invariantsDigest } : {}),
+              durationMs: Date.now() - start
+            };
+          }
+
+          const removedSet = new Set(removedRels);
+          const changedMap = new Map(changedEntries.map((e) => [e.relPath, e]));
+          const nextFiles: RepoFileEntry[] = [];
+          const seenRel = new Set<string>();
+          for (const existing of mem.files) {
+            if (removedSet.has(existing.relPath)) continue;
+            const replacement = changedMap.get(existing.relPath);
+            nextFiles.push(replacement ?? existing);
+            seenRel.add(existing.relPath);
+          }
+          for (const added of changedEntries) {
+            if (!seenRel.has(added.relPath)) {
+              nextFiles.push(added);
+            }
+          }
+          nextFiles.sort((a, b) => a.relPath.localeCompare(b.relPath));
+          const nextProductionFiles = nextFiles.filter((f) => !isNonProductionPath(f.relPath, absRoot));
+
+          const nextAppContext = withAstCacheSync(() =>
+            mergeIncrementalAppContext(mem.appContext, nextFiles, changedEntries, removedRels)
+          );
+          const nextReverseImports = buildReverseImportsMap(nextAppContext);
+          const now = Date.now();
+          const finalStats = nextStats ?? mem.fileStats;
+
+          MEMORY_CACHE.set(memKey, {
+            ignoreKey,
+            engineFingerprint,
+            invariantsDigest,
+            updatedAt: now,
+            files: nextFiles,
+            productionFiles: nextProductionFiles,
+            fileStats: finalStats,
+            appContext: nextAppContext,
+            reverseImports: nextReverseImports
+          });
+
+          writeDiskCache(cacheFilePath, {
+            schemaVersion: WARM_CACHE_SCHEMA_VERSION,
+            repoRoot: absRoot,
+            ignoreKey,
+            engineFingerprint,
+            ...(invariantsDigest ? { invariantsDigest } : {}),
+            updatedAt: now,
+            fileStats: finalStats,
+            appContext: nextAppContext
+          });
+
+          return {
+            cacheHit: 'memory',
+            cacheFilePath,
+            files: nextFiles,
+            productionFiles: nextProductionFiles,
+            appContext: nextAppContext,
+            reverseImports: nextReverseImports,
+            changedFilesDetected: changedRels,
+            engineFingerprint,
+            ...(invariantsDigest ? { invariantsDigest } : {}),
+            durationMs: Date.now() - start
+          };
+        }
+      }
+    }
+  }
+
   const files = collectRepoFiles(absRoot, ignoreDirs, ignoreFiles);
+  const productionFiles = files.filter((f) => !isNonProductionPath(f.relPath, absRoot));
   const currStats = statRepoFiles(files);
   const filesByRel = new Map<string, RepoFileEntry>(files.map((f) => [f.relPath, f]));
 
@@ -412,9 +806,10 @@ export function loadOrRefreshWarmContext(
   let prevReverse: Map<string, string[]> | undefined;
 
   if (!opts.forceRefresh) {
-    const mem = MEMORY_CACHE.get(key);
+    const mem = MEMORY_CACHE.get(memKey);
     if (
       mem &&
+      mem.ignoreKey === ignoreKey &&
       mem.engineFingerprint === engineFingerprint &&
       (mem.invariantsDigest ?? '') === (invariantsDigest ?? '')
     ) {
@@ -423,7 +818,7 @@ export function loadOrRefreshWarmContext(
       prevContext = mem.appContext;
       prevReverse = mem.reverseImports;
     } else {
-      const disk = readDiskCache(cacheFilePath, absRoot, engineFingerprint, invariantsDigest);
+      const disk = readDiskCache(cacheFilePath, absRoot, ignoreKey, engineFingerprint, invariantsDigest);
       if (disk) {
         source = 'disk';
         prevStats = disk.fileStats;
@@ -440,8 +835,8 @@ export function loadOrRefreshWarmContext(
     const { changed, removed } = diffFileStats(prevStats, currStats);
     changedFilesDetected = changed;
     const touchesConfigOrGraph =
-      changed.some((rel) => prevContext.globalSecurity.configFiles.includes(rel) || CONFIG_OR_GRAPH_TRIGGER_RE.test(rel)) ||
-      removed.some((rel) => prevContext.globalSecurity.configFiles.includes(rel) || CONFIG_OR_GRAPH_TRIGGER_RE.test(rel));
+      changed.some((rel) => touchesStructuralGraph(prevContext, rel, filesByRel.get(rel))) ||
+      removed.some((rel) => touchesStructuralGraph(prevContext, rel));
 
     if (changed.length === 0 && removed.length === 0) {
       appContext = prevContext;
@@ -453,26 +848,29 @@ export function loadOrRefreshWarmContext(
       const changedEntries = changed
         .map((rel) => filesByRel.get(rel))
         .filter((e): e is RepoFileEntry => Boolean(e));
-      appContext = mergeIncrementalAppContext(prevContext, files, changedEntries, removed);
+      appContext = withAstCacheSync(() =>
+        mergeIncrementalAppContext(prevContext, files, changedEntries, removed)
+      );
       reverseImports = buildReverseImportsMap(appContext);
     } else {
       source = 'cold';
-      const dbSchema = extractDbSchemaGraph(files);
-      appContext = buildAppContextGraphV2(files, { dbSchema });
+      appContext = buildColdAppContext(files);
       reverseImports = buildReverseImportsMap(appContext);
     }
   } else {
     source = 'cold';
-    const dbSchema = extractDbSchemaGraph(files);
-    appContext = buildAppContextGraphV2(files, { dbSchema });
+    appContext = buildColdAppContext(files);
     reverseImports = buildReverseImportsMap(appContext);
   }
 
   const now = Date.now();
-  MEMORY_CACHE.set(key, {
+  MEMORY_CACHE.set(memKey, {
+    ignoreKey,
     engineFingerprint,
     invariantsDigest,
     updatedAt: now,
+    files,
+    productionFiles,
     fileStats: currStats,
     appContext,
     reverseImports
@@ -482,6 +880,7 @@ export function loadOrRefreshWarmContext(
     writeDiskCache(cacheFilePath, {
       schemaVersion: WARM_CACHE_SCHEMA_VERSION,
       repoRoot: absRoot,
+      ignoreKey,
       engineFingerprint,
       ...(invariantsDigest ? { invariantsDigest } : {}),
       updatedAt: now,
@@ -494,6 +893,7 @@ export function loadOrRefreshWarmContext(
     cacheHit: source,
     cacheFilePath,
     files,
+    productionFiles,
     appContext,
     reverseImports,
     changedFilesDetected,
@@ -506,10 +906,23 @@ export function loadOrRefreshWarmContext(
 export function clearWarmContextCache(repoRoot?: string, cacheDir?: string): void {
   if (repoRoot) {
     const absRoot = path.resolve(repoRoot);
-    MEMORY_CACHE.delete(normalizeRepoRootKey(absRoot));
-    const cacheFile = getGuardCacheFilePath(absRoot, cacheDir);
+    const rootKey = normalizeRepoRootKey(absRoot);
+    const prefix = `${rootKey}::`;
+    for (const k of [...MEMORY_CACHE.keys()]) {
+      if (k === rootKey || k.startsWith(prefix)) {
+        MEMORY_CACHE.delete(k);
+      }
+    }
+    const rootHash = crypto.createHash('sha256').update(rootKey).digest('hex').slice(0, 16);
+    const dir = cacheDir ?? getDefaultGuardCacheDir();
     try {
-      if (fs.existsSync(cacheFile)) fs.unlinkSync(cacheFile);
+      if (fs.existsSync(dir)) {
+        for (const entry of fs.readdirSync(dir)) {
+          if (entry === `${rootHash}.json` || (entry.startsWith(`${rootHash}-`) && entry.endsWith('.json'))) {
+            fs.unlinkSync(path.join(dir, entry));
+          }
+        }
+      }
     } catch {
       // ignore cleanup failures
     }

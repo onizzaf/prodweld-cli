@@ -3,11 +3,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { extractDbSchemaGraph } from '../analysis/schemaExtractor.js';
 import { runReproPatchLoop, type CandidateFileEdit } from '../loops/reproPatchLoop.js';
+import { loadOrRefreshWarmContext } from '../mcp/warmContextCache.js';
 import { diffReports } from '../report/diff.js';
-import { buildAppContextGraphV2 } from '../runner/appContextGraph.js';
-import { collectRepoFiles, DEFAULT_IGNORE_DIRS, runAudit } from '../runner/runAudit.js';
+import { DEFAULT_IGNORE_DIRS, runAudit } from '../runner/runAudit.js';
 import type { AuditDiffReport, AuditReport, VerificationGateStatus } from '../types.js';
 import {
   planDeterministicCodemods,
@@ -319,7 +318,8 @@ export async function runVerifiedAutoFixWithChainZeroGate(
       outDir: outBefore
     });
 
-    const files = collectRepoFiles(repoRoot, ignoreDirs, ignoreFiles);
+    const warm = loadOrRefreshWarmContext(repoRoot, { ignoreDirs, ignoreFiles });
+    const files = warm.files;
     const shouldPlanCodemods = opts.codemodIds !== undefined || opts.recipeIds === undefined;
     const proposals = shouldPlanCodemods
       ? planDeterministicCodemods({
@@ -334,8 +334,7 @@ export async function runVerifiedAutoFixWithChainZeroGate(
     let recipeResults: RecipePlanResult[] = [];
     const recipeEdits: RecipeFileEdit[] = [];
     if (opts.recipeIds && opts.recipeIds.length > 0) {
-      const dbSchema = extractDbSchemaGraph(files);
-      const appContext = buildAppContextGraphV2(files, { dbSchema });
+      const appContext = warm.appContext;
       recipeResults = await planMultiFileRecipes({
         repoRoot,
         files,
