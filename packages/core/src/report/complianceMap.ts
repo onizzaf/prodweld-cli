@@ -161,6 +161,7 @@ export const COMPLIANCE_MAP: Record<string, ComplianceControl> = {
   'weak-password-hashing': { owasp: 'A02:2021 Cryptographic Failures', soc2: 'CC6.1 Logical Access', gdpr: 'Art. 32 Security of Processing' },
   'client-token-localstorage': { owasp: 'A07:2021 Auth Failures', soc2: 'CC6.1 Logical Access', gdpr: 'Art. 32 Security of Processing' },
   'non-constant-time-secret-compare': { owasp: 'A02:2021 Cryptographic Failures', soc2: 'CC6.6 Boundary Protection' },
+  'fail-open-missing-secret-default': { owasp: 'A07:2021 Auth Failures', soc2: 'CC6.1 Logical Access', gdpr: 'Art. 32 Security of Processing' },
 
   // stripe-auth billing depth (Pack B)
   'client-controlled-price-amount': { owasp: 'A04:2021 Insecure Design', soc2: 'CC6.6 Boundary Protection', pci: 'PCI Req 6.2 Payment Integrity', pciScope: 'all' },
@@ -245,6 +246,10 @@ export const COMPLIANCE_MAP: Record<string, ComplianceControl> = {
   'rate-limiter-quadratic-eviction-dos': { owasp: 'A04:2021 Insecure Design', soc2: 'CC7.1 System Monitoring' },
   'virtual-keypad-separator-or-fallback-shadow': { wcag: 'WCAG 2.2 AA 2.1.1 Keyboard & Touch Input Contract', launch: 'Launch / Virtual Keypad Usability' },
   'incomplete-edge-header-canary-paths': { owasp: 'A05:2021 Security Misconfiguration', launch: 'Launch / Live Edge Header Monitoring' },
+  'canary-silent-subpath-strip': { owasp: 'A05:2021 Security Misconfiguration', soc2: 'CC7.1 System Monitoring', launch: 'Launch / Live Canary URL Integrity' },
+  'canary-frame-ancestors-wildcard-clickjacking': { owasp: 'A05:2021 Security Misconfiguration', soc2: 'CC6.6 Boundary Protection', launch: 'Launch / Clickjacking Protection' },
+  'canary-static-html-misses-dynamic-third-party': { owasp: 'A08:2021 Software and Data Integrity Failures', soc2: 'CC6.6 Boundary Protection', launch: 'Launch / Runtime Third-Party Integrity' },
+  'canary-antibot-interstitial-false-signal': { owasp: 'A05:2021 Security Misconfiguration', soc2: 'CC7.1 System Monitoring', launch: 'Launch / Live Canary Anti-Bot Classification' },
   'narrow-regex-parseint-static-audit': { soc2: 'CC8.1 Change Management' },
 
   // invariant-fuzzer (WeldChaos)
@@ -364,6 +369,8 @@ export const COMPLIANCE_MAP: Record<string, ComplianceControl> = {
   'unsafe-template-compiler-sink': { owasp: 'A03:2021 Injection', soc2: 'CC6.6 Boundary Protection', gdpr: 'Art. 32 Security of Processing' },
   'untrusted-host-header-url': { owasp: 'A05:2021 Security Misconfiguration', soc2: 'CC6.6 Boundary Protection' },
   'dns-rebinding-unguarded-local-server': { owasp: 'A05:2021 Security Misconfiguration', soc2: 'CC6.6 Boundary Protection' },
+  'spoofable-ip-header-trust': { owasp: 'A01:2021 Broken Access Control', soc2: 'CC6.6 Boundary Protection' },
+  'unbounded-response-stream-and-callback-ordering': { owasp: 'A04:2021 Insecure Design', soc2: 'A1.2 Availability' },
 
   // Edge teaser / instant scan checks
   'edge-https-transport': { owasp: 'A02:2021 Cryptographic Failures', soc2: 'CC6.7 Transmission Security', pci: 'PCI Req 4.2.1 HTTPS Transport', pciScope: 'all' },
@@ -373,6 +380,8 @@ export const COMPLIANCE_MAP: Record<string, ComplianceControl> = {
   'edge-nosniff-and-referrer': { owasp: 'A05:2021 Security Misconfiguration', soc2: 'CC6.6 Boundary Protection' },
   'edge-coop-corp-isolation': { owasp: 'A05:2021 Security Misconfiguration', soc2: 'CC6.6 Boundary Protection' },
   'edge-security-headers': { owasp: 'A05:2021 Security Misconfiguration', soc2: 'CC6.6 Boundary Protection' },
+  'edge-client-bundle-secrets': { owasp: 'A02:2021 Cryptographic Failures', soc2: 'CC6.1 Logical Access', gdpr: 'Art. 32 Security of Processing', pci: 'PCI Req 3.5 Secret & Key Protection', pciScope: 'all' },
+  'edge-browser-ai-api-call': { owasp: 'A02:2021 Cryptographic Failures', soc2: 'CC6.1 Logical Access' },
   'edge-dotfile-exposure': { owasp: 'A05:2021 Security Misconfiguration', soc2: 'CC6.1 Logical Access', gdpr: 'Art. 32 Security of Processing' },
   'edge-legal-policy-links': { launch: 'Launch / Pre-Stripe & Legal Readiness' },
   'edge-robots-ai-crawlers': { launch: 'AI Crawler & GEO Readiness' },
@@ -432,7 +441,9 @@ export const COMPLIANCE_MAP: Record<string, ComplianceControl> = {
 
   // Wave J.2: Reality-Check Graduated Detectors (6 bug classes -> 274 total)
   'claim-vs-runtime-subprocessor-contradiction': { owasp: 'A05:2021 Security Misconfiguration', gdpr: 'Art. 13/14 Transparency & Subprocessor Disclosure', privacy: 'Privacy / Subprocessor Claim Honesty', launch: 'Launch / Privacy Claim Integrity' },
+  'live-security-claim-header-drift': { owasp: 'A05:2021 Security Misconfiguration', soc2: 'CC6.6 Boundary Protection', gdpr: 'Art. 13/14 Transparency & Cookie Honesty', privacy: 'Privacy / Security Claim Parity', launch: 'Launch / Security Claim Integrity' },
   'stealth-subprocessor-claim-contradiction': { owasp: 'A05:2021 Security Misconfiguration', gdpr: 'Art. 13/14 Transparency & Subprocessor Disclosure', privacy: 'Privacy / Subprocessor Claim Honesty', launch: 'Launch / Privacy Claim Integrity' },
+  'ui-stub-cta-or-fake-backend': { launch: 'Launch / Interactive CTA & Backend Integrity' },
   'mobile-workspace-fold-starvation': { wcag: 'WCAG 2.2 AA 1.4.10 Reflow', launch: 'Launch / Mobile Workspace Usability' },
   'mobile-desktop-interaction-hint': { wcag: 'WCAG 2.2 AA 2.5.1 Pointer Gestures', launch: 'Launch / Mobile Touch UX' },
   'locale-toggle-header-desync': { wcag: 'WCAG 2.2 AA 3.1.1 Language of Page', launch: 'Launch / Internationalization Parity' },

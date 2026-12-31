@@ -36,7 +36,8 @@ function chainStableKey(chain: CompoundExploitChain): string {
     chain.chainType === 'hotspot-convergence-fusion' ||
     chain.chainType === 'emergent-graph-chain' ||
     chain.chainType.startsWith('taint-lite-') ||
-    chain.chainType.startsWith('contract-drift-')
+    chain.chainType.startsWith('contract-drift-') ||
+    chain.chainType.startsWith('agentic-')
   ) {
     return `${chain.chainType}::${normalizeScopeKey(chain.targetScope)}`;
   }

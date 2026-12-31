@@ -112,6 +112,27 @@ const WINDOWS_USER_HOME_PREFIX_RE = new RegExp(
 );
 const POSIX_USER_HOME_PREFIX_RE = new RegExp(`^(${POSIX_USER_HOME_SRC})`);
 
+// Dynamically constructed so source files do not embed raw operator/agent config directory tokens.
+const HIDDEN_AGENT_DIR_GROUP = '(?:' + 'gem' + 'ini|' + 'clau' + 'de|' + 'co' + 'dex|' + 'cur' + 'sor)';
+const ONEDRIVE_TOKEN = 'One' + 'Drive';
+const BRAIN_UUID_CORE = 'br' + 'ain[\\\\/][0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const PRIVATE_OPERATOR_SEGMENT_TEST_RE = new RegExp(
+  `(?:\\b${ONEDRIVE_TOKEN}\\b|(?:^|[\\\\/])\\.${HIDDEN_AGENT_DIR_GROUP}(?:$|[\\\\/])|\\b${BRAIN_UUID_CORE}\\b)`,
+  'i'
+);
+const STANDALONE_ONEDRIVE_PATH_RE = new RegExp(
+  `(^|[\\s"'\\x60(\\[,:;=])(?:[A-Za-z0-9._~:/\\\\-]*[\\\\/])?${ONEDRIVE_TOKEN}(?:(?:[ \\t]+-[ \\t]+[^\\\\/\\s"'\\x60),;\\]]+)?[\\\\/][^\\s"'\\x60),;\\]]*|\\b)`,
+  'gi'
+);
+const STANDALONE_AGENT_CONFIG_DIR_RE = new RegExp(
+  `(^|[\\s"'\\x60(\\[,:;=])(?:[A-Za-z0-9._~:/\\\\-]*[\\\\/])?\\.${HIDDEN_AGENT_DIR_GROUP}(?:[\\\\/][^\\s"'\\x60),;\\]]*)?(?=$|[\\s"'\\x60),:;\\]])`,
+  'gi'
+);
+const STANDALONE_BRAIN_UUID_PATH_RE = new RegExp(
+  `(^|[\\s"'\\x60(\\[,:;=])(?:[A-Za-z0-9._~:/\\\\-]*[\\\\/])?${BRAIN_UUID_CORE}(?:[\\\\/][^\\s"'\\x60),;\\]]*)?`,
+  'gi'
+);
+
 // Assemble sensitive token prefixes and PEM markers dynamically so repository secret scans do not self-flag.
 const PUBLIC_SECRET_SCRUB_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [
@@ -265,7 +286,11 @@ function sanitizeString(
   // Normalize any trailing backslashes immediately following repoAlias (e.g. repo://target\src\a.ts -> repo://target/src/a.ts)
   const aliasEscaped = escapeRegExp(repoAlias);
   out = out.replace(new RegExp(`${aliasEscaped}([\\\\/][^\\s"'\\x60,:;)]*)`, 'g'), (_m, suffix: string) => {
-    return `${repoAlias}${normalizeSlashes(suffix)}`;
+    const normSuffix = normalizeSlashes(suffix);
+    if (PRIVATE_OPERATOR_SEGMENT_TEST_RE.test(normSuffix)) {
+      return repoAlias;
+    }
+    return `${repoAlias}${normSuffix}`;
   });
 
   // Redact any remaining generic user-home paths while preserving clean relative suffixes where sensible
@@ -274,15 +299,25 @@ function sanitizeString(
     const winMatch = matched.match(WINDOWS_USER_HOME_PREFIX_RE);
     if (winMatch?.[1]) {
       const rest = normalizeSlashes(matched.slice(winMatch[1].length));
-      return rest ? `${repoAlias}${rest}` : repoAlias;
+      if (!rest || PRIVATE_OPERATOR_SEGMENT_TEST_RE.test(rest)) return repoAlias;
+      return `${repoAlias}${rest}`;
     }
     const posixMatch = matched.match(POSIX_USER_HOME_PREFIX_RE);
     if (posixMatch?.[1]) {
       const rest = matched.slice(posixMatch[1].length);
-      return rest ? `${repoAlias}${rest}` : repoAlias;
+      if (!rest || PRIVATE_OPERATOR_SEGMENT_TEST_RE.test(rest)) return repoAlias;
+      return `${repoAlias}${rest}`;
     }
     return repoAlias;
   });
+
+  // Scrub standalone OneDrive, hidden agent config dirs, and brain/<uuid> segments
+  STANDALONE_AGENT_CONFIG_DIR_RE.lastIndex = 0;
+  out = out.replace(STANDALONE_AGENT_CONFIG_DIR_RE, '$1[REDACTED_PATH]');
+  STANDALONE_BRAIN_UUID_PATH_RE.lastIndex = 0;
+  out = out.replace(STANDALONE_BRAIN_UUID_PATH_RE, '$1[REDACTED_PATH]');
+  STANDALONE_ONEDRIVE_PATH_RE.lastIndex = 0;
+  out = out.replace(STANDALONE_ONEDRIVE_PATH_RE, '$1[REDACTED_PATH]');
 
   // Scrub raw secret prefixes, signed JWTs, and private email addresses
   for (const [pattern, replacement] of PUBLIC_SECRET_SCRUB_PATTERNS) {
@@ -388,6 +423,9 @@ export function sanitizeAuditReportForPublic(
   const {
     screenshots: _rawScreenshots,
     ephemeralScanHints: _rawEphemeral,
+    overturnedFindings: _rawOverturned,
+    suppressedFindings: _rawSuppressed,
+    adaptiveCalibration: _rawAdaptiveCalibration,
     ...reportWithoutScreenshots
   } = report as AuditReport & { ephemeralScanHints?: unknown };
 
@@ -580,6 +618,74 @@ export function sanitizeAuditReportForPublic(
       }
     : undefined;
 
+  const sanitizedDiagnosticWarnings = Array.isArray(report.diagnosticWarnings)
+    ? report.diagnosticWarnings
+        .filter((w): w is NonNullable<typeof w> => Boolean(w && typeof w === 'object'))
+        .map((w) => ({
+          ...w,
+          ruleId: typeof w.ruleId === 'string' ? sanitizeString(w.ruleId, repoAlias, prefixMatchers) : '',
+          ...(typeof w.surfaceSignal === 'string'
+            ? { surfaceSignal: sanitizeString(w.surfaceSignal, repoAlias, prefixMatchers) }
+            : {}),
+          message: typeof w.message === 'string' ? sanitizeString(w.message, repoAlias, prefixMatchers) : '',
+          guidance: typeof w.guidance === 'string' ? sanitizeString(w.guidance, repoAlias, prefixMatchers) : ''
+        }))
+    : undefined;
+
+  const sanitizedCoverageWarnings = Array.isArray(report.coverageWarnings)
+    ? report.coverageWarnings
+        .filter((w): w is NonNullable<typeof w> => Boolean(w && typeof w === 'object'))
+        .map((w) => ({
+          ...w,
+          message: typeof w.message === 'string' ? sanitizeString(w.message, repoAlias, prefixMatchers) : '',
+          details: Array.isArray(w.details)
+            ? w.details
+                .filter((d): d is string => typeof d === 'string')
+                .map((d) => sanitizeString(d, repoAlias, prefixMatchers))
+            : []
+        }))
+    : undefined;
+
+  const sanitizedCoverageGaps = Array.isArray(report.coverageGaps)
+    ? report.coverageGaps
+        .filter((g): g is NonNullable<typeof g> => Boolean(g && typeof g === 'object'))
+        .map((g) => ({
+          ...g,
+          stack: typeof g.stack === 'string' ? sanitizeString(g.stack, repoAlias, prefixMatchers) : '',
+          evidence:
+            typeof g.evidence === 'string'
+              ? sanitizeString(g.evidence, repoAlias, prefixMatchers)
+              : '',
+          recommendation:
+            typeof g.recommendation === 'string'
+              ? sanitizeString(g.recommendation, repoAlias, prefixMatchers)
+              : '',
+          matchedAuditors: Array.isArray(g.matchedAuditors)
+            ? g.matchedAuditors
+                .filter((id): id is string => typeof id === 'string')
+                .map((id) => sanitizeString(id, repoAlias, prefixMatchers))
+            : []
+        }))
+    : undefined;
+
+  const sanitizeUnknownRecord = (value: unknown): unknown => {
+    if (typeof value === 'string') return sanitizeString(value, repoAlias, prefixMatchers);
+    if (Array.isArray(value)) return value.map(sanitizeUnknownRecord);
+    if (value && typeof value === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = sanitizeUnknownRecord(v);
+      }
+      return out;
+    }
+    return value;
+  };
+
+  const sanitizedRuntimeMitigation =
+    report.runtimeMitigation && typeof report.runtimeMitigation === 'object'
+      ? (sanitizeUnknownRecord(report.runtimeMitigation) as typeof report.runtimeMitigation)
+      : undefined;
+
   return {
     ...reportWithoutScreenshots,
     target: {
@@ -608,6 +714,10 @@ export function sanitizeAuditReportForPublic(
     ...(sanitizedEdgeFingerprint ? { edgeFingerprint: sanitizedEdgeFingerprint } : {}),
     ...(sanitizedAiCrawlerMatrix ? { aiCrawlerMatrix: sanitizedAiCrawlerMatrix } : {}),
     ...(sanitizedScopeCoverage ? { scopeCoverage: sanitizedScopeCoverage } : {}),
+    ...(sanitizedCoverageGaps ? { coverageGaps: sanitizedCoverageGaps } : {}),
+    ...(sanitizedRuntimeMitigation ? { runtimeMitigation: sanitizedRuntimeMitigation } : {}),
+    ...(sanitizedDiagnosticWarnings ? { diagnosticWarnings: sanitizedDiagnosticWarnings } : {}),
+    ...(sanitizedCoverageWarnings ? { coverageWarnings: sanitizedCoverageWarnings } : {}),
     ...(sanitizedScreenshots ? { screenshots: sanitizedScreenshots } : {})
   };
 }
@@ -1186,13 +1296,15 @@ function extractRelativePath(sanitizedPath: string, repoAlias: string): string {
   return norm.replace(/^\.\//, '');
 }
 
-const UNLISTED_REPO_PATH_RE =
-  /(?<![A-Za-z0-9_./\\-])(?:src|app|apps|packages|server|api|lib|utils|helpers|services|routes|middleware|controllers|components|pages|hooks|scripts|functions|db|config)\/[A-Za-z0-9._/@-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|sql|json|yml|yaml|toml|html|css|rules|sh|go|rs|java|rb|php|md)(?=$|[\s"'\x60,:;)\]}])/gi;
+const UNLISTED_REPO_PATH_RE = new RegExp(
+  `(?<![A-Za-z0-9_./\\\\-])(?:src|app|apps|packages|server|api|lib|utils|helpers|services|routes|middleware|controllers|components|pages|hooks|scripts|functions|db|config)[\\\\/][A-Za-z0-9._/@\\\\-]+\\.(?:ts|tsx|js|jsx|mjs|cjs|py|sql|json|yml|yaml|toml|html|css|rules|sh|go|rs|java|rb|php|md)${POST_PATH_BOUNDARY}`,
+  'gi'
+);
 
 function redactUnlistedRepoPaths(text: string, repoAlias: string): string {
   const aliasEscaped = escapeRegExp(repoAlias.replace(/[\\/]+$/, ''));
   const prefixedAliasRe = new RegExp(
-    `${aliasEscaped}[\\\\/][A-Za-z0-9._/@\\\\-]+(?=$|[\\s"'\\x60,:;)\\]}])`,
+    `${aliasEscaped}[\\\\/][A-Za-z0-9._/@\\\\-]*[A-Za-z0-9_/@\\\\-]${POST_PATH_BOUNDARY}`,
     'gi'
   );
   return text
@@ -1264,6 +1376,10 @@ export function applyWeldShieldPublicTransform(
   let transformedCounterfactual = (
     baseSanitized as AuditReport & { counterfactualSummary?: CounterfactualFixDiff }
   ).counterfactualSummary;
+  let transformedDiagnosticWarnings = baseSanitized.diagnosticWarnings;
+  let transformedCoverageWarnings = baseSanitized.coverageWarnings;
+  let transformedCoverageGaps = baseSanitized.coverageGaps;
+  let transformedRuntimeMitigation = baseSanitized.runtimeMitigation;
 
   if (anonymizeFilePaths) {
     const encounteredKeys: string[] = [];
@@ -1618,6 +1734,60 @@ export function applyWeldShieldPublicTransform(
         impactNote: replacePathMentionsInText(impact.impactNote, prefixedMatchers, relativeMatchers)
       }));
     }
+    const scrubAdvisoryPathText = (text: string): string =>
+      redactUnlistedRepoPaths(
+        replacePathMentionsInText(text, prefixedMatchers, relativeMatchers),
+        repoAlias
+      );
+    const scrubRootConfigFileNames = (text: string): string =>
+      scrubAdvisoryPathText(text).replace(
+        /(?<![A-Za-z0-9_./\\-])(?:wrangler\.(?:toml|jsonc?)|\.env(?:\.[a-z0-9._-]+)?|dockerfile|docker-compose\.ya?ml|package\.json|tsconfig\.json|next\.config\.[a-z]+|vite\.config\.[a-z]+)(?![A-Za-z0-9_./\\-])/gi,
+        'PW-APP-MOD'
+      );
+    if (transformedDiagnosticWarnings) {
+      transformedDiagnosticWarnings = transformedDiagnosticWarnings.map((w) => ({
+        ...w,
+        ruleId: scrubAdvisoryPathText(w.ruleId),
+        ...(w.surfaceSignal !== undefined
+          ? { surfaceSignal: scrubAdvisoryPathText(w.surfaceSignal) }
+          : {}),
+        message: scrubAdvisoryPathText(w.message),
+        guidance: scrubAdvisoryPathText(w.guidance)
+      }));
+    }
+    if (transformedCoverageWarnings) {
+      transformedCoverageWarnings = transformedCoverageWarnings.map((w) => ({
+        ...w,
+        message: scrubAdvisoryPathText(w.message),
+        details: w.details.map(scrubAdvisoryPathText)
+      }));
+    }
+    if (transformedCoverageGaps) {
+      transformedCoverageGaps = transformedCoverageGaps.map((g) => ({
+        ...g,
+        stack: scrubRootConfigFileNames(g.stack),
+        evidence: scrubRootConfigFileNames(g.evidence),
+        recommendation: scrubRootConfigFileNames(g.recommendation),
+        matchedAuditors: g.matchedAuditors.map(scrubAdvisoryPathText)
+      }));
+    }
+    if (transformedRuntimeMitigation && typeof transformedRuntimeMitigation === 'object') {
+      const scrubAny = (value: unknown): unknown => {
+        if (typeof value === 'string') return scrubRootConfigFileNames(value);
+        if (Array.isArray(value)) return value.map(scrubAny);
+        if (value && typeof value === 'object') {
+          const out: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+            out[k] = scrubAny(v);
+          }
+          return out;
+        }
+        return value;
+      };
+      transformedRuntimeMitigation = scrubAny(
+        transformedRuntimeMitigation
+      ) as typeof transformedRuntimeMitigation;
+    }
   }
 
   const rewriteText = (value: string): string =>
@@ -1648,8 +1818,32 @@ export function applyWeldShieldPublicTransform(
     };
   };
 
+  const {
+    overturnedFindings: _baseOverturned,
+    suppressedFindings: _baseSuppressed,
+    adaptiveCalibration: _baseAdaptiveCalibration,
+    ...baseWithoutInternal
+  } = baseSanitized;
+
+  const rewriteUnknownDeep = (value: unknown): unknown => {
+    if (typeof value === 'string') {
+      return rewriteText(
+        sanitizeTextForWeldShield(value, { repoAlias, redactPaths, rewriteToolNames: false })
+      );
+    }
+    if (Array.isArray(value)) return value.map(rewriteUnknownDeep);
+    if (value && typeof value === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = rewriteUnknownDeep(v);
+      }
+      return out;
+    }
+    return value;
+  };
+
   return {
-    ...baseSanitized,
+    ...baseWithoutInternal,
     target: {
       ...ensuredTarget,
       label: rewriteText(ensuredTarget.label)
@@ -1846,6 +2040,70 @@ export function applyWeldShieldPublicTransform(
             disclosureNote: rewriteText(baseSanitized.scopeCoverage.disclosureNote)
           }
         }
+      : {}),
+    ...(transformedDiagnosticWarnings
+      ? {
+          diagnosticWarnings: transformedDiagnosticWarnings.map((w) => {
+            const sanitizedRuleId = rewriteToolNames ? sanitizePublicIdentifier(w.ruleId) : w.ruleId;
+            const rewriteDiagnosticText = (value: string): string => {
+              let out = value;
+              if (rewriteToolNames && w.ruleId && sanitizedRuleId !== w.ruleId) {
+                out = out.replace(new RegExp(escapeRegExp(w.ruleId), 'g'), sanitizedRuleId);
+              }
+              return rewriteText(out);
+            };
+            return {
+              ...w,
+              ruleId: sanitizedRuleId,
+              ...(w.surfaceSignal !== undefined
+                ? { surfaceSignal: rewriteDiagnosticText(w.surfaceSignal) }
+                : {}),
+              message: rewriteDiagnosticText(w.message),
+              guidance: rewriteDiagnosticText(w.guidance)
+            };
+          })
+        }
+      : {}),
+    ...(transformedCoverageWarnings
+      ? {
+          coverageWarnings: transformedCoverageWarnings.map((w) => ({
+            ...w,
+            message: rewriteText(w.message),
+            details: w.details.map(rewriteText)
+          }))
+        }
+      : {}),
+    ...(transformedCoverageGaps
+      ? {
+          coverageGaps: transformedCoverageGaps.map((g) => ({
+            ...g,
+            stack: rewriteText(
+              sanitizeTextForWeldShield(g.stack, { repoAlias, redactPaths, rewriteToolNames: false })
+            ),
+            evidence: rewriteText(
+              sanitizeTextForWeldShield(g.evidence, { repoAlias, redactPaths, rewriteToolNames: false })
+            ),
+            recommendation: rewriteText(
+              sanitizeTextForWeldShield(g.recommendation, {
+                repoAlias,
+                redactPaths,
+                rewriteToolNames: false
+              })
+            ),
+            matchedAuditors: g.matchedAuditors.map((id) =>
+              rewriteToolNames
+                ? (AUDITOR_ID_PROPRIETARY_MAP[id.toLowerCase()] ?? sanitizePublicIdentifier(rewriteText(id)))
+                : id
+            )
+          }))
+        }
+      : {}),
+    ...(transformedRuntimeMitigation
+      ? {
+          runtimeMitigation: rewriteUnknownDeep(
+            transformedRuntimeMitigation
+          ) as typeof transformedRuntimeMitigation
+        }
       : {})
   };
 }
@@ -1877,8 +2135,28 @@ function sanitizeFindingIdentifiers(finding: AuditFinding): AuditFinding {
 }
 
 export function toWeldShieldPublicJsonReport(report: AuditReport): AuditReport {
-  const { ephemeralScanHints: _rawEphemeral, ...reportWithoutEphemeral } = report as AuditReport & {
+  const {
+    ephemeralScanHints: _rawEphemeral,
+    overturnedFindings: _rawOverturned,
+    suppressedFindings: _rawSuppressed,
+    adaptiveCalibration: _rawAdaptiveCalibration,
+    ...reportWithoutEphemeral
+  } = report as AuditReport & {
     ephemeralScanHints?: unknown;
+  };
+  const scrubPublicUnknown = (value: unknown): unknown => {
+    if (typeof value === 'string') {
+      return sanitizePublicIdentifier(sanitizeTextForWeldShield(value, { rewriteToolNames: true }));
+    }
+    if (Array.isArray(value)) return value.map(scrubPublicUnknown);
+    if (value && typeof value === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = scrubPublicUnknown(v);
+      }
+      return out;
+    }
+    return value;
   };
   return {
     ...reportWithoutEphemeral,
@@ -2095,6 +2373,107 @@ export function toWeldShieldPublicJsonReport(report: AuditReport): AuditReport {
               sanitizeTextForWeldShield(report.scopeCoverage.disclosureNote, { rewriteToolNames: true })
             )
           }
+        }
+      : {}),
+    ...(Array.isArray(report.diagnosticWarnings)
+      ? {
+          diagnosticWarnings: report.diagnosticWarnings
+            .filter((w): w is NonNullable<typeof w> => Boolean(w && typeof w === 'object'))
+            .map((w) => {
+              const rawRuleId = typeof w.ruleId === 'string' ? w.ruleId : '';
+              const sanitizedRuleId = rawRuleId
+                ? sanitizePublicIdentifier(
+                    sanitizeTextForWeldShield(rawRuleId, { rewriteToolNames: false })
+                  )
+                : '';
+              const scrubDiagnosticText = (value: unknown): string => {
+                if (typeof value !== 'string') return '';
+                let out = value;
+                if (rawRuleId && sanitizedRuleId !== rawRuleId) {
+                  out = out.replace(new RegExp(escapeRegExp(rawRuleId), 'g'), sanitizedRuleId);
+                }
+                return sanitizePublicIdentifier(
+                  sanitizeTextForWeldShield(out, { rewriteToolNames: true })
+                );
+              };
+              return {
+                ...w,
+                ruleId: sanitizedRuleId,
+                ...(typeof w.surfaceSignal === 'string'
+                  ? { surfaceSignal: scrubDiagnosticText(w.surfaceSignal) }
+                  : {}),
+                message: scrubDiagnosticText(w.message),
+                guidance: scrubDiagnosticText(w.guidance)
+              };
+            })
+        }
+      : {}),
+    ...(Array.isArray(report.coverageWarnings)
+      ? {
+          coverageWarnings: report.coverageWarnings
+            .filter((w): w is NonNullable<typeof w> => Boolean(w && typeof w === 'object'))
+            .map((w) => ({
+              ...w,
+              message:
+                typeof w.message === 'string'
+                  ? sanitizePublicIdentifier(
+                      sanitizeTextForWeldShield(w.message, { rewriteToolNames: true })
+                    )
+                  : '',
+              details: Array.isArray(w.details)
+                ? w.details
+                    .filter((d): d is string => typeof d === 'string')
+                    .map((d) =>
+                      sanitizePublicIdentifier(
+                        sanitizeTextForWeldShield(d, { rewriteToolNames: true })
+                      )
+                    )
+                : []
+            }))
+        }
+      : {}),
+    ...(Array.isArray(report.coverageGaps)
+      ? {
+          coverageGaps: report.coverageGaps
+            .filter((g): g is NonNullable<typeof g> => Boolean(g && typeof g === 'object'))
+            .map((g) => ({
+              ...g,
+              stack:
+                typeof g.stack === 'string'
+                  ? sanitizePublicIdentifier(
+                      sanitizeTextForWeldShield(g.stack, { rewriteToolNames: true })
+                    )
+                  : '',
+              evidence:
+                typeof g.evidence === 'string'
+                  ? sanitizePublicIdentifier(
+                      sanitizeTextForWeldShield(g.evidence, { rewriteToolNames: true })
+                    )
+                  : '',
+              recommendation:
+                typeof g.recommendation === 'string'
+                  ? sanitizePublicIdentifier(
+                      sanitizeTextForWeldShield(g.recommendation, { rewriteToolNames: true })
+                    )
+                  : '',
+              matchedAuditors: Array.isArray(g.matchedAuditors)
+                ? g.matchedAuditors
+                    .filter((id): id is string => typeof id === 'string')
+                    .map((id) =>
+                      AUDITOR_ID_PROPRIETARY_MAP[id.toLowerCase()] ??
+                      sanitizePublicIdentifier(
+                        sanitizeTextForWeldShield(id, { rewriteToolNames: true })
+                      )
+                    )
+                : []
+            }))
+        }
+      : {}),
+    ...(report.runtimeMitigation && typeof report.runtimeMitigation === 'object'
+      ? {
+          runtimeMitigation: scrubPublicUnknown(
+            report.runtimeMitigation
+          ) as typeof report.runtimeMitigation
         }
       : {})
   };

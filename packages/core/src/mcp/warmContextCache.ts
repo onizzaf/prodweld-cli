@@ -282,6 +282,13 @@ function buildReverseImportsMap(appContext: AppContextGraph): Map<string, string
 function statRepoFiles(files: readonly RepoFileEntry[]): Record<string, FileStatFingerprint> {
   const stats: Record<string, FileStatFingerprint> = {};
   for (const f of files) {
+    if (typeof f.mtimeMs === 'number' && Number.isFinite(f.mtimeMs)) {
+      stats[f.relPath] = {
+        mtimeMs: f.mtimeMs,
+        sizeBytes: f.sizeBytes
+      };
+      continue;
+    }
     try {
       const st = fs.statSync(f.absPath);
       stats[f.relPath] = {

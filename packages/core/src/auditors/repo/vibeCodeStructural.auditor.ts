@@ -226,9 +226,13 @@ function findUnsafeHonoCors(text: string): { index: number; evidence: string } |
 const DRIZZLE_MUTATION_RE = /\bdb\.(?:delete|update)\s*\([^)]+\)/g;
 const BULLMQ_WORKER_RE = /\bnew\s+Worker\s*\(/g;
 const PUBLIC_CLAIM_FILE_RE =
-  /(?:^|\/)(?:index\.html|README\.md|(?:docs\/)?PRIVACY\.md|public\/[^/]+\.html|public\/llms\.txt)$|(?:^|\/)src\/.*(?:privacy|approval|about|trust).*\.(?:tsx?|jsx?|html|md|svelte|astro|vue)$/i;
+  /(?:^|\/)(?:index\.html|README\.md|(?:docs\/)?(?:PRIVACY|SUBPROCESSORS)[^/]*\.md|public\/(?:[^/]+\/)*[^/]+\.html|public\/llms\.txt)$|(?:^|\/)(?:src|app|pages)\/.*(?:privacy|subprocessor|approval|about|trust).*\.(?:tsx?|jsx?|html|md|svelte|astro|vue)$/i;
+const PRIVACY_SUBPROCESSOR_PAGE_RE =
+  /(?:^|\/)(?:(?:docs\/)?(?:PRIVACY|SUBPROCESSORS)[^/]*\.md|public\/(?:[^/]+\/)*(?:privacy|subprocessors|it[-_]?approval)[^/]*\.html|(?:src|app|pages)\/.*(?:privacy|subprocessor|it[-_]?approval).*\.(?:tsx?|jsx?|html|md|svelte|astro|vue))$/i;
+const PRIVACY_DISCLOSURE_SECTION_RE =
+  /\b(?:subprocessors?|third[- ]party\s+(?:service\s+providers?|processors?|services|integrations?)|service\s+providers?\s*(?:&amp;|&|and)\s*data\s+flows?|data\s+processors?)\b/i;
 const SERVER_OR_API_CODE_RE =
-  /(?:^|\/)(?:server|api|functions|app\/api|src\/app\/api|pages\/api|src\/pages\/api)\/.*\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
+  /(?:^|\/)(?:server|api|functions|workers|backend|app\/api|src\/app\/api|pages\/api|src\/pages\/api)\/.*\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
 const STRICT_ZERO_EXTERNAL_CLAIM_RE =
   /\b(?:(?:100%\s+client[- ]side|strictly\s+static|offline[- ]only|zero\s+third[- ]party(?:\s+(?:requests?|calls?|apis?|servers?|subprocessors?|network|services?|backends?|processing|sharing|data\s+(?:sharing|transfers?)|dependencies))?(?!\s+(?:analytics|tracking|trackers|ads|advertising|cookies|telemetry|audit\s+telemetry))|no\s+external\s+(?:requests?|network\s+calls?|apis?|servers?))\b|connect-src\s+'none'(?!\w))/i;
 
@@ -257,6 +261,66 @@ const EXTERNAL_SUBPROCESSOR_PROVIDERS: ReadonlyArray<{
     disclosureRe: /\b(?:anthropic|claude|api\.anthropic\.com)\b/i
   },
   {
+    id: 'stripe',
+    label: 'Stripe',
+    codeRe: /(?:from\s+['"]stripe(?:\/[^'"]*)?['"]|(?:require|import)\s*\(\s*['"]stripe(?:\/[^'"]*)?['"]\s*\)|api\.stripe\.com)/i,
+    disclosureRe: /\b(?:stripe|api\.stripe\.com)\b/i
+  },
+  {
+    id: 'sentry',
+    label: 'Sentry',
+    codeRe: /@sentry\/(?:node|nextjs|cloudflare|remix|sveltekit|astro)|ingest\.sentry\.io/i,
+    disclosureRe: /\bsentry\b/i
+  },
+  {
+    id: 'resend',
+    label: 'Resend',
+    codeRe: /(?:from\s+['"]resend(?:\/[^'"]*)?['"]|(?:require|import)\s*\(\s*['"]resend(?:\/[^'"]*)?['"]\s*\)|api\.resend\.com)/i,
+    disclosureRe: /\bresend\b/i
+  },
+  {
+    id: 'supabase',
+    label: 'Supabase',
+    codeRe: /@supabase\/(?:supabase-js|ssr)|\.supabase\.co\b/i,
+    disclosureRe: /\bsupabase\b/i
+  },
+  {
+    id: 'groq',
+    label: 'Groq',
+    codeRe: /(?:from\s+['"]groq-sdk(?:\/[^'"]*)?['"]|(?:require|import)\s*\(\s*['"]groq-sdk(?:\/[^'"]*)?['"]\s*\)|api\.groq\.com)/i,
+    disclosureRe: /\b(?:groq|api\.groq\.com)\b/i
+  },
+  {
+    id: 'mistral',
+    label: 'Mistral AI',
+    codeRe: /@mistralai\/|api\.mistral\.ai/i,
+    disclosureRe: /\b(?:mistral|api\.mistral\.ai)\b/i
+  },
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    codeRe: /api\.deepseek\.com/i,
+    disclosureRe: /\b(?:deepseek|api\.deepseek\.com)\b/i
+  },
+  {
+    id: 'cohere',
+    label: 'Cohere',
+    codeRe: /(?:from\s+['"]cohere-ai(?:\/[^'"]*)?['"]|api\.cohere\.(?:ai|com))/i,
+    disclosureRe: /\b(?:cohere|api\.cohere\.(?:ai|com))\b/i
+  },
+  {
+    id: 'together',
+    label: 'Together AI',
+    codeRe: /api\.together\.xyz/i,
+    disclosureRe: /\b(?:together\s*ai|api\.together\.xyz)\b/i
+  },
+  {
+    id: 'clerk',
+    label: 'Clerk',
+    codeRe: /@clerk\/(?:nextjs|backend|express|fastify|remix)/i,
+    disclosureRe: /\bclerk\b/i
+  },
+  {
     id: 'posthog',
     label: 'PostHog',
     codeRe: /(?:from\s+['"]posthog(?:-node|-js)?(?:\/[^'"]*)?['"]|(?:require|import)\s*\(\s*['"]posthog(?:-node|-js)?(?:\/[^'"]*)?['"]\s*\)|(?:app|us|eu)\.posthog\.com)/i,
@@ -267,8 +331,28 @@ const EXTERNAL_SUBPROCESSOR_PROVIDERS: ReadonlyArray<{
     label: 'Mixpanel',
     codeRe: /(?:from\s+['"]mixpanel(?:\/[^'"]*)?['"]|(?:require|import)\s*\(\s*['"]mixpanel(?:\/[^'"]*)?['"]\s*\)|api(?:-eu)?\.mixpanel\.com)/i,
     disclosureRe: /\bmixpanel\b/i
+  },
+  {
+    id: 'cloudflare-turnstile',
+    label: 'Cloudflare Turnstile',
+    codeRe: /challenges\.cloudflare\.com\/turnstile\/v0\/siteverify/i,
+    disclosureRe: /\b(?:cloudflare\s+turnstile|turnstile|challenges\.cloudflare\.com)\b/i
   }
 ];
+
+// Digest §3 net-new broad AI-app advisory checks (mapped onto existing bug classes for zero-conflict parity):
+// 1) print-portal-afterprint-lifecycle (P2 advisory)
+const WINDOW_PRINT_CALL_RE = /\bwindow\.print\s*\(\s*\)/;
+const AFTERPRINT_GUARD_RE = /\bafterprint\b|\bmatchMedia\s*\(\s*['"]print['"]\s*\)/i;
+const SHORT_PRINT_UNMOUNT_TIMEOUT_RE =
+  /\bsetTimeout\s*\(\s*(?:(?:\(\s*\)\s*=>|function\s*\(\s*\))\s*\{?[\s\S]{0,180}?(?:setPrint\w*\s*\(\s*(?:false|null)\s*\)|setShowPrint\w*\s*\(\s*false\s*\)|setIsPrinting\s*\(\s*false\s*\)|(?:close|cleanup|unmount|clear|hide)Print\w*\s*\(|unmount\s*\(\s*\)|\.(?:remove|removeChild)\s*\()[\s\S]{0,80}?|(?:cleanup|close|unmount|clear|hide|end|finish)(?:Print\w*)?|(?:printCleanup|onPrintDone|onAfterPrint))\s*,\s*(\d{1,4})\s*\)/;
+
+// 2) live-region-singleton-and-channel-isolation (shared single rAF canceling interleaved aria-live channels; P2 advisory)
+const LIVE_REGION_EXPLICIT_CONTEXT_RE =
+  /\baria-live\b|\bariaLive\b|\blive[-_]?region\b|\bsetAttribute\s*\(\s*['"]aria-live['"]/i;
+const LIVE_REGION_LOCAL_ANNOUNCEMENT_RE =
+  /\baria-live\b|\bariaLive\b|\blive[-_]?region\b|\bannounce\w*\b|\btextContent\b|\binnerText\b/i;
+const SHARED_RAF_CANCEL_RE = /\bcancelAnimationFrame\s*\(\s*([A-Za-z_$][\w$.]*)\s*\)/g;
 
 function stripProseCodeAndCommentsPreserveLines(raw: string, normPath: string): string {
   let out = raw;
@@ -1637,13 +1721,903 @@ function detectUncheckedClipboardCopy(
   return null;
 }
 
+const UI_STUB_SKIP_PATH_RE =
+  /(?:^|\/)(?:__mocks__|examples?|fixtures|stories|__storybook__|\.storybook)\/|\.(?:stories|test|spec)\.[^/]+$/i;
+const UI_STUB_JSX_EXT_RE = /\.(?:tsx|jsx|js)$/i;
+const UI_STUB_PRECHECK_RE = /<(?:button|form|a)\b/i;
+const UI_STUB_EVENT_PRECHECK_RE = /\bon(?:Click|Submit)\b/;
+const UI_STUB_POSITIVE_BOOL_SETTER_RE =
+  /^set(?:Is)?(?:Submitted|Saved|Success|Succeeded|Sent|Paid|Subscribed|Created|Updated|Completed|Confirmed|Booked|Purchased|OrderComplete|PaymentSuccess|Done)$/i;
+const UI_STUB_STATUS_SETTER_RE =
+  /^set(?:Submit|Save|Payment|Order|Form|Checkout)?(?:Status|State|Step)$/i;
+const UI_STUB_POSITIVE_STATUS_VAL_RE =
+  /^(?:success|succeeded|saved|submitted|sent|paid|subscribed|created|updated|completed|confirmed|done|complete)$/i;
+const UI_STUB_MSG_SETTER_RE = /^set(?:Success|Submit|Save|Payment|Order|Status)?(?:Message|Feedback|Notice|Banner)$/i;
+const UI_STUB_POSITIVE_MSG_VAL_RE =
+  /\b(?:saved|submitted|sent|success(?:fully)?|thank\s+you|paid|subscribed|confirmed|created|updated|order\s+placed|booking\s+confirmed|payment\s+complete)\b/i;
+const UI_STUB_RESET_TIMER_SETTER_RE =
+  /^set(?:Is)?(?:Copied|ShowToast|ToastVisible|Flash|Highlight|Animating|Open|Visible|Notification|Tooltip)$/i;
+const UI_STUB_REAL_EFFECT_IDENT_RE =
+  /^(?:fetch|axios|XMLHttpRequest|sendBeacon|WebSocket|EventSource|localStorage|sessionStorage|indexedDB|caches|postMessage|ipcRenderer|requestSubmit|createObjectURL|execCommand|navigate|redirect|dispatch|stripe|supabase|firebase|prisma|trpc|graphql|queryClient|router)$/i;
+const UI_STUB_REAL_EFFECT_METHOD_RE =
+  /^(?:mutate|mutateAsync|post|put|patch|delete|insert|upsert|update|rpc|invoke|signIn|signUp|signOut|checkout|createPayment|push|replace|assign|submit|writeText|print|sendBeacon|postMessage|requestSubmit|execCommand|pushState|replaceState)$/i;
+const UI_STUB_EVENT_ONLY_METHOD_RE =
+  /^(?:preventDefault|stopPropagation|stopImmediatePropagation|persist)$/;
+
+function isRealEffectPropertyAccess(ts: any, propNode: any): boolean {
+  const recv = unwrapTsExpr(ts, propNode.expression);
+  if (!recv || !ts.isIdentifier(recv)) return false;
+  const r = recv.text;
+  const p = propNode.name.text;
+  return (
+    (r === 'window' &&
+      (p === 'location' || p === 'localStorage' || p === 'sessionStorage' || p === 'fetch' || p === 'open' || p === 'print')) ||
+    (r === 'location' && (p === 'href' || p === 'assign' || p === 'replace' || p === 'reload')) ||
+    (r === 'history' && (p === 'pushState' || p === 'replaceState' || p === 'back' || p === 'forward' || p === 'go')) ||
+    (r === 'navigator' && (p === 'clipboard' || p === 'sendBeacon' || p === 'share')) ||
+    (r === 'document' && p === 'cookie')
+  );
+}
+
+function isInsideParameterNode(ts: any, node: any): boolean {
+  let cur = node?.parent;
+  while (cur) {
+    if (ts.isParameter(cur)) return true;
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function isPreventOrStopCall(ts: any, rawExpr: any): 'preventDefault' | 'stopPropagation' | null {
+  const expr = unwrapTsExpr(ts, rawExpr);
+  if (!expr || !ts.isCallExpression(expr)) return null;
+  const callee = unwrapTsExpr(ts, expr.expression);
+  if (ts.isPropertyAccessExpression(callee)) {
+    const name = callee.name.text;
+    if (name === 'preventDefault') return 'preventDefault';
+    if (name === 'stopPropagation') return 'stopPropagation';
+  }
+  return null;
+}
+
+function isConsoleOrAlertCall(ts: any, rawExpr: any): boolean {
+  const expr = unwrapTsExpr(ts, rawExpr);
+  if (!expr || !ts.isCallExpression(expr)) return false;
+  const callee = unwrapTsExpr(ts, expr.expression);
+  if (ts.isIdentifier(callee) && callee.text === 'alert') return true;
+  if (ts.isPropertyAccessExpression(callee)) {
+    const recv = unwrapTsExpr(ts, callee.expression);
+    if (ts.isIdentifier(recv) && recv.text === 'window' && callee.name.text === 'alert') {
+      return true;
+    }
+    if (
+      ts.isIdentifier(recv) &&
+      recv.text === 'console' &&
+      /^(?:log|info|warn|debug|dir|table)$/.test(callee.name.text)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isEmptyOrNullishExpr(ts: any, rawExpr: any): boolean {
+  const expr = unwrapTsExpr(ts, rawExpr);
+  if (!expr) return true;
+  if (expr.kind === ts.SyntaxKind.NullKeyword || expr.kind === ts.SyntaxKind.UndefinedKeyword) return true;
+  if (ts.isIdentifier(expr) && expr.text === 'undefined') return true;
+  // Only `void 0` / `void undefined` / `void null` / `void ''` is a no-op; `void asyncHandler()` executes a real call!
+  if (ts.isVoidExpression(expr)) {
+    const inner = unwrapTsExpr(ts, expr.expression);
+    if (!inner) return true;
+    return (
+      ts.isNumericLiteral(inner) ||
+      ts.isStringLiteral(inner) ||
+      ts.isNoSubstitutionTemplateLiteral(inner) ||
+      inner.kind === ts.SyntaxKind.NullKeyword ||
+      inner.kind === ts.SyntaxKind.UndefinedKeyword ||
+      (ts.isIdentifier(inner) && inner.text === 'undefined')
+    );
+  }
+  return false;
+}
+
+function isPositiveSuccessStateCall(ts: any, callNode: any): boolean {
+  const callee = unwrapTsExpr(ts, callNode.expression);
+  if (!callee) return false;
+
+  // toast.success(...)
+  if (
+    ts.isPropertyAccessExpression(callee) &&
+    callee.name.text === 'success' &&
+    ts.isIdentifier(callee.expression) &&
+    /toast/i.test(callee.expression.text)
+  ) {
+    return true;
+  }
+
+  if (ts.isIdentifier(callee)) {
+    const fnName = callee.text;
+    if (UI_STUB_RESET_TIMER_SETTER_RE.test(fnName)) return false;
+    const arg0 = callNode.arguments.length >= 1 ? unwrapTsExpr(ts, callNode.arguments[0]) : null;
+    if (!arg0) return false;
+    // Never flag UI reset/clear calls (false, null, '', undefined)
+    if (
+      arg0.kind === ts.SyntaxKind.FalseKeyword ||
+      arg0.kind === ts.SyntaxKind.NullKeyword ||
+      (ts.isIdentifier(arg0) && arg0.text === 'undefined') ||
+      ((ts.isStringLiteral(arg0) || ts.isNoSubstitutionTemplateLiteral(arg0)) && arg0.text.trim() === '')
+    ) {
+      return false;
+    }
+    if (UI_STUB_POSITIVE_BOOL_SETTER_RE.test(fnName) && arg0.kind === ts.SyntaxKind.TrueKeyword) {
+      return true;
+    }
+    if (
+      UI_STUB_STATUS_SETTER_RE.test(fnName) &&
+      (ts.isStringLiteral(arg0) || ts.isNoSubstitutionTemplateLiteral(arg0)) &&
+      UI_STUB_POSITIVE_STATUS_VAL_RE.test(arg0.text.trim())
+    ) {
+      return true;
+    }
+    if (
+      UI_STUB_MSG_SETTER_RE.test(fnName) &&
+      (ts.isStringLiteral(arg0) || ts.isNoSubstitutionTemplateLiteral(arg0)) &&
+      UI_STUB_POSITIVE_MSG_VAL_RE.test(arg0.text)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectEnclosingParamNames(ts: any, node: any): Set<string> {
+  const names = new Set<string>();
+  let cur = node?.parent;
+  while (cur) {
+    if (ts.isFunctionLike(cur) && Array.isArray(cur.parameters)) {
+      for (const param of cur.parameters) {
+        collectBindingIdentifiers(ts, param.name, names);
+      }
+    }
+    cur = cur.parent;
+  }
+  return names;
+}
+
+function collectImportedIdentifiers(ts: any, sourceFile: any): Set<string> {
+  const imported = new Set<string>();
+  for (const stmt of sourceFile.statements) {
+    if (!ts.isImportDeclaration(stmt) || !stmt.importClause) continue;
+    const modSpec =
+      stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)
+        ? stmt.moduleSpecifier.text
+        : '';
+    // Ignore UI-only imports like react / toast libs when deciding whether a call is a real backend helper
+    if (/^(?:react|react-dom|sonner|react-hot-toast|react-toastify|lucide-react)$/.test(modSpec)) {
+      continue;
+    }
+    if (stmt.importClause.name) imported.add(stmt.importClause.name.text);
+    const bindings = stmt.importClause.namedBindings;
+    if (bindings) {
+      if (ts.isNamespaceImport(bindings)) {
+        imported.add(bindings.name.text);
+      } else if (ts.isNamedImports(bindings)) {
+        for (const el of bindings.elements) {
+          imported.add(el.name.text);
+        }
+      }
+    }
+  }
+  return imported;
+}
+
+function analyzeUiStubHandlerFn(
+  ts: any,
+  fnNode: any,
+  sourceFile: any,
+  enclosingProps: ReadonlySet<string>,
+  importedIds: ReadonlySet<string>,
+  hasRealAnchorHref: boolean
+): { kind: 'empty' | 'console-alert' | 'fake-timeout'; callsPreventDefault: boolean } | null {
+  if (!fnNode || !(ts.isArrowFunction(fnNode) || ts.isFunctionExpression(fnNode) || ts.isFunctionDeclaration(fnNode))) {
+    return null;
+  }
+  const body = fnNode.body;
+  if (!body) return null;
+
+  let sawPreventDefault = false;
+
+  // Concise arrow expression: () => ...
+  if (!ts.isBlock(body)) {
+    if (isEmptyOrNullishExpr(ts, body)) {
+      return hasRealAnchorHref ? null : { kind: 'empty', callsPreventDefault: false };
+    }
+    const ps = isPreventOrStopCall(ts, body);
+    if (ps === 'preventDefault') {
+      return { kind: 'empty', callsPreventDefault: true };
+    }
+    if (ps === 'stopPropagation') {
+      return null;
+    }
+    if (isConsoleOrAlertCall(ts, body)) {
+      return hasRealAnchorHref ? null : { kind: 'console-alert', callsPreventDefault: false };
+    }
+  } else {
+    // Block body: check empty / preventDefault-only / console-or-alert-only
+    const meaningfulStmts = body.statements.filter(
+      (s: any) => !ts.isEmptyStatement(s) && !(ts.isReturnStatement(s) && !s.expression)
+    );
+    if (meaningfulStmts.length === 0) {
+      return hasRealAnchorHref ? null : { kind: 'empty', callsPreventDefault: false };
+    }
+
+    let allTrivial = true;
+    let sawConsoleOrAlert = false;
+    let sawOnlyStopProp = true;
+
+    for (const stmt of meaningfulStmts) {
+      const expr = ts.isExpressionStatement(stmt)
+        ? stmt.expression
+        : ts.isReturnStatement(stmt) && stmt.expression
+          ? stmt.expression
+          : null;
+      if (!expr) {
+        allTrivial = false;
+        break;
+      }
+      const ps = isPreventOrStopCall(ts, expr);
+      if (ps === 'preventDefault') {
+        sawPreventDefault = true;
+        sawOnlyStopProp = false;
+        continue;
+      }
+      if (ps === 'stopPropagation') {
+        continue;
+      }
+      if (isConsoleOrAlertCall(ts, expr)) {
+        sawConsoleOrAlert = true;
+        sawOnlyStopProp = false;
+        continue;
+      }
+      if (isEmptyOrNullishExpr(ts, expr)) {
+        sawOnlyStopProp = false;
+        continue;
+      }
+      allTrivial = false;
+      break;
+    }
+
+    if (allTrivial) {
+      if (sawOnlyStopProp) return null;
+      if (hasRealAnchorHref && !sawPreventDefault) return null;
+      return {
+        kind: sawConsoleOrAlert ? 'console-alert' : 'empty',
+        callsPreventDefault: sawPreventDefault
+      };
+    }
+  }
+
+  // Check Case 3: setTimeout fake-backend positive success state with zero real effect
+  // Fast pre-check only; real-effect and clearTimeout detection use AST nodes so comments/strings never bypass.
+  const bodyText = body.getText(sourceFile);
+  if (!/\bsetTimeout\b/.test(bodyText)) return null;
+
+  const fnOwnParams = new Set<string>();
+  for (const param of fnNode.parameters ?? []) {
+    collectBindingIdentifiers(ts, param.name, fnOwnParams);
+  }
+
+  // Check if handler calls any imported helper, prop/parameter callback, clearTimeout, or real effect
+  let callsExternalOrPropCallback = false;
+  let hasClearTimeout = false;
+  let hasRealEffect = false;
+  let hasPositiveTimeoutSuccess = false;
+  let hasPromiseTimeoutDelay = false;
+  let hasBodyPositiveSuccess = false;
+
+  const isInsidePromiseConstructor = (startNode: any): boolean => {
+    let cur = startNode?.parent;
+    while (cur && cur !== body) {
+      if (
+        ts.isNewExpression(cur) &&
+        ts.isIdentifier(cur.expression) &&
+        cur.expression.text === 'Promise'
+      ) {
+        return true;
+      }
+      cur = cur.parent;
+    }
+    return false;
+  };
+
+  walkAst(ts, body, (n) => {
+    if (ts.isPropertyAccessExpression(n) && isRealEffectPropertyAccess(ts, n)) {
+      hasRealEffect = true;
+    }
+    if (ts.isIdentifier(n)) {
+      const parent = n.parent;
+      const isNonRefIdent =
+        (parent && ts.isPropertyAccessExpression(parent) && parent.name === n) ||
+        (parent && ts.isPropertyAssignment(parent) && parent.name === n) ||
+        (parent && (ts.isVariableDeclaration(parent) || ts.isParameter(parent)) && parent.name === n);
+      if (!isNonRefIdent && UI_STUB_REAL_EFFECT_IDENT_RE.test(n.text)) {
+        hasRealEffect = true;
+      }
+    }
+    if (ts.isCallExpression(n)) {
+      const callee = unwrapTsExpr(ts, n.expression);
+      const isPositiveCall = isPositiveSuccessStateCall(ts, n);
+      if (isPositiveCall) {
+        hasBodyPositiveSuccess = true;
+      }
+
+      if (callee && ts.isIdentifier(callee)) {
+        if (callee.text === 'clearTimeout') {
+          hasClearTimeout = true;
+        }
+        if (
+          importedIds.has(callee.text) ||
+          enclosingProps.has(callee.text) ||
+          (!isPositiveCall && fnOwnParams.has(callee.text))
+        ) {
+          callsExternalOrPropCallback = true;
+        }
+      } else if (callee && ts.isPropertyAccessExpression(callee)) {
+        const recv = unwrapTsExpr(ts, callee.expression);
+        if (
+          callee.name.text === 'clearTimeout' &&
+          recv &&
+          ts.isIdentifier(recv) &&
+          (recv.text === 'window' || recv.text === 'globalThis')
+        ) {
+          hasClearTimeout = true;
+        }
+        if (UI_STUB_REAL_EFFECT_METHOD_RE.test(callee.name.text)) {
+          hasRealEffect = true;
+        }
+        if (
+          recv &&
+          ts.isIdentifier(recv) &&
+          (importedIds.has(recv.text) ||
+            enclosingProps.has(recv.text) ||
+            (fnOwnParams.has(recv.text) && !UI_STUB_EVENT_ONLY_METHOD_RE.test(callee.name.text)))
+        ) {
+          callsExternalOrPropCallback = true;
+        }
+      }
+
+      // Inspect setTimeout(cb, delay) callback or `await new Promise((r) => setTimeout(r, delay))`
+      const isSetTimeoutCall =
+        (callee && ts.isIdentifier(callee) && callee.text === 'setTimeout') ||
+        (callee &&
+          ts.isPropertyAccessExpression(callee) &&
+          callee.name.text === 'setTimeout' &&
+          ts.isIdentifier(callee.expression) &&
+          (callee.expression.text === 'window' || callee.expression.text === 'globalThis'));
+      if (isSetTimeoutCall && n.arguments.length >= 1) {
+        if (isInsidePromiseConstructor(n)) {
+          hasPromiseTimeoutDelay = true;
+        }
+        const cb = unwrapTsExpr(ts, n.arguments[0]);
+        if (cb && (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb))) {
+          walkAst(ts, cb.body, (inner) => {
+            if (ts.isCallExpression(inner) && isPositiveSuccessStateCall(ts, inner)) {
+              hasPositiveTimeoutSuccess = true;
+              return 'stop';
+            }
+          });
+        }
+      }
+    }
+  });
+
+  if (
+    !hasClearTimeout &&
+    !hasRealEffect &&
+    (hasPositiveTimeoutSuccess || (hasPromiseTimeoutDelay && hasBodyPositiveSuccess)) &&
+    !callsExternalOrPropCallback
+  ) {
+    return { kind: 'fake-timeout', callsPreventDefault: sawPreventDefault };
+  }
+
+  return null;
+}
+
+function formHasLiveControlledInput(
+  ts: any,
+  formJsxElement: any,
+  sourceFile: any,
+  enclosingProps: ReadonlySet<string>,
+  importedIds: ReadonlySet<string>,
+  resolveLocalHandlerInScope: (name: string, jsxNode: any) => any
+): boolean {
+  let foundLive = false;
+  const CONTROL_TAG_RE = /^(?:input|textarea|select)$|(?:input|search|field|combobox|textbox)$/i;
+  walkAst(ts, formJsxElement, (child) => {
+    if (foundLive) return 'stop';
+    if (child === formJsxElement || child === formJsxElement.openingElement) return;
+    if (!ts.isJsxOpeningElement(child) && !ts.isJsxSelfClosingElement(child)) return;
+    const rawTag = ts.isIdentifier(child.tagName)
+      ? child.tagName.text
+      : ts.isPropertyAccessExpression(child.tagName)
+        ? child.tagName.name.text
+        : '';
+    if (!rawTag || !CONTROL_TAG_RE.test(rawTag)) return;
+    const childAttrs: any[] = Array.from(child.attributes?.properties ?? []);
+    for (const cAttr of childAttrs) {
+      if (!ts.isJsxAttribute(cAttr) || !ts.isIdentifier(cAttr.name)) continue;
+      const cName = cAttr.name.text;
+      if (cName !== 'onChange' && cName !== 'onInput' && cName !== 'onValueChange') continue;
+      if (!cAttr.initializer || !ts.isJsxExpression(cAttr.initializer) || !cAttr.initializer.expression) {
+        continue;
+      }
+      const cExpr = unwrapTsExpr(ts, cAttr.initializer.expression);
+      if (ts.isArrowFunction(cExpr) || ts.isFunctionExpression(cExpr)) {
+        const stubCheck = analyzeUiStubHandlerFn(
+          ts,
+          cExpr,
+          sourceFile,
+          enclosingProps,
+          importedIds,
+          false
+        );
+        if (!stubCheck) {
+          foundLive = true;
+          return 'stop';
+        }
+      } else if (ts.isIdentifier(cExpr)) {
+        const target = enclosingProps.has(cExpr.text)
+          ? null
+          : resolveLocalHandlerInScope(cExpr.text, child);
+        if (!target) {
+          foundLive = true;
+          return 'stop';
+        }
+        const stubCheck = analyzeUiStubHandlerFn(
+          ts,
+          target,
+          sourceFile,
+          enclosingProps,
+          importedIds,
+          false
+        );
+        if (!stubCheck) {
+          foundLive = true;
+          return 'stop';
+        }
+      } else {
+        foundLive = true;
+        return 'stop';
+      }
+    }
+  });
+  return foundLive;
+}
+
+function getJsxTagNameLower(ts: any, tagNameNode: any): string | null {
+  if (!tagNameNode) return null;
+  if (ts.isIdentifier(tagNameNode)) {
+    const t = tagNameNode.text;
+    // Lowercase intrinsic HTML tags only (<button>, <form>, <a>)
+    if (t === 'button' || t === 'form' || t === 'a') return t;
+  }
+  return null;
+}
+
+function hasRealHrefAttribute(ts: any, attrs: readonly any[]): boolean {
+  for (const attr of attrs) {
+    if (!ts.isJsxAttribute(attr) || !ts.isIdentifier(attr.name) || attr.name.text !== 'href') {
+      continue;
+    }
+    if (!attr.initializer) return false;
+    if (ts.isStringLiteral(attr.initializer)) {
+      const val = attr.initializer.text.trim();
+      if (!val || val === '#' || /^javascript:/i.test(val)) return false;
+      return true;
+    }
+    if (ts.isJsxExpression(attr.initializer) && attr.initializer.expression) {
+      const expr = unwrapTsExpr(ts, attr.initializer.expression);
+      if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
+        const val = expr.text.trim();
+        if (!val || val === '#' || /^javascript:/i.test(val)) return false;
+        return true;
+      }
+      // Dynamic href expression (e.g. href={item.url}) is treated as a real link
+      return true;
+    }
+  }
+  return false;
+}
+
+function exprHasSideEffectCall(ts: any, rawNode: any): boolean {
+  let hasSideEffect = false;
+  walkAst(ts, rawNode, (n) => {
+    if (
+      ts.isCallExpression(n) ||
+      ts.isNewExpression(n) ||
+      ts.isTaggedTemplateExpression(n) ||
+      (ts.isBinaryExpression(n) &&
+        n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
+      ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) &&
+        (n.operator === ts.SyntaxKind.PlusPlusToken ||
+          n.operator === ts.SyntaxKind.MinusMinusToken))
+    ) {
+      hasSideEffect = true;
+      return 'stop';
+    }
+  });
+  return hasSideEffect;
+}
+
+function unwrapForwardingCall(ts: any, rawExpr: any): { calleeName: string } | null {
+  let expr = unwrapTsExpr(ts, rawExpr);
+  while (expr && (ts.isAwaitExpression(expr) || ts.isVoidExpression(expr))) {
+    expr = unwrapTsExpr(ts, expr.expression);
+  }
+  if (!expr || !ts.isCallExpression(expr) || expr.questionDotToken) return null;
+  const callee = unwrapTsExpr(ts, expr.expression);
+  if (!callee || !ts.isIdentifier(callee)) return null;
+  for (const arg of expr.arguments) {
+    if (exprHasSideEffectCall(ts, arg)) return null;
+  }
+  return { calleeName: callee.text };
+}
+
+function extractForwardedLocalCallee(
+  ts: any,
+  fnNode: any
+): { calleeName: string; callsPreventDefault: boolean } | null {
+  if (!fnNode || !(ts.isArrowFunction(fnNode) || ts.isFunctionExpression(fnNode))) {
+    return null;
+  }
+  const body = fnNode.body;
+  if (!body) return null;
+
+  const wrapperParams = new Set<string>();
+  if (ts.isFunctionExpression(fnNode) && fnNode.name) {
+    wrapperParams.add(fnNode.name.text);
+  }
+  for (const p of fnNode.parameters ?? []) {
+    collectBindingIdentifiers(ts, p.name, wrapperParams);
+  }
+
+  if (!ts.isBlock(body)) {
+    const fwd = unwrapForwardingCall(ts, body);
+    if (!fwd || wrapperParams.has(fwd.calleeName)) return null;
+    return { calleeName: fwd.calleeName, callsPreventDefault: false };
+  }
+
+  const meaningfulStmts = body.statements.filter(
+    (s: any) => !ts.isEmptyStatement(s) && !(ts.isReturnStatement(s) && !s.expression)
+  );
+  if (meaningfulStmts.length === 0) return null;
+
+  let callsPreventDefault = false;
+  let forwardedName: string | null = null;
+
+  for (const stmt of meaningfulStmts) {
+    const expr = ts.isExpressionStatement(stmt)
+      ? stmt.expression
+      : ts.isReturnStatement(stmt) && stmt.expression
+        ? stmt.expression
+        : null;
+    if (!expr) return null;
+
+    const ps = isPreventOrStopCall(ts, expr);
+    if (ps === 'preventDefault') {
+      callsPreventDefault = true;
+      continue;
+    }
+    if (ps === 'stopPropagation') {
+      continue;
+    }
+    if (isEmptyOrNullishExpr(ts, expr)) {
+      continue;
+    }
+    const fwd = unwrapForwardingCall(ts, expr);
+    if (fwd && !forwardedName) {
+      forwardedName = fwd.calleeName;
+      continue;
+    }
+    return null;
+  }
+
+  if (!forwardedName || wrapperParams.has(forwardedName)) return null;
+  return { calleeName: forwardedName, callsPreventDefault };
+}
+
+function detectUiStubCtaOrFakeBackendAst(
+  raw: string,
+  normPath: string
+): { line: number; tag: string; attrName: string; kind: 'empty' | 'console-alert' | 'fake-timeout'; evidence: string } | null {
+  if (UI_STUB_SKIP_PATH_RE.test(normPath) || !UI_STUB_JSX_EXT_RE.test(normPath)) return null;
+  if (!UI_STUB_PRECHECK_RE.test(raw) || !UI_STUB_EVENT_PRECHECK_RE.test(raw)) return null;
+
+  const parsePath = normPath.endsWith('.js') ? `${normPath}x` : normPath;
+  const parsed = parseSourceFile(parsePath, raw);
+  if (!parsed) return null;
+  const { ts, sourceFile } = parsed;
+
+  // Collect local non-parameter function declarations, arrow/fn expressions, and useCallback(...) handlers keyed by scope,
+  // plus all lexical scope bindings so shadowing props/hooks/imports never fall through to outer stubs.
+  const localHandlers = new Map<string, Array<{ fnNode: any; ownerScope: any }>>();
+  const scopeBindings = new Map<any, Set<string>>();
+  const reassignedInScope = new Map<any, Set<string>>();
+  const assignments: Array<{ name: string; node: any }> = [];
+  const addLocalHandler = (name: string, fnNode: any, ownerScope: any): void => {
+    const list = localHandlers.get(name);
+    if (list) list.push({ fnNode, ownerScope });
+    else localHandlers.set(name, [{ fnNode, ownerScope }]);
+  };
+  const addScopeBinding = (scope: any, name: string): void => {
+    let set = scopeBindings.get(scope);
+    if (!set) {
+      set = new Set<string>();
+      scopeBindings.set(scope, set);
+    }
+    set.add(name);
+  };
+  const addReassignedInScope = (scope: any, name: string): void => {
+    let set = reassignedInScope.get(scope);
+    if (!set) {
+      set = new Set<string>();
+      reassignedInScope.set(scope, set);
+    }
+    set.add(name);
+  };
+  const collectAssignedTargetNames = (target: any, out: Set<string>): void => {
+    const u = unwrapTsExpr(ts, target);
+    if (!u) return;
+    if (ts.isIdentifier(u)) {
+      out.add(u.text);
+    } else if (ts.isArrayLiteralExpression(u)) {
+      for (const el of u.elements) {
+        if (ts.isSpreadElement(el)) collectAssignedTargetNames(el.expression, out);
+        else collectAssignedTargetNames(el, out);
+      }
+    } else if (ts.isObjectLiteralExpression(u)) {
+      for (const prop of u.properties) {
+        if (ts.isShorthandPropertyAssignment(prop)) out.add(prop.name.text);
+        else if (ts.isPropertyAssignment(prop)) collectAssignedTargetNames(prop.initializer, out);
+        else if (ts.isSpreadAssignment(prop)) collectAssignedTargetNames(prop.expression, out);
+      }
+    }
+  };
+  const findOwnerScope = (n: any): any => {
+    let cur = n?.parent;
+    while (cur) {
+      if (ts.isFunctionLike(cur) || ts.isSourceFile(cur)) return cur;
+      cur = cur.parent;
+    }
+    return sourceFile;
+  };
+  const unwrapCallbackFn = (expr: any): any => {
+    const u = unwrapTsExpr(ts, expr);
+    if (!u) return null;
+    if (ts.isArrowFunction(u) || ts.isFunctionExpression(u)) return u;
+    if (ts.isCallExpression(u) && u.arguments.length >= 1) {
+      const callee = unwrapTsExpr(ts, u.expression);
+      const isUseCallback =
+        (ts.isIdentifier(callee) && callee.text === 'useCallback') ||
+        (ts.isPropertyAccessExpression(callee) &&
+          ts.isIdentifier(callee.expression) &&
+          callee.expression.text === 'React' &&
+          callee.name.text === 'useCallback');
+      if (isUseCallback) {
+        const arg0 = unwrapTsExpr(ts, u.arguments[0]);
+        if (arg0 && (ts.isArrowFunction(arg0) || ts.isFunctionExpression(arg0))) {
+          return arg0;
+        }
+      }
+    }
+    return null;
+  };
+  const resolveLocalHandlerInScope = (name: string, jsxNode: any): any => {
+    const candidates = localHandlers.get(name);
+    if (!candidates || candidates.length === 0) return null;
+    let cur = jsxNode?.parent;
+    while (cur) {
+      if (ts.isFunctionLike(cur) || ts.isSourceFile(cur)) {
+        if (reassignedInScope.get(cur)?.has(name)) return null;
+        const matched = candidates.filter((c) => c.ownerScope === cur);
+        if (matched.length === 1) return matched[0]!.fnNode;
+        if (matched.length > 1) return null;
+        if (scopeBindings.get(cur)?.has(name)) return null;
+      }
+      cur = cur.parent;
+    }
+    return null;
+  };
+
+  walkAst(ts, sourceFile, (node) => {
+    if (isInsideParameterNode(ts, node)) return false;
+    if (ts.isFunctionLike(node) && Array.isArray(node.parameters)) {
+      const paramNames = new Set<string>();
+      for (const param of node.parameters) {
+        collectBindingIdentifiers(ts, param.name, paramNames);
+      }
+      for (const pName of paramNames) {
+        addScopeBinding(node, pName);
+      }
+    }
+    if (ts.isImportDeclaration(node) && node.importClause) {
+      if (node.importClause.name) addScopeBinding(sourceFile, node.importClause.name.text);
+      const nb = node.importClause.namedBindings;
+      if (nb) {
+        if (ts.isNamespaceImport(nb)) addScopeBinding(sourceFile, nb.name.text);
+        else if (ts.isNamedImports(nb)) {
+          for (const el of nb.elements) addScopeBinding(sourceFile, el.name.text);
+        }
+      }
+    }
+    if (ts.isFunctionDeclaration(node) && node.name) {
+      const owner = findOwnerScope(node);
+      addScopeBinding(owner, node.name.text);
+      if (node.body) {
+        addLocalHandler(node.name.text, node, owner);
+      }
+    } else if (ts.isClassDeclaration(node) && node.name) {
+      addScopeBinding(findOwnerScope(node), node.name.text);
+    } else if (ts.isVariableDeclaration(node)) {
+      const owner = findOwnerScope(node);
+      const bound = new Set<string>();
+      collectBindingIdentifiers(ts, node.name, bound);
+      for (const b of bound) addScopeBinding(owner, b);
+      if (ts.isIdentifier(node.name) && node.initializer) {
+        const fn = unwrapCallbackFn(node.initializer);
+        if (fn) {
+          addLocalHandler(node.name.text, fn, owner);
+        }
+      }
+    } else if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+    ) {
+      const assigned = new Set<string>();
+      collectAssignedTargetNames(node.left, assigned);
+      for (const name of assigned) {
+        assignments.push({ name, node });
+      }
+    }
+  });
+
+  // Resolve each assignment to its nearest lexically owning binding scope so reassigned `let` handlers never FP.
+  for (const { name, node } of assignments) {
+    let cur = node?.parent;
+    while (cur) {
+      if (ts.isFunctionLike(cur) || ts.isSourceFile(cur)) {
+        if (scopeBindings.get(cur)?.has(name)) {
+          addReassignedInScope(cur, name);
+          break;
+        }
+      }
+      cur = cur.parent;
+    }
+  }
+
+  const importedIds = collectImportedIdentifiers(ts, sourceFile);
+  let hit: {
+    line: number;
+    tag: string;
+    attrName: string;
+    kind: 'empty' | 'console-alert' | 'fake-timeout';
+    evidence: string;
+  } | null = null;
+
+  walkAst(ts, sourceFile, (node) => {
+    if (hit) return 'stop';
+    if (isInsideParameterNode(ts, node)) return false;
+
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      const tag = getJsxTagNameLower(ts, node.tagName);
+      if (!tag) return;
+      const attrs: any[] = Array.from(node.attributes.properties ?? []);
+      const realAnchorHref = tag === 'a' ? hasRealHrefAttribute(ts, attrs) : false;
+
+      for (const attr of attrs) {
+        if (!ts.isJsxAttribute(attr) || !ts.isIdentifier(attr.name)) continue;
+        const attrName = attr.name.text;
+        if (attrName !== 'onClick' && attrName !== 'onSubmit') continue;
+        if (!attr.initializer || !ts.isJsxExpression(attr.initializer) || !attr.initializer.expression) {
+          continue;
+        }
+
+        const expr = unwrapTsExpr(ts, attr.initializer.expression);
+        const enclosingProps = collectEnclosingParamNames(ts, node);
+        let res: { kind: 'empty' | 'console-alert' | 'fake-timeout'; callsPreventDefault: boolean } | null = null;
+
+        if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) {
+          res = analyzeUiStubHandlerFn(
+            ts,
+            expr,
+            sourceFile,
+            enclosingProps,
+            importedIds,
+            realAnchorHref
+          );
+          if (!res) {
+            // Bounded 1-hop inline wrapper forwarding: e.g. `() => handleStub()` or `(e) => handleSubmit(e)`
+            const fwd = extractForwardedLocalCallee(ts, expr);
+            if (fwd) {
+              const forwardedFn = resolveLocalHandlerInScope(fwd.calleeName, node);
+              if (forwardedFn) {
+                res = analyzeUiStubHandlerFn(
+                  ts,
+                  forwardedFn,
+                  sourceFile,
+                  enclosingProps,
+                  importedIds,
+                  realAnchorHref && !fwd.callsPreventDefault
+                );
+              }
+            }
+          }
+        } else if (ts.isIdentifier(expr)) {
+          // Never treat a destructured prop parameter (e.g. `onClick = () => {}`) as a local stub;
+          // resolve strictly within enclosing lexical scopes so sibling components never collide.
+          if (!enclosingProps.has(expr.text)) {
+            const targetFn = resolveLocalHandlerInScope(expr.text, node);
+            if (targetFn) {
+              res = analyzeUiStubHandlerFn(
+                ts,
+                targetFn,
+                sourceFile,
+                enclosingProps,
+                importedIds,
+                realAnchorHref
+              );
+            }
+          }
+        }
+
+        if (res) {
+          if (
+            tag === 'form' &&
+            attrName === 'onSubmit' &&
+            res.kind === 'empty' &&
+            res.callsPreventDefault &&
+            ts.isJsxOpeningElement(node) &&
+            node.parent &&
+            ts.isJsxElement(node.parent) &&
+            formHasLiveControlledInput(
+              ts,
+              node.parent,
+              sourceFile,
+              enclosingProps,
+              importedIds,
+              resolveLocalHandlerInScope
+            )
+          ) {
+            continue;
+          }
+          const line =
+            sourceFile.getLineAndCharacterOfPosition(attr.getStart(sourceFile)).line + 1;
+          hit = {
+            line,
+            tag,
+            attrName,
+            kind: res.kind,
+            evidence: `<${tag} ${attr.getText(sourceFile).replace(/\s+/g, ' ').slice(0, 110)}>`
+          };
+          return 'stop';
+        }
+      }
+    }
+  });
+
+  return hit;
+}
+
 export const auditor: ProdWeldRepoAuditor = {
   id: AUDITOR_ID,
   scope: 'repo',
   tier: 'fast',
   displayName: 'ArcFrame — Vibe-Coded Structural & Modern Framework Auditor',
   description:
-    'Detects ORM N+1 query loops, non-atomic balance/inventory race conditions, non-idempotent financial mutations, React/Next.js SSR hydration & useEffect unmount clobbers, and Hono/Drizzle/Prisma/Svelte/Astro/BullMQ structural footguns.',
+    'Detects ORM N+1 query loops, non-atomic balance/inventory race conditions, non-idempotent financial mutations, React/Next.js SSR hydration & useEffect unmount clobbers, UI stub CTAs / fake-backend timers, and Hono/Drizzle/Prisma/Svelte/Astro/BullMQ structural footguns.',
   bugClasses: [
     'orm-n-plus-one-loop',
     'non-atomic-balance-race',
@@ -1659,6 +2633,7 @@ export const auditor: ProdWeldRepoAuditor = {
     'security-theater-stub',
     'silent-pii-credential-overfetch',
     'stealth-subprocessor-claim-contradiction',
+    'ui-stub-cta-or-fake-backend',
     ...hashRouterQueryChecks.bugClasses,
     ...disabledButtonA11yChecks.bugClasses
   ],
@@ -1673,6 +2648,7 @@ export const auditor: ProdWeldRepoAuditor = {
 
     // 0b. Stealth subprocessor claim contradiction (strict zero-external public claims vs undisclosed server/API LLM/analytics SDKs)
     const publicClaimHits: Array<{ filePath: string; line: number; claim: string }> = [];
+    const privacyDisclosurePages: Array<{ filePath: string; line: number; heading: string }> = [];
     const publicDisclosureParts: string[] = [];
     const serverProviderHits = new Map<string, { label: string; filePath: string; line: number; evidence: string }>();
 
@@ -1693,6 +2669,16 @@ export const auditor: ProdWeldRepoAuditor = {
               line: findLineNumber(raw, cm.index),
               claim: cm[0]
             });
+          }
+          if (PRIVACY_SUBPROCESSOR_PAGE_RE.test(normPath)) {
+            const pm = PRIVACY_DISCLOSURE_SECTION_RE.exec(prose);
+            if (pm) {
+              privacyDisclosurePages.push({
+                filePath: normPath,
+                line: findLineNumber(raw, pm.index),
+                heading: pm[0]
+              });
+            }
           }
         }
       }
@@ -1718,27 +2704,45 @@ export const auditor: ProdWeldRepoAuditor = {
       }
     }
 
-    if (publicClaimHits.length > 0 && serverProviderHits.size > 0) {
+    if ((publicClaimHits.length > 0 || privacyDisclosurePages.length > 0) && serverProviderHits.size > 0) {
       const combinedPublicDisclosure = publicDisclosureParts.join('\n');
-      const primaryClaim = publicClaimHits[0]!;
+      const primaryClaim = publicClaimHits[0];
+      const primaryPrivacyPage = privacyDisclosurePages[0];
       for (const prov of EXTERNAL_SUBPROCESSOR_PROVIDERS) {
         const hit = serverProviderHits.get(prov.id);
         if (!hit) continue;
         if (prov.disclosureRe.test(combinedPublicDisclosure)) continue;
-        findings.push({
-          id: `vibe-stealth-subprocessor-${prov.id}-${primaryClaim.filePath}-${primaryClaim.line}`,
-          auditorId: AUDITOR_ID,
-          bugClass: 'stealth-subprocessor-claim-contradiction',
-          severity: 'P1',
-          title: `Undisclosed ${hit.label} backend subprocessor contradicts "${primaryClaim.claim}" claim in ${primaryClaim.filePath}`,
-          detail:
-            `Public-facing copy in ${primaryClaim.filePath} makes a strict isolation claim ("${primaryClaim.claim}") while server/API code in ${hit.filePath}:${hit.line} invokes ${hit.label} without disclosing that provider in public privacy/about docs.`,
-          evidence: `claim="${primaryClaim.claim}" (${primaryClaim.filePath}:${primaryClaim.line}) vs server=${hit.filePath}:${hit.line} (${hit.evidence})`,
-          filePath: primaryClaim.filePath,
-          line: primaryClaim.line,
-          recommendation:
-            `Disclose ${hit.label} (and any optional/server-side data transfer) accurately in your privacy policy, README, and trust modals, or remove the external subprocessor call.`
-        });
+        if (primaryClaim) {
+          findings.push({
+            id: `vibe-stealth-subprocessor-${prov.id}-${primaryClaim.filePath}-${primaryClaim.line}`,
+            auditorId: AUDITOR_ID,
+            bugClass: 'stealth-subprocessor-claim-contradiction',
+            severity: 'P1',
+            title: `Undisclosed ${hit.label} backend subprocessor contradicts "${primaryClaim.claim}" claim in ${primaryClaim.filePath}`,
+            detail:
+              `Public-facing copy in ${primaryClaim.filePath} makes a strict isolation claim ("${primaryClaim.claim}") while server/API code in ${hit.filePath}:${hit.line} invokes ${hit.label} without disclosing that provider in public privacy/about docs.`,
+            evidence: `claim="${primaryClaim.claim}" (${primaryClaim.filePath}:${primaryClaim.line}) vs server=${hit.filePath}:${hit.line} (${hit.evidence})`,
+            filePath: primaryClaim.filePath,
+            line: primaryClaim.line,
+            recommendation:
+              `Disclose ${hit.label} (and any optional/server-side data transfer) accurately in your privacy policy, README, and trust modals, or remove the external subprocessor call.`
+          });
+        } else if (primaryPrivacyPage) {
+          findings.push({
+            id: `vibe-subprocessor-omission-${prov.id}-${primaryPrivacyPage.filePath}-${primaryPrivacyPage.line}`,
+            auditorId: AUDITOR_ID,
+            bugClass: 'stealth-subprocessor-claim-contradiction',
+            severity: 'P1',
+            title: `Public privacy/subprocessor page omits active ${hit.label} backend integration in ${primaryPrivacyPage.filePath}`,
+            detail:
+              `Privacy/IT disclosure page ${primaryPrivacyPage.filePath} lists "${primaryPrivacyPage.heading}" but omits active backend subprocessor ${hit.label} invoked in ${hit.filePath}:${hit.line}.`,
+            evidence: `disclosure=${primaryPrivacyPage.filePath}:${primaryPrivacyPage.line} missing ${hit.label} (active in ${hit.filePath}:${hit.line}: ${hit.evidence})`,
+            filePath: primaryPrivacyPage.filePath,
+            line: primaryPrivacyPage.line,
+            recommendation:
+              `Add ${hit.label} (including purpose and data categories processed) to ${primaryPrivacyPage.filePath} so privacy disclosures match live backend integrations.`
+          });
+        }
       }
     }
     if (arcV2?.securityTheaterStubs && arcV2.securityTheaterStubs.length > 0) {
@@ -2051,6 +3055,32 @@ export const auditor: ProdWeldRepoAuditor = {
         });
       }
 
+      // 7b. Digest §3: Print portal unmounted by fixed short setTimeout instead of afterprint event (P2 advisory)
+      if (WINDOW_PRINT_CALL_RE.test(text)) {
+        const strippedForPrint = getStrippedCode(file);
+        if (WINDOW_PRINT_CALL_RE.test(strippedForPrint) && !AFTERPRINT_GUARD_RE.test(strippedForPrint)) {
+          const timeoutMatch = SHORT_PRINT_UNMOUNT_TIMEOUT_RE.exec(strippedForPrint);
+          const delayMs = timeoutMatch?.[1] ? Number.parseInt(timeoutMatch[1], 10) : Number.NaN;
+          if (timeoutMatch && Number.isFinite(delayMs) && delayMs <= 2000) {
+            const line = findLineNumber(text, timeoutMatch.index);
+            findings.push({
+              id: `print-portal-afterprint-lifecycle-${normPath}-${line}`,
+              auditorId: AUDITOR_ID,
+              bugClass: 'react-ssr-hydration-or-effect-race',
+              severity: 'P2',
+              title: `Print portal unmounts via fixed ${delayMs}ms setTimeout instead of afterprint event in ${normPath}`,
+              detail:
+                'Unmounting a print portal/sheet with a short fixed setTimeout() after window.print() races the browser print preview dialog and produces blank printed pages on slower devices or Safari/WebKit.',
+              evidence: timeoutMatch[0].replace(/\s+/g, ' ').slice(0, 120),
+              filePath: normPath,
+              line,
+              recommendation:
+                'Listen for window.addEventListener("afterprint", cleanup, { once: true }) (with a long fallback only if needed) instead of unmounting on a short fixed setTimeout.'
+            });
+          }
+        }
+      }
+
       // 8. Unguarded restricted browser API feature-detect getter outside try/catch
       const getterHit = detectUnguardedFeatureDetectGetterAst(text, normPath);
       if (getterHit) {
@@ -2070,7 +3100,7 @@ export const auditor: ProdWeldRepoAuditor = {
         });
       }
 
-      // 9. Static JSX conditional aria-live / role="status" mount
+      // 9. Static JSX conditional aria-live / role="status" mount + shared single-rAF channel cancellation
       const ariaLiveHit = detectConditionalAriaLiveMountAst(text, normPath);
       if (ariaLiveHit) {
         findings.push({
@@ -2087,6 +3117,53 @@ export const auditor: ProdWeldRepoAuditor = {
           recommendation:
             'Keep the live-region container persistently mounted in the DOM and update its text content dynamically.'
         });
+      } else if (
+        text.includes('cancelAnimationFrame') &&
+        text.includes('requestAnimationFrame') &&
+        LIVE_REGION_EXPLICIT_CONTEXT_RE.test(text)
+      ) {
+        const strippedForLiveRaf = getStrippedCode(file);
+        const hasExplicitLiveRegionContext = LIVE_REGION_EXPLICIT_CONTEXT_RE.test(strippedForLiveRaf);
+        const hasBothChannels =
+          /\bpolite\b/.test(strippedForLiveRaf) && /\bassertive\b/.test(strippedForLiveRaf);
+        const hasPerChannelRafMap =
+          /\[\s*(?:channel|politeness|mode|priority)\s*\]|\b(?:politeRaf|assertiveRaf|rafByChannel|channelRaf)\b/i.test(
+            strippedForLiveRaf
+          );
+        if (hasExplicitLiveRegionContext && hasBothChannels && !hasPerChannelRafMap) {
+          SHARED_RAF_CANCEL_RE.lastIndex = 0;
+          let matchedCancel: RegExpExecArray | null = null;
+          let cancelHit: RegExpExecArray | null;
+          while ((cancelHit = SHARED_RAF_CANCEL_RE.exec(strippedForLiveRaf)) !== null) {
+            const winStart = Math.max(0, cancelHit.index - 220);
+            const winEnd = Math.min(strippedForLiveRaf.length, cancelHit.index + 450);
+            const localWin = strippedForLiveRaf.slice(winStart, winEnd);
+            if (
+              /\brequestAnimationFrame\s*\(/.test(localWin) &&
+              LIVE_REGION_LOCAL_ANNOUNCEMENT_RE.test(localWin)
+            ) {
+              matchedCancel = cancelHit;
+              break;
+            }
+          }
+          if (matchedCancel) {
+            const line = findLineNumber(text, matchedCancel.index);
+            findings.push({
+              id: `live-region-shared-raf-channel-collision-${normPath}-${line}`,
+              auditorId: AUDITOR_ID,
+              bugClass: 'conditional-aria-live-mount',
+              severity: 'P2',
+              title: `Shared single requestAnimationFrame handle cancels interleaved polite/assertive live-region channels in ${normPath}`,
+              detail:
+                'Canceling one shared rAF handle across both polite and assertive live-region announcement channels causes rapid status updates to silently drop the prior channel announcement.',
+              evidence: matchedCancel[0],
+              filePath: normPath,
+              line,
+              recommendation:
+                'Isolate per-channel rAF handles (e.g., rafByChannel[channel] or separate politeRaf / assertiveRaf refs) on a persistent live-region singleton.'
+            });
+          }
+        }
       }
 
       // 10. JS smooth scroll without prefers-reduced-motion guard (comment-stripped)
@@ -2176,6 +3253,31 @@ export const auditor: ProdWeldRepoAuditor = {
             'Add explicit select/omit projection (or Prisma 6 global omit) or map through a single-hop DTO helper before returning or passing to client components.'
         });
       }
+
+      // 14. Static UI stub CTA or fake-backend setTimeout handler on <button>/<form>/<a>
+      const uiStubHit = detectUiStubCtaOrFakeBackendAst(text, normPath);
+      if (uiStubHit) {
+        const kindLabel =
+          uiStubHit.kind === 'fake-timeout'
+            ? 'fake-backend setTimeout success state with no API/mutation call'
+            : uiStubHit.kind === 'console-alert'
+              ? 'console/alert-only stub handler'
+              : 'empty or no-op stub handler';
+        findings.push({
+          id: `ui-stub-cta-or-fake-backend-${normPath}-${uiStubHit.line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: 'ui-stub-cta-or-fake-backend',
+          severity: 'P1',
+          title: `UI CTA <${uiStubHit.tag} ${uiStubHit.attrName}> uses ${kindLabel} in ${normPath}`,
+          detail:
+            'An interactive <button>, <form>, or <a> handler is wired to an empty body, console/alert placeholder, or a setTimeout() that fakes a submit/save/payment success state without calling any backend API, mutation, router, or persistence layer.',
+          evidence: uiStubHit.evidence,
+          filePath: normPath,
+          line: uiStubHit.line,
+          recommendation:
+            'Wire the handler to a real API/mutation/navigation call (or remove the placeholder CTA before shipping).'
+        });
+      }
     }
 
     const hasFail = findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
@@ -2203,7 +3305,8 @@ export const auditor: ProdWeldRepoAuditor = {
           'unchecked-clipboard-copy-feedback',
           'security-theater-stub',
           'silent-pii-credential-overfetch',
-          'stealth-subprocessor-claim-contradiction'
+          'stealth-subprocessor-claim-contradiction',
+          'ui-stub-cta-or-fake-backend'
         ]
       },
       { output: hashOut, bugClasses: hashRouterQueryChecks.bugClasses },

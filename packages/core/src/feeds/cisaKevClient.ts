@@ -223,10 +223,10 @@ export interface CisaKevDeltaResult {
 }
 
 const WEB_JS_API_KEV_RE =
-  /\b(?:node\.?js|javascript|typescript|next\.?js|react|express|fastify|hono|webpack|vite|graphql|oauth|jwt|webhook|cors|csrf|ssrf|xss|sql\s+injection|path\s+traversal|open\s+redirect|deserialization|template\s+injection|web\s+application|http\s+server|api\s+gateway|nginx|caddy|cloudflare|vercel|supabase|firebase|postgres|prisma|drizzle|fastapi|django|flask|python\s+web|electron|chromium|browser\s+extension|wordpress|drupal|strapi|ghost|cms|rest\s+api)\b/i;
+  /\b(?:node\.?js|javascript|typescript|next\.?js|react|express|fastify|hono|webpack|vite|graphql|oauth|jwt|webhook|cors|csrf|ssrf|xss|sql\s+injection|path\s+traversal|open\s+redirect|deserialization|template\s+injection|web\s+application|http\s+server|api\s+gateway|nginx|caddy|cloudflare|vercel|supabase|firebase|postgres|prisma|drizzle|fastapi|django|flask|python\s+web|electron|chromium|browser\s+extension|strapi|ghost|cms|rest\s+api)\b/i;
 
 const OUT_OF_SCOPE_NATIVE_KEV_RE =
-  /\b(?:linux\s+kernel|windows\s+kernel|android\s+kernel|ios\s+|macos\s+|firmware|bios|uefi|cisco\s+ios|fortios|palo\s+alto\s+pan-os|ivanti\s+connect|juniper|mikrotik|router|switch\s+firmware|printer\s+driver|bluetooth|baseband|use[- ]after[- ]free\s+in\s+(?:kernel|driver)|buffer\s+overflow\s+in\s+(?:firmware|driver))\b/i;
+  /\b(?:linux\s+kernel|windows\s+kernel|android\s+kernel|ios\s+|macos\s+|firmware|bios|uefi|cisco|fortinet|fortios|fortigate|fortimanager|fortianalyzer|palo\s+alto|pan-os|ivanti|pulse\s+secure|sonicwall|sma\s*1000|citrix|netscaler|juniper|mikrotik|f5\s+big-ip|big-ip|check\s*point|watchguard|barracuda|sophos|zyxel|d-link|tp-link|netgear|ubiquiti|qnap|synology|hikvision|dahua|vmware|esxi|vcenter|mitel|micollab|papercut|print\s+management|ssl\s+vpn|vpn\s+appliance|network\s+appliance|security\s+appliance|hardware\s+appliance|router|switch\s+firmware|printer\s+driver|bluetooth|baseband|scada|use[- ]after[- ]free\s+in\s+(?:kernel|driver)|buffer\s+overflow\s+in\s+(?:firmware|driver)|wordpress|drupal|joomla|magento|sharepoint|microsoft\s+exchange|confluence|jira|coldfusion|weblogic|sap\s+netweaver|oracle\s+e-business|solarwinds|moveit|connectwise)\b/i;
 
 export function buildWebJsApiKevGapProposals(
   entries: readonly CisaKevEntry[],

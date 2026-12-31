@@ -4,11 +4,12 @@ import {
   analyzeMetaCsp,
   analyzeReportToHeader,
   parseCspDirectives,
+  parseCspDirectivesRaw,
   splitHttpCspPolicies,
   type MetaCspTag
 } from '../../analysis/cspPolicyAnalyzer.js';
 import { findDeprecatedPermissionsPolicyTokens } from '../../feeds/deprecatedWebFeatures.js';
-import { getOrRunOriginProbe, parseOriginSafe } from '../../analysis/urlParseSafe.js';
+import { getOrRunOriginProbe, parseOriginSafe, parseUrlSafe } from '../../analysis/urlParseSafe.js';
 import type { AuditFinding, ProdWeldUrlAuditor } from '../../types.js';
 
 const HSTS_MIN_MAX_AGE_SECONDS = 15_552_000; // 180 days
@@ -24,8 +25,10 @@ export interface DomSecurityMetaPayload {
   metaCspPolicies?: string[];
   metaCspReportOnlyPolicies?: string[];
   metaPermissionsPolicies?: string[];
-  inlineScripts?: Array<{ type: string; content: string }>;
+  inlineScripts?: Array<{ type: string; content: string; rawContent?: string; nonce?: string }>;
   externalSubresources?: Array<{ tag: 'script' | 'link'; url: string; integrity: string }>;
+  hasPasswordInput?: boolean;
+  insecurePasswordFormActions?: string[];
 }
 
 const COLLECT_DOM_SECURITY_META_SCRIPT = `(() => {
@@ -53,11 +56,15 @@ const COLLECT_DOM_SECURITY_META_SCRIPT = `(() => {
 
   const inlineScripts = [];
   for (const s of document.querySelectorAll('script:not([src])')) {
-    const content = (s.textContent || '').trim();
+    const rawContent = (s.textContent || '').slice(0, 40000);
+    const content = rawContent.trim();
     if (!content) continue;
+    const nonce = ((s.nonce || s.getAttribute('nonce') || '')).trim();
     inlineScripts.push({
       type: (s.getAttribute('type') || '').trim(),
-      content: content.slice(0, 40000)
+      content,
+      rawContent,
+      ...(nonce ? { nonce } : {})
     });
   }
 
@@ -87,6 +94,50 @@ const COLLECT_DOM_SECURITY_META_SCRIPT = `(() => {
     } catch {}
   }
 
+  const hasPasswordInput = Boolean(document.querySelector('input[type="password" i]'));
+  const insecurePasswordFormActions = [];
+  const baseHref = document.baseURI || window.location.href;
+  const checkAction = (raw) => {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return;
+    try {
+      const resolved = new URL(trimmed, baseHref);
+      const h = resolved.hostname.toLowerCase();
+      const isLoop = h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+      if (resolved.protocol === 'http:' && !isLoop && !insecurePasswordFormActions.includes(resolved.href)) {
+        insecurePasswordFormActions.push(resolved.href);
+      }
+    } catch {}
+  };
+  const passwordForms = new Set();
+  for (const form of document.querySelectorAll('form')) {
+    if (form.querySelector('input[type="password" i]')) {
+      passwordForms.add(form);
+    }
+  }
+  for (const pw of document.querySelectorAll('input[type="password" i][form]')) {
+    const targetFormId = (pw.getAttribute('form') || '').trim();
+    if (!targetFormId) continue;
+    const targetForm = document.getElementById(targetFormId);
+    if (targetForm && targetForm.tagName.toLowerCase() === 'form') {
+      passwordForms.add(targetForm);
+    }
+  }
+  for (const form of passwordForms) {
+    checkAction(form.getAttribute('action') || baseHref);
+    for (const submitter of form.querySelectorAll('button[formaction], input[formaction]')) {
+      checkAction(submitter.getAttribute('formaction'));
+    }
+  }
+  for (const submitter of document.querySelectorAll('button[form][formaction], input[form][formaction]')) {
+    const targetFormId = (submitter.getAttribute('form') || '').trim();
+    if (!targetFormId) continue;
+    const targetForm = document.getElementById(targetFormId);
+    if (targetForm && passwordForms.has(targetForm)) {
+      checkAction(submitter.getAttribute('formaction'));
+    }
+  }
+
   return {
     title,
     hasViewport,
@@ -96,7 +147,9 @@ const COLLECT_DOM_SECURITY_META_SCRIPT = `(() => {
     metaCspReportOnlyPolicies,
     metaPermissionsPolicies,
     inlineScripts,
-    externalSubresources
+    externalSubresources,
+    hasPasswordInput,
+    insecurePasswordFormActions
   };
 })()`;
 
@@ -111,7 +164,7 @@ function getHeader(headers: Record<string, string>, name: string): string | unde
 function extractCspNonces(csp: string): string[] {
   const nonces = new Set<string>();
   for (const singlePolicy of splitHttpCspPolicies(csp)) {
-    const directives = parseCspDirectives(singlePolicy);
+    const directives = parseCspDirectivesRaw(singlePolicy);
     for (const dirName of ['script-src', 'script-src-elem', 'default-src'] as const) {
       const tokens = directives.get(dirName);
       if (!tokens) continue;
@@ -126,6 +179,82 @@ function extractCspNonces(csp: string): string[] {
 
 function hasNonceOrHashToken(tokens: readonly string[]): boolean {
   return tokens.some((t) => /^'(?:nonce-|sha(?:256|384|512)-)[^']+'$/i.test(t));
+}
+
+function isInlineScriptAuthorizedByStrictCsp(
+  csp: string | undefined,
+  script: { nonce?: string; content: string; rawContent?: string }
+): boolean {
+  if (!csp || !csp.trim()) return false;
+  const policies = splitHttpCspPolicies(csp);
+  const governingDirectives: string[][] = [];
+
+  for (const singlePolicy of policies) {
+    const directives = parseCspDirectivesRaw(singlePolicy);
+    const effective =
+      directives.get('script-src-elem') ??
+      directives.get('script-src') ??
+      directives.get('default-src');
+    if (effective && effective.length > 0) {
+      governingDirectives.push(effective);
+    }
+  }
+
+  if (governingDirectives.length === 0) return false;
+
+  const scriptNonce = (script.nonce ?? '').trim();
+  const contentCandidates: string[] = [];
+  if (typeof script.rawContent === 'string' && script.rawContent.length > 0) {
+    contentCandidates.push(script.rawContent);
+  }
+  if (script.content && !contentCandidates.includes(script.content)) {
+    contentCandidates.push(script.content);
+  }
+
+  for (const tokens of governingDirectives) {
+    // Wildcard script-src is never a strict CSP authorizing inline scripts.
+    if (tokens.includes('*')) return false;
+
+    const allowedNonces = new Set<string>();
+    const allowedHashes: Array<{ alg: 'sha256' | 'sha384' | 'sha512'; digest: string }> = [];
+    for (const tok of tokens) {
+      const nonceMatch = /^'nonce-([^']+)'$/i.exec(tok);
+      if (nonceMatch?.[1]) {
+        allowedNonces.add(nonceMatch[1]);
+        continue;
+      }
+      const hashMatch = /^'(sha256|sha384|sha512)-([A-Za-z0-9+/=_-]+)'$/i.exec(tok);
+      if (hashMatch?.[1] && hashMatch[2]) {
+        allowedHashes.push({
+          alg: hashMatch[1].toLowerCase() as 'sha256' | 'sha384' | 'sha512',
+          digest: hashMatch[2]
+        });
+      }
+    }
+
+    // Must actually use nonce or hash authorization (bare 'unsafe-inline' without nonce/hash is not strict).
+    if (allowedNonces.size === 0 && allowedHashes.length === 0) return false;
+
+    let authorized = Boolean(scriptNonce && allowedNonces.has(scriptNonce));
+    if (!authorized && allowedHashes.length > 0 && contentCandidates.length > 0) {
+      for (const { alg, digest } of allowedHashes) {
+        const normalizedExpected = digest.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
+        for (const candidate of contentCandidates) {
+          const computed = crypto.createHash(alg).update(candidate, 'utf8').digest('base64');
+          const normalizedComputed = computed.replace(/=+$/, '');
+          if (computed === digest || normalizedComputed === normalizedExpected) {
+            authorized = true;
+            break;
+          }
+        }
+        if (authorized) break;
+      }
+    }
+
+    if (!authorized) return false;
+  }
+
+  return true;
 }
 
 function findWeakCspReasons(csp: string): string[] {
@@ -289,33 +418,67 @@ export function createSecurityAndPerfAuditor(deps?: {
       const effectiveUrl = ctx.telemetry.finalUrl || ctx.url;
       const httpsTarget = isHttpsUrl(effectiveUrl);
       const isLocalDesktop = ctx.capabilities?.isLocalDesktopApp === true;
-      const isLoopbackHttp = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::|\/|$)/i.test(effectiveUrl);
+      const LOOPBACK_HTTP_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i;
+      const isLoopbackHttp = LOOPBACK_HTTP_RE.test(effectiveUrl);
       const pageOrigin = parseOriginSafe(effectiveUrl) ?? parseOriginSafe(ctx.url);
 
-      // 1. Security headers & CSP strength
+      // 1. Security headers & CSP strength (each missing lock emitted individually for accurate scoring & remediation)
       checksEvaluated++;
       const csp = getHeader(ctx.telemetry.mainHeaders, 'content-security-policy');
       const nosniff = getHeader(ctx.telemetry.mainHeaders, 'x-content-type-options');
       const xfo = getHeader(ctx.telemetry.mainHeaders, 'x-frame-options');
       const referrer = getHeader(ctx.telemetry.mainHeaders, 'referrer-policy');
 
-      const missingHeaders: string[] = [];
-      if (!csp) missingHeaders.push('Content-Security-Policy');
-      if (!nosniff || !/nosniff/i.test(nosniff)) missingHeaders.push('X-Content-Type-Options: nosniff');
-      if (!xfo && !(csp && /frame-ancestors/i.test(csp))) missingHeaders.push('X-Frame-Options (or CSP frame-ancestors)');
-      if (!referrer) missingHeaders.push('Referrer-Policy');
-
-      if (missingHeaders.length > 0) {
+      if (!csp) {
         findings.push({
-          id: 'sec-missing-headers',
+          id: 'sec-missing-csp',
           auditorId: 'security-perf',
           bugClass: 'missing-security-headers',
-          severity: !csp ? 'P1' : 'P2',
-          title: `Missing HTTP security header(s): ${missingHeaders.join(', ')}`,
-          detail: 'Baseline security headers mitigate XSS, MIME-sniffing, clickjacking, and referrer leakage.',
-          evidence: `Missing: ${missingHeaders.join('; ')}`,
+          severity: 'P1',
+          title: 'Missing Content-Security-Policy (CSP) HTTP header',
+          detail: 'Without Content-Security-Policy, any reflected or stored XSS injection can execute arbitrary scripts and exfiltrate session tokens.',
+          evidence: 'Missing: Content-Security-Policy',
           url: ctx.url,
-          recommendation: 'Configure CSP, X-Content-Type-Options, X-Frame-Options, and Referrer-Policy at the host/CDN (_headers, next.config, or Worker).'
+          recommendation: "Configure a strict Content-Security-Policy header at the host/CDN (_headers, next.config, or Worker) restricting script-src, base-uri, and object-src."
+        });
+      }
+      if (!xfo && !(csp && /frame-ancestors/i.test(csp))) {
+        findings.push({
+          id: 'sec-missing-xfo',
+          auditorId: 'security-perf',
+          bugClass: 'missing-security-headers',
+          severity: 'P1',
+          title: 'Missing clickjacking defense (X-Frame-Options or CSP frame-ancestors)',
+          detail: 'Without X-Frame-Options or CSP frame-ancestors, attackers can embed the site in an invisible iframe for clickjacking attacks.',
+          evidence: 'Missing: X-Frame-Options (or CSP frame-ancestors)',
+          url: ctx.url,
+          recommendation: "Set Content-Security-Policy: frame-ancestors 'none' (or 'self') and/or X-Frame-Options: DENY."
+        });
+      }
+      if (!nosniff || !/nosniff/i.test(nosniff)) {
+        findings.push({
+          id: 'sec-missing-nosniff',
+          auditorId: 'security-perf',
+          bugClass: 'missing-security-headers',
+          severity: 'P1',
+          title: 'Missing X-Content-Type-Options: nosniff header',
+          detail: 'Without X-Content-Type-Options: nosniff, browsers may MIME-sniff user uploads or text responses into executable scripts.',
+          evidence: 'Missing: X-Content-Type-Options: nosniff',
+          url: ctx.url,
+          recommendation: 'Set X-Content-Type-Options: nosniff on all HTTP responses.'
+        });
+      }
+      if (!referrer) {
+        findings.push({
+          id: 'sec-missing-referrer-policy',
+          auditorId: 'security-perf',
+          bugClass: 'missing-security-headers',
+          severity: 'P2',
+          title: 'Missing Referrer-Policy HTTP header',
+          detail: 'Without Referrer-Policy, sensitive URL query parameters or paths may leak to third-party origins in Referer headers.',
+          evidence: 'Missing: Referrer-Policy',
+          url: ctx.url,
+          recommendation: 'Set Referrer-Policy: strict-origin-when-cross-origin (or no-referrer) at the host/CDN.'
         });
       }
 
@@ -384,18 +547,44 @@ export function createSecurityAndPerfAuditor(deps?: {
         }
 
         if (staticNonceReused) {
+          const cacheControl = (getHeader(ctx.telemetry.mainHeaders, 'cache-control') ?? '').toLowerCase();
+          const xCache = (getHeader(ctx.telemetry.mainHeaders, 'x-cache') ?? '').toLowerCase();
+          const cfCache = (getHeader(ctx.telemetry.mainHeaders, 'cf-cache-status') ?? '').toLowerCase();
+          const viaHeader = (getHeader(ctx.telemetry.mainHeaders, 'via') ?? '').toLowerCase();
+          const ageRaw = Number.parseInt(getHeader(ctx.telemetry.mainHeaders, 'age') ?? '', 10);
+          const candidateCookies = [
+            ...(Array.isArray(ctx.telemetry.setCookieHeaders) ? ctx.telemetry.setCookieHeaders : []),
+            ...(getHeader(ctx.telemetry.mainHeaders, 'set-cookie') ? [getHeader(ctx.telemetry.mainHeaders, 'set-cookie')!] : [])
+          ];
+          const hasAuthSetCookie = candidateCookies.some((raw) => {
+            const name = raw.split('=')[0]?.trim() ?? '';
+            return Boolean(name && AUTH_COOKIE_NAME_RE.test(name));
+          });
+          const isPublicCdnCachedPage =
+            !hasAuthSetCookie &&
+            /\bpublic\b/.test(cacheControl) &&
+            /\bmax-age=\d+/.test(cacheControl) &&
+            (/\bhit\b/.test(xCache) ||
+              cfCache === 'hit' ||
+              (Number.isFinite(ageRaw) && ageRaw > 0) ||
+              /\b(?:varnish|fastly|cloudfront)\b/.test(viaHeader));
+
           findings.push({
             id: 'sec-csp-static-nonce-reuse',
             auditorId: 'security-perf',
             bugClass: 'csp-static-nonce-reuse',
-            severity: 'P1',
-            title: 'Static CSP nonce reused across independent requests',
-            detail:
-              'Content-Security-Policy returned the exact same cryptographic nonce across multiple GET requests (likely cached at CDN/SSG build time), allowing attackers who learn one nonce to bypass CSP script restrictions.',
-            evidence: `Repeated CSP nonce count=${Math.max(1, reusedCount)} on ${effectiveUrl}`,
+            severity: isPublicCdnCachedPage ? 'P2' : 'P1',
+            title: isPublicCdnCachedPage
+              ? 'CDN-cached public page reuses CSP nonce during cache TTL'
+              : 'Static CSP nonce reused across independent requests',
+            detail: isPublicCdnCachedPage
+              ? 'Content-Security-Policy nonce is served from a public CDN cache window across requests; prefer CSP SHA-256 script hashes over nonces on publicly cached HTML.'
+              : 'Content-Security-Policy returned the exact same cryptographic nonce across multiple GET requests (likely cached at CDN/SSG build time), allowing attackers who learn one nonce to bypass CSP script restrictions.',
+            evidence: `Repeated CSP nonce count=${Math.max(1, reusedCount)} on ${effectiveUrl}${isPublicCdnCachedPage ? ' (public CDN cache HIT)' : ''}`,
             url: ctx.url,
-            recommendation:
-              'Generate a fresh cryptographic random nonce (crypto.randomBytes(16)) per HTTP response in SSR/middleware and mark nonced HTML responses Cache-Control: private, no-store.'
+            recommendation: isPublicCdnCachedPage
+              ? "Replace CSP nonces with immutable 'sha256-...' script hashes on CDN-cached static/public pages, or rotate nonces per request at the edge."
+              : 'Generate a fresh cryptographic random nonce (crypto.randomBytes(16)) per HTTP response in SSR/middleware and mark nonced HTML responses Cache-Control: private, no-store.'
           });
         }
       }
@@ -522,6 +711,57 @@ export function createSecurityAndPerfAuditor(deps?: {
 
       // 4. SEO / viewport meta + CSP meta drift + inline scripts + third-party SRI
       const meta = await ctx.page.evaluate<DomSecurityMetaPayload>(COLLECT_DOM_SECURITY_META_SCRIPT);
+
+      // 4a. Plaintext HTTP password exposure & HTTPS -> HTTP downgrade
+      const initialUrl = ctx.telemetry.initialUrl || ctx.url;
+      const downgradedToHttp = isHttpsUrl(initialUrl) && /^http:\/\//i.test(effectiveUrl) && !isLoopbackHttp;
+      let emittedHttpsDowngrade = false;
+      if (downgradedToHttp) {
+        emittedHttpsDowngrade = true;
+        findings.push({
+          id: 'sec-https-downgrade',
+          auditorId: 'security-perf',
+          bugClass: 'missing-hsts',
+          severity: 'P0',
+          title: 'Insecure HTTPS-to-HTTP downgrade redirect detected',
+          detail:
+            'Navigation started on https:// and redirected to unencrypted http://, exposing session traffic, credentials, and page content to interception and tampering.',
+          evidence: `${initialUrl} -> ${effectiveUrl}`,
+          url: effectiveUrl,
+          recommendation:
+            'Serve the page exclusively over HTTPS, replace HTTP redirect targets with HTTPS, and enable HSTS (Strict-Transport-Security).'
+        });
+      }
+      if (!httpsTarget && !isLoopbackHttp && !isLocalDesktop && meta.hasPasswordInput) {
+        findings.push({
+          id: 'sec-http-password-input',
+          auditorId: 'security-perf',
+          bugClass: 'missing-hsts',
+          severity: 'P0',
+          title: 'Password input served over unencrypted HTTP',
+          detail:
+            'Serving a password input (<input type="password">) over plaintext http:// allows network attackers to steal user credentials in transit or inject keylogging scripts.',
+          evidence: `Password input detected on ${effectiveUrl}`,
+          url: effectiveUrl,
+          recommendation:
+            'Redirect login and password pages to HTTPS with HSTS enabled so credentials are never rendered or transmitted over plaintext HTTP.'
+        });
+      } else if (Array.isArray(meta.insecurePasswordFormActions) && meta.insecurePasswordFormActions.length > 0) {
+        const actionUrl = meta.insecurePasswordFormActions[0]!;
+        findings.push({
+          id: 'sec-http-password-form-action',
+          auditorId: 'security-perf',
+          bugClass: 'missing-hsts',
+          severity: 'P0',
+          title: 'Password form submits credentials over unencrypted HTTP',
+          detail:
+            'A <form> containing a password input targets a plaintext http:// action URL, transmitting user credentials without transport encryption.',
+          evidence: `form action=${actionUrl} (page=${effectiveUrl})`,
+          url: actionUrl,
+          recommendation:
+            'Update the form action URL to HTTPS and enforce Content-Security-Policy: form-action \'self\' https:.'
+        });
+      }
 
       if (isLocalDesktop) {
         skippedBugClasses.push('missing-seo-meta');
@@ -706,6 +946,10 @@ export function createSecurityAndPerfAuditor(deps?: {
             continue;
           }
         }
+        // Exempt inline scripts explicitly authorized by a strict HTTP CSP nonce or SHA-256/384/512 hash
+        if (isInlineScriptAuthorizedByStrictCsp(csp, script)) {
+          continue;
+        }
         findings.push({
           id: `sec-inline-script-${idx}`,
           auditorId: 'security-perf',
@@ -715,7 +959,7 @@ export function createSecurityAndPerfAuditor(deps?: {
           detail: 'Inline executable <script> blocks violate strict script-src \'self\' CSP and expand XSS blast radius.',
           evidence: `Inline script (${script.content.length} chars): ${script.content.slice(0, 60)}`,
           url: ctx.url,
-          recommendation: 'Move executable scripts into external same-origin ES modules bundled by your build tool; keep inline <script> strictly for valid JSON-LD.'
+          recommendation: 'Move executable scripts into external same-origin ES modules bundled by your build tool, or authorize inline scripts via per-request CSP nonces/SHA-256 hashes under a strict CSP.'
         });
       }
 
@@ -769,13 +1013,24 @@ export function createSecurityAndPerfAuditor(deps?: {
           }
         );
 
+        const makeSriKey = (rawUrl: string): string => {
+          let h = 0x811c9dc5;
+          for (let i = 0; i < rawUrl.length; i++) {
+            h ^= rawUrl.charCodeAt(i);
+            h = Math.imul(h, 0x01000193) >>> 0;
+          }
+          return `${encodeURIComponent(rawUrl).slice(0, 32)}-${h.toString(16).padStart(8, '0')}`;
+        };
+
         if (!sriFetchRes.ok) {
+          const sriKey = makeSriKey(sub.url);
           if ('status' in sriFetchRes) {
             findings.push({
-              id: `sec-invalid-sri-fetch-${idx}`,
+              id: `sec-invalid-sri-fetch-${sriKey}`,
               auditorId: 'security-perf',
               bugClass: 'missing-or-invalid-sri',
               severity: 'P1',
+              findingScope: 'origin',
               title: `Third-party <${sub.tag}> failed SRI byte fetch (HTTP ${sriFetchRes.status})`,
               detail: 'Could not retrieve third-party resource bytes to verify its Subresource Integrity digest.',
               evidence: `HTTP ${sriFetchRes.status} fetching ${sub.url}`,
@@ -784,10 +1039,11 @@ export function createSecurityAndPerfAuditor(deps?: {
             });
           } else {
             findings.push({
-              id: `sec-invalid-sri-err-${idx}`,
+              id: `sec-invalid-sri-err-${sriKey}`,
               auditorId: 'security-perf',
               bugClass: 'missing-or-invalid-sri',
               severity: 'P1',
+              findingScope: 'origin',
               title: `Third-party <${sub.tag}> unreachable during SRI verification`,
               detail: 'Subresource Integrity verification could not fetch the remote asset.',
               evidence: `${sub.url} — ${sriFetchRes.error}`,
@@ -800,11 +1056,13 @@ export function createSecurityAndPerfAuditor(deps?: {
 
         const check = verifySriIntegrityBytes(sub.integrity, sriFetchRes.bytes);
         if (!check.ok) {
+          const sriKey = makeSriKey(sub.url);
           findings.push({
-            id: `sec-invalid-sri-digest-${idx}`,
+            id: `sec-invalid-sri-digest-${sriKey}`,
             auditorId: 'security-perf',
             bugClass: 'missing-or-invalid-sri',
             severity: 'P1',
+            findingScope: 'origin',
             title: `Third-party <${sub.tag}> Subresource Integrity (SRI) digest mismatch`,
             detail: 'Recomputed SHA digest of fetched bytes did not match the declared integrity attribute.',
             evidence: `${sub.url} — ${check.reason ?? 'digest mismatch'}`,
@@ -824,9 +1082,85 @@ export function createSecurityAndPerfAuditor(deps?: {
       const strictThirdParty =
         ctx.capabilities?.isZeroData === true || ctx.capabilities?.allowedExternalOrigins !== undefined;
       const unexpectedOrigins = new Map<string, string>();
+      const pageParsed = parseUrlSafe(effectiveUrl) ?? parseUrlSafe(ctx.url);
+      const initialParsed = parseUrlSafe(initialUrl);
       for (const rec of ctx.telemetry.networkRecords) {
+        const recParsed = parseUrlSafe(rec.url);
+        // Check HTTPS -> HTTP downgrade via Location header BEFORE same-origin skip!
+        if (
+          !emittedHttpsDowngrade &&
+          recParsed &&
+          recParsed.protocol === 'https:' &&
+          rec.resourceType === 'document' &&
+          rec.status >= 300 &&
+          rec.status < 400
+        ) {
+          const locHeader = getHeader(rec.headers ?? {}, 'location');
+          if (locHeader) {
+            try {
+              const locParsed = new URL(locHeader.trim(), rec.url);
+              if (locParsed.protocol === 'http:' && !LOOPBACK_HTTP_RE.test(locParsed.href)) {
+                emittedHttpsDowngrade = true;
+                findings.push({
+                  id: 'sec-https-downgrade',
+                  auditorId: 'security-perf',
+                  bugClass: 'missing-hsts',
+                  severity: 'P0',
+                  title: 'Insecure HTTPS-to-HTTP downgrade redirect detected',
+                  detail:
+                    'An HTTPS document response redirected to unencrypted http://, exposing traffic to interception and tampering.',
+                  evidence: `${rec.url} -> ${locParsed.href}`,
+                  url: locParsed.href,
+                  recommendation:
+                    'Keep all document redirects on HTTPS and enable HSTS (Strict-Transport-Security).'
+                });
+              }
+            } catch {
+              // ignore malformed Location header
+            }
+          }
+        }
         const recOrigin = parseOriginSafe(rec.url);
         if (!recOrigin || (pageOrigin && recOrigin === pageOrigin)) continue;
+        const defaultPort = (protocol: string): string =>
+          protocol === 'https:' ? '443' : protocol === 'http:' ? '80' : '';
+        const sameHostDefaultPort =
+          recParsed && pageParsed
+            ? (recParsed.port === '' || recParsed.port === defaultPort(recParsed.protocol)) &&
+              (pageParsed.port === '' || pageParsed.port === defaultPort(pageParsed.protocol))
+            : false;
+        // Same hostname on the opposite scheme with matching/default ports (e.g., https://host -> http://host) is a scheme transition/downgrade, NOT a third-party origin.
+        if (
+          recParsed &&
+          pageParsed &&
+          recParsed.hostname.toLowerCase() === pageParsed.hostname.toLowerCase() &&
+          recParsed.protocol !== pageParsed.protocol &&
+          (sameHostDefaultPort || recParsed.port === pageParsed.port)
+        ) {
+          if (
+            !emittedHttpsDowngrade &&
+            !LOOPBACK_HTTP_RE.test(rec.url) &&
+            rec.resourceType === 'document' &&
+            recParsed.protocol === 'http:' &&
+            initialParsed?.protocol === 'https:'
+          ) {
+            emittedHttpsDowngrade = true;
+            findings.push({
+              id: 'sec-https-downgrade',
+              auditorId: 'security-perf',
+              bugClass: 'missing-hsts',
+              severity: 'P0',
+              title: 'Insecure HTTPS-to-HTTP downgrade redirect detected',
+              detail:
+                'Navigation switched from https:// to unencrypted http:// on the same hostname, exposing traffic to interception and tampering.',
+              evidence: `${initialUrl} -> ${rec.url}`,
+              url: rec.url,
+              recommendation:
+                'Keep all same-origin document navigations on HTTPS and enable HSTS (Strict-Transport-Security).'
+            });
+          }
+          continue;
+        }
         if (allowedOrigins.has(recOrigin)) continue;
         if (!unexpectedOrigins.has(recOrigin)) {
           unexpectedOrigins.set(recOrigin, rec.url);
@@ -1033,6 +1367,7 @@ export function createSecurityAndPerfAuditor(deps?: {
       const shouldProbeApi404 =
         Boolean(pageOrigin) &&
         !isLocalDesktop &&
+        !ctx.passiveOnly &&
         (Boolean(deps?.fetchFn) || hasApiTraffic || hasBackendFrameworkHeader);
 
       if (shouldProbeApi404 && pageOrigin) {
@@ -1071,6 +1406,7 @@ export function createSecurityAndPerfAuditor(deps?: {
               auditorId: 'security-perf',
               bugClass: 'live-api-html-404-fallback',
               severity: isSpa200CatchAll ? 'P1' : 'P2',
+              findingScope: 'origin',
               title: `Unmatched /api/* route returns HTML (HTTP ${apiProbeRes.status} text/html) instead of JSON 404`,
               detail:
                 'Probing an unknown /api/* route returned text/html (SPA fallback or Express default HTML error page) instead of a structured JSON 404 payload.',

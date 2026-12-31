@@ -135,11 +135,115 @@ const VITE_RAW_PROCESS_ENV_RE =
   /(?<!['"])\b(?:process\.env\??\.(?:VITE_[A-Z0-9_]+)|process\.env\[['"]VITE_[A-Z0-9_]+['"]\]|(?<!import\.meta\.)env\??\.VITE_[A-Z0-9_]+)/;
 const VITE_SAFE_ENV_API_RE = /\bloadEnv\s*\(|\bconfigResolved\s*\(|\bconfig\.env\b/;
 
-const DOCKER_SECRET_ARG_ENV_RE =
-  /^\s*(?:ARG|ENV)\s+[A-Z0-9_]*(?:SECRET|API_KEY|PRIVATE_KEY|TOKEN|PASSWORD|DATABASE_URL)\b/im;
-const DOCKER_LATEST_FROM_RE = /^\s*FROM\s+[^\s]+:latest(?:\s|$)/im;
-const DOCKER_FROM_SPLIT_RE = /^\s*FROM\s+/im;
-const DOCKER_NON_ROOT_USER_RE = /^\s*USER\s+(?!root\b|0\b)\S+/im;
+const DOCKER_SECRET_KEY_RE =
+  /^[A-Z0-9_]*(?:SECRET|API_KEY|PRIVATE_KEY|TOKEN|PASSWORD|DATABASE_URL)$/i;
+const DOCKER_PLACEHOLDER_LITERAL_RE =
+  /^(?:<[^>]+>|your[-_][a-z0-9._-]+|changeme|change[-_]?me|placeholder|example(?:[-_][a-z0-9._-]+)?|dummy(?:[-_][a-z0-9._-]+)?|replace[-_]?me(?:[-_][a-z0-9._-]+)?|todo|xxx+|none|null)$/i;
+const DOCKER_DEFAULT_EXPAND_RE = /^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?[-=])([\s\S]*)\}$/;
+const DOCKER_PLAIN_VAR_EXPAND_RE = /^(?:\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*))$/;
+
+function unquoteDockerValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function isDockerPlaceholderValue(rawVal: string, declaredArgs: ReadonlySet<string>): boolean {
+  const val = unquoteDockerValue(rawVal);
+  if (val === '') return true;
+  const defMatch = DOCKER_DEFAULT_EXPAND_RE.exec(val);
+  if (defMatch) {
+    const varName = (defMatch[1] ?? '').toUpperCase();
+    // If an ARG with this name is declared in the stage, even `${ARG:-placeholder}` bakes build args into image layers.
+    if (varName && declaredArgs.has(varName)) return false;
+    const fallback = defMatch[2] ?? '';
+    return isDockerPlaceholderValue(fallback, declaredArgs);
+  }
+  const varMatch = DOCKER_PLAIN_VAR_EXPAND_RE.exec(val);
+  if (varMatch) {
+    const varName = (varMatch[1] ?? varMatch[2] ?? '').toUpperCase();
+    // Do NOT skip build-arg-to-ENV secret baking when an earlier ARG exists.
+    if (varName && declaredArgs.has(varName)) return false;
+    return true;
+  }
+  return DOCKER_PLACEHOLDER_LITERAL_RE.test(val);
+}
+
+function parseDockerEnvArgPairs(
+  keyword: 'ARG' | 'ENV',
+  rest: string
+): Array<{ key: string; value: string; hasAssignment: boolean }> {
+  const trimmed = rest.trim();
+  if (!trimmed) return [];
+  if (keyword === 'ENV') {
+    const firstSpace = trimmed.search(/[ \t]/);
+    const firstToken = firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace);
+    if (!firstToken.includes('=')) {
+      const value = firstSpace === -1 ? '' : trimmed.slice(firstSpace).trim();
+      return [{ key: firstToken, value, hasAssignment: firstSpace !== -1 }];
+    }
+  }
+  const pairs: Array<{ key: string; value: string; hasAssignment: boolean }> = [];
+  let i = 0;
+  while (i < trimmed.length) {
+    while (i < trimmed.length && /[ \t]/.test(trimmed[i]!)) i++;
+    if (i >= trimmed.length) break;
+    const keyStart = i;
+    while (i < trimmed.length && !/[= \t]/.test(trimmed[i]!)) i++;
+    const key = trimmed.slice(keyStart, i);
+    if (!key) break;
+    if (trimmed[i] === '=') {
+      i++;
+      let value = '';
+      if (trimmed[i] === '"' || trimmed[i] === "'") {
+        const quote = trimmed[i]!;
+        const valStart = i;
+        i++;
+        while (i < trimmed.length) {
+          const ch = trimmed[i]!;
+          if (ch === '\\' && quote === '"') {
+            i += 2;
+            continue;
+          }
+          i++;
+          if (ch === quote) break;
+        }
+        value = trimmed.slice(valStart, i);
+      } else {
+        const valStart = i;
+        while (i < trimmed.length && !/[ \t]/.test(trimmed[i]!)) {
+          if (trimmed[i] === '\\' && i + 1 < trimmed.length) {
+            i += 2;
+            continue;
+          }
+          i++;
+        }
+        value = trimmed.slice(valStart, i);
+      }
+      pairs.push({ key, value, hasAssignment: true });
+    } else {
+      pairs.push({ key, value: '', hasAssignment: false });
+    }
+  }
+  return pairs;
+}
+
+function stripDockerfileCommentsPreserveLines(text: string): string {
+  return text
+    .split('\n')
+    .map((line) => (/^[ \t]*#/.test(line) ? line.replace(/[^\r]/g, ' ') : line))
+    .join('\n');
+}
+
+const DOCKER_LATEST_FROM_RE = /^[ \t]*FROM[ \t]+[^\s]+:latest(?:\s|$)/im;
+const DOCKER_FROM_SPLIT_RE = /^[ \t]*FROM[ \t]+/im;
+const DOCKER_NON_ROOT_USER_RE = /^[ \t]*USER[ \t]+(?!root\b|0\b)\S+/im;
 
 const NEXT_IGNORE_BUILD_ERR_RE = /\bignoreBuildErrors\s*:\s*true\b/;
 const NEXT_SVG_RE = /\bdangerouslyAllowSVG\s*:\s*true\b/;
@@ -275,26 +379,85 @@ export const auditor: ProdWeldRepoAuditor = {
       }
 
       if (isDocker) {
+        const dockerNoComments = stripDockerfileCommentsPreserveLines(text);
         const issues: string[] = [];
-        let firstLine = 1;
+        const firstFromMatch = DOCKER_FROM_SPLIT_RE.exec(dockerNoComments);
+        let firstLine = firstFromMatch ? findLineNumber(dockerNoComments, firstFromMatch.index) : 1;
+        let hasLineAnchor = false;
 
-        const secretMatch = DOCKER_SECRET_ARG_ENV_RE.exec(text);
-        if (secretMatch) {
-          issues.push(`secret ARG/ENV (${secretMatch[0].trim()})`);
-          firstLine = findLineNumber(text, secretMatch.index);
+        const declaredArgs = new Set<string>();
+        const rawDockerLines = dockerNoComments.split(/\r?\n/);
+        const logicalDockerLines: Array<{ text: string; startLine: number }> = [];
+        for (let lineIdx = 0; lineIdx < rawDockerLines.length; lineIdx++) {
+          const cur = rawDockerLines[lineIdx]!;
+          if (!cur.trim()) continue;
+          const startLine = lineIdx + 1;
+          let combined = cur;
+          while (combined.trimEnd().endsWith('\\') && lineIdx + 1 < rawDockerLines.length) {
+            combined = combined.trimEnd().slice(0, -1);
+            let nextIdx = lineIdx + 1;
+            while (nextIdx < rawDockerLines.length && !rawDockerLines[nextIdx]!.trim()) {
+              nextIdx++;
+            }
+            if (nextIdx >= rawDockerLines.length) {
+              lineIdx = nextIdx - 1;
+              break;
+            }
+            lineIdx = nextIdx;
+            combined += ` ${rawDockerLines[lineIdx]!.trim()}`;
+          }
+          logicalDockerLines.push({ text: combined, startLine });
+        }
+        for (const logical of logicalDockerLines) {
+          const rawLine = logical.text;
+          if (/^[ \t]*FROM[ \t]+/i.test(rawLine)) {
+            declaredArgs.clear();
+            continue;
+          }
+          const instMatch = /^[ \t]*(ARG|ENV)[ \t]+(.*)$/i.exec(rawLine);
+          if (!instMatch) continue;
+          const keyword = instMatch[1]!.toUpperCase() as 'ARG' | 'ENV';
+          const pairs = parseDockerEnvArgPairs(keyword, instMatch[2] ?? '');
+          let flagged = false;
+          for (const pair of pairs) {
+            if (keyword === 'ARG') {
+              declaredArgs.add(pair.key.toUpperCase());
+            }
+            if (!DOCKER_SECRET_KEY_RE.test(pair.key)) continue;
+            if (pair.hasAssignment && isDockerPlaceholderValue(pair.value, declaredArgs)) {
+              continue;
+            }
+            issues.push(`secret ${keyword} (${pair.key}${pair.hasAssignment ? `=${pair.value}` : ''})`);
+            if (!hasLineAnchor) {
+              firstLine = logical.startLine;
+              hasLineAnchor = true;
+            }
+            flagged = true;
+            break;
+          }
+          if (flagged) break;
         }
 
-        const latestMatch = DOCKER_LATEST_FROM_RE.exec(text);
+        const latestMatch = DOCKER_LATEST_FROM_RE.exec(dockerNoComments);
         if (latestMatch) {
           issues.push(`unpinned :latest base image (${latestMatch[0].trim()})`);
-          if (!secretMatch) firstLine = findLineNumber(text, latestMatch.index);
+          if (!hasLineAnchor) {
+            firstLine = findLineNumber(dockerNoComments, latestMatch.index);
+            hasLineAnchor = true;
+          }
         }
 
-        // Check final stage for a non-root USER instruction
-        const stageSplit = text.split(/^(?=\s*FROM\s+)/im);
-        const finalStage = stageSplit[stageSplit.length - 1] ?? text;
-        if (DOCKER_FROM_SPLIT_RE.test(finalStage) && !DOCKER_NON_ROOT_USER_RE.test(finalStage)) {
+        // Check final stage for a non-root USER instruction and anchor to final stage FROM line
+        const fromMatches = [...dockerNoComments.matchAll(/^[ \t]*FROM[ \t]+/gim)];
+        const lastFromMatch = fromMatches[fromMatches.length - 1];
+        const finalStage = lastFromMatch ? dockerNoComments.slice(lastFromMatch.index!) : dockerNoComments;
+        const finalFromLine = lastFromMatch ? findLineNumber(dockerNoComments, lastFromMatch.index!) : 1;
+        if (lastFromMatch && !DOCKER_NON_ROOT_USER_RE.test(finalStage)) {
           issues.push('final stage runs as root (missing non-root USER)');
+          if (!hasLineAnchor) {
+            firstLine = finalFromLine;
+            hasLineAnchor = true;
+          }
         }
 
         if (issues.length > 0) {

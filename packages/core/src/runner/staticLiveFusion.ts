@@ -77,8 +77,23 @@ function safeJoinSameOrigin(baseOrigin: string, rawPath: string): string | null 
   }
 }
 
-function sanitizeRoutePath(raw: string): string {
-  const clean = raw.replace(/:([A-Za-z_][A-Za-z0-9_]*)/g, 'test-id').trim();
+export function sanitizeRoutePath(raw: string): string {
+  const clean = raw
+    // Next.js / SvelteKit / Astro catch-all & dynamic params: :[[...slug]], :[...slug], :...slug, [[...slug]], [...slug], [id], [item-id], [id=int]
+    .replace(/:\[\[\.\.\.[A-Za-z_][A-Za-z0-9_-]*\]\]/g, 'test-slug')
+    .replace(/:\[\.\.\.[A-Za-z_][A-Za-z0-9_-]*\]/g, 'test-slug')
+    .replace(/:\.\.\.[A-Za-z_][A-Za-z0-9_-]*/g, 'test-slug')
+    .replace(/\[\[\.\.\.[A-Za-z_][A-Za-z0-9_-]*\]\]/g, 'test-slug')
+    .replace(/\[\.\.\.[A-Za-z_][A-Za-z0-9_-]*\]/g, 'test-slug')
+    .replace(/\[[A-Za-z_][A-Za-z0-9_-]*(?:=[^\]]+)?\]/g, 'test-id')
+    // FastAPI / OpenAPI / Spring / Go brace params: {id}, {item-id}, {id:int}, {path:path}
+    .replace(/\{[A-Za-z_][A-Za-z0-9_-]*(?::[^}]+)?\}/g, 'test-id')
+    // Flask / Werkzeug angle-bracket params: <id>, <int:id>, <uuid:user_id>, <path:subpath>
+    .replace(/<(?:[A-Za-z_][A-Za-z0-9_-]*:)?[A-Za-z_][A-Za-z0-9_-]*>/g, 'test-id')
+    // Express / Hono / Fastify colon params (including optional ?, repeating +/*, and inline regex constraints)
+    .replace(/:([A-Za-z_][A-Za-z0-9_-]*)(?:\([^)]*\))?[?*+]?/g, 'test-id')
+    .replace(/\/{2,}/g, '/')
+    .trim();
   return clean.startsWith('/') ? clean : `/${clean}`;
 }
 
@@ -126,6 +141,16 @@ function isBotGateChallenge(status: number, headers: Headers, bodySnippet: strin
   return false;
 }
 
+export interface ExtractLiveProbeOptions {
+  /**
+   * When explicitly `false` (e.g. unauthenticated `runAudit` runs without 2-token BOLA credentials),
+   * omits `bola-two-token-diff` candidates completely so they never waste probe budget or HTTP calls.
+   * When `true` or omitted, `bola-two-token-diff` is queued strictly AFTER all actionable probes
+   * (`dotfile-or-sourcemap`, `cors-wildcard`, `open-redirect`, `bundle-or-rsc-hydration`, `unguarded-route`).
+   */
+  hasBolaTokens?: boolean;
+}
+
 /**
  * Extracts bounded, strictly same-origin, read-only live verification probe
  * candidates from static AppContextGraph routes and static Arc* findings.
@@ -134,7 +159,8 @@ export function extractLiveProbeCandidates(
   appContext: AppContextGraph | undefined,
   staticFindings: readonly AuditFinding[],
   baseUrl: string,
-  maxProbes = DEFAULT_MAX_PROBES
+  maxProbes = DEFAULT_MAX_PROBES,
+  opts?: ExtractLiveProbeOptions
 ): LiveProbeCandidate[] {
   let baseOrigin: string;
   try {
@@ -147,6 +173,7 @@ export function extractLiveProbeCandidates(
 
   const limit = Math.max(1, Math.min(MAX_PROBES_CAP, Math.floor(maxProbes)));
   const candidates: LiveProbeCandidate[] = [];
+  const deferredBolaCandidates: LiveProbeCandidate[] = [];
   const seenKey = new Set<string>();
 
   const push = (c: LiveProbeCandidate) => {
@@ -243,13 +270,13 @@ export function extractLiveProbeCandidates(
         });
       }
     }
-    if (/schema-tenant-scope-omitted|idor|bola|tenant/.test(bc)) {
+    if (opts?.hasBolaTokens !== false && /schema-tenant-scope-omitted|idor|bola|tenant/.test(bc)) {
       const resolved = resolveRouteForFinding(f, appContext, '/api');
       const targetPath = resolved.targetPath || '/api';
       const url = safeJoinSameOrigin(baseOrigin, targetPath);
       if (url) {
         const normFile = f.filePath ? f.filePath.replace(/\\/g, '/') : '';
-        push({
+        deferredBolaCandidates.push({
           kind: 'bola-two-token-diff',
           method: 'GET',
           url,
@@ -297,6 +324,12 @@ export function extractLiveProbeCandidates(
         chainHints: ['database-exfiltration-fusion', 'billing-fraud-fusion', 'hotspot-convergence-fusion']
       });
     }
+  }
+
+  // 3. Deferred BOLA candidates (queued only when authenticated tokens exist, strictly after real probes)
+  for (const bolaCand of deferredBolaCandidates) {
+    if (candidates.length >= limit) break;
+    push(bolaCand);
   }
 
   return candidates;

@@ -81,8 +81,24 @@ export interface ClientPackResult {
 const BINARY_EXTENSIONS = new Set(['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.zip']);
 
 const PACK_FORBIDDEN_PATTERNS: readonly RegExp[] = [
-  /[A-Za-z]:\\Users\\[^\\/\s]+/,
-  /\/Users\/[^/\s]+/,
+  new RegExp('[A-Za-z]:(?:\\\\\\\\|\\\\)[Uu]sers(?:\\\\\\\\|\\\\)[^\\\\/\\s"]+'),
+  new RegExp('[A-Za-z]:/[Uu]sers/[^/\\\\\\s"]+'),
+  /\/Users\/[^/\s"]+/,
+  new RegExp('/home/[^/\\s"]+'),
+  new RegExp('\\bOne' + 'Drive\\b', 'i'),
+  new RegExp(
+    '(?:^|[\\\\/\\s"\'\\x60(\\[])\\.(?:' +
+      'gem' +
+      'ini|' +
+      'clau' +
+      'de|' +
+      'co' +
+      'dex|' +
+      'cur' +
+      'sor)(?=$|[\\\\/\\s"\'\\x60),:;\\]])',
+    'i'
+  ),
+  new RegExp('\\bbr' + 'ain(?:\\\\\\\\|[\\\\/])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\b', 'i'),
   /sk_live_[0-9A-Za-z]{8,}/,
   /sk_test_[0-9A-Za-z]{8,}/,
   /AIza[0-9A-Za-z_-]{20,}/,

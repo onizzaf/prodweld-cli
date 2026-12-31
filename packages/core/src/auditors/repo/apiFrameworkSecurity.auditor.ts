@@ -66,6 +66,22 @@ const SENSITIVE_API_ROUTE_RE =
 const ROUTE_LOCAL_AUTH_RE =
   /\b(?:requireAuth|requireSession|requireAdmin|requireUser|getServerSession|verifySession|verifyJwt|auth\.api\.getSession|supabase\.auth\.getUser|clerkMiddleware|auth\.protect|Depends\s*\()\b/;
 
+// CISA KEV CVE-2026-152654 (CWE-288, signal 79): Alternate-path REST API auth bypass
+const AUTH_BYPASS_NEXT_ACTION_PART =
+  `(?:\\{\\s*(?:return\\s+)?(?:next|NextResponse\\.next)\\s*\\(|return\\s+(?:next|NextResponse\\.next)\\s*\\()`;
+const AUTH_BYPASS_SUBSTRING_URL_RE = new RegExp(
+  `\\bif\\s*\\([^)\\n]{0,180}(?:\\b(?:req\\.(?:url|originalUrl|path)|request\\.url|pathname)(?:\\.(?:toLowerCase|toUpperCase|trim)\\s*\\(\\s*\\))*\\s*(?:\\.includes\\s*\\(\\s*['"\`]\\/[^'"\`\\n]+['"\`]\\s*\\)|\\.indexOf\\s*\\(\\s*['"\`]\\/[^'"\`\\n]+['"\`]\\s*\\)\\s*(?:!==|!=|>=|>)\\s*-?1)|\\/(?!\\^)[^/\\n]*\\\\\\/[^/\\n]+\\/[a-z]*\\.test\\s*\\(\\s*(?:req\\.(?:url|originalUrl|path)|request\\.url|pathname)\\b[^)\\n]*\\))[^)\\n]{0,120}\\)\\s*${AUTH_BYPASS_NEXT_ACTION_PART}`
+);
+const AUTH_BYPASS_RAW_URL_PREFIX_RE = new RegExp(
+  `\\bif\\s*\\([^)\\n]{0,180}\\b(?:req\\.(?:url|originalUrl)|request\\.url)(?:\\.(?:toLowerCase|toUpperCase|trim)\\s*\\(\\s*\\))*\\s*\\.startsWith\\s*\\(\\s*['"\`]\\/[^'"\`\\n]+['"\`]\\s*\\)[^)\\n]{0,120}\\)\\s*${AUTH_BYPASS_NEXT_ACTION_PART}`
+);
+const AUTH_BYPASS_OVERRIDE_HEADER_RE =
+  /['"`](?:x-original-url|x-rewrite-url|x-http-method-override)['"`]/gi;
+const OVERRIDE_HEADER_REJECT_WINDOW_RE =
+  /\b(?:status\s*\(\s*40[03]\b|sendStatus\s*\(\s*40[03]\b|status\s*:\s*40[03]\b|throw\s+new\b|delete\s+[A-Za-z_$][\w$.]*headers)/i;
+const PATH_CANONICALIZATION_GUARD_RE =
+  /\b(?:path\.posix\.normalize|path\.normalize|canonicalPath|normalizePath|decodeURIComponent)\b|\.\.\s*['"`]\)|(?:includes|indexOf)\s*\(\s*['"`]\.\.['"`]\s*\)|\/[^/\n]*\\\.\\\.[^/\n]*\/[a-z]*\.test\s*\(/;
+
 function linearMatcherCoversPath(rawPattern: string, routePath: string): boolean {
   const p = rawPattern.trim();
   const route = routePath.startsWith('/') ? routePath : `/${routePath}`;
@@ -630,6 +646,55 @@ export const auditor: ProdWeldRepoAuditor = {
             line,
             recommendation:
               'Mount an explicit JSON 404 guard before the SPA/HTML catch-all: `app.use("/api", (_req, res) => res.status(404).json({ error: "Not found" }));`.'
+          });
+        }
+      }
+
+      // 7. CISA KEV CVE-2026-152654 (CWE-288): Alternate-path REST API auth bypass in middleware
+      if (MW_AUTH_SIGNAL_RE.test(text) || EXPLICIT_AUTH_MW_NAME_RE.test(text)) {
+        const strippedForAuthBypass = getStrippedCode(file);
+        const substrBypass = AUTH_BYPASS_SUBSTRING_URL_RE.exec(strippedForAuthBypass);
+        const rawPrefixBypass =
+          !substrBypass && !PATH_CANONICALIZATION_GUARD_RE.test(strippedForAuthBypass)
+            ? AUTH_BYPASS_RAW_URL_PREFIX_RE.exec(strippedForAuthBypass)
+            : null;
+        let overrideHeaderBypass: RegExpExecArray | null = null;
+        if (
+          !substrBypass &&
+          !rawPrefixBypass &&
+          /\b(?:next|NextResponse\.next)\s*\(/.test(strippedForAuthBypass)
+        ) {
+          AUTH_BYPASS_OVERRIDE_HEADER_RE.lastIndex = 0;
+          let om: RegExpExecArray | null;
+          while ((om = AUTH_BYPASS_OVERRIDE_HEADER_RE.exec(strippedForAuthBypass)) !== null) {
+            const winStart = Math.max(0, om.index - 40);
+            const winEnd = Math.min(strippedForAuthBypass.length, om.index + 240);
+            const localWin = strippedForAuthBypass.slice(winStart, winEnd);
+            if (!OVERRIDE_HEADER_REJECT_WINDOW_RE.test(localWin)) {
+              overrideHeaderBypass = om;
+              break;
+            }
+          }
+        }
+        const altPathHit = substrBypass ?? rawPrefixBypass ?? overrideHeaderBypass;
+        if (altPathHit) {
+          const line = findLineNumber(text, altPathHit.index);
+          findings.push({
+            id: `middleware-matcher-bypass-alt-path-${normPath}-${line}`,
+            auditorId: AUDITOR_ID,
+            bugClass: 'middleware-matcher-bypass',
+            severity: 'P0',
+            title: `Alternate-path REST API authentication bypass in middleware (${normPath})`,
+            detail: substrBypass
+              ? 'Bypassing auth middleware using substring .includes() on req.url/req.path lets attackers append a public segment in the query string or path suffix (e.g., /api/admin?x=/health) to skip authentication (CWE-288).'
+              : rawPrefixBypass
+                ? 'Bypassing auth middleware via raw unnormalized req.url/req.originalUrl .startsWith() without path canonicalization or dot-segment rejection permits traversal bypasses such as /api/public/../admin (CWE-288).'
+                : 'Trusting client-supplied override headers (X-Original-URL / X-Rewrite-URL / X-HTTP-Method-Override) inside auth middleware allows alternate-path authentication bypasses (CWE-288).',
+            evidence: altPathHit[0].replace(/\s+/g, ' ').slice(0, 120),
+            filePath: normPath,
+            line,
+            recommendation:
+              'Parse with new URL() + path.posix.normalize(), reject dot-segments and override headers, and match exact canonical public route paths before calling next().'
           });
         }
       }

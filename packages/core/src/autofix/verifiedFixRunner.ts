@@ -7,7 +7,15 @@ import { runReproPatchLoop, type CandidateFileEdit } from '../loops/reproPatchLo
 import { loadOrRefreshWarmContext } from '../mcp/warmContextCache.js';
 import { diffReports } from '../report/diff.js';
 import { DEFAULT_IGNORE_DIRS, runAudit } from '../runner/runAudit.js';
-import type { AuditDiffReport, AuditReport, VerificationGateStatus } from '../types.js';
+import type {
+  ArcContextGraphV2,
+  AuditDiffReport,
+  AuditFinding,
+  AuditReport,
+  RepoFileEntry,
+  VerificationGateStatus,
+  WarmContextHandle
+} from '../types.js';
 import {
   planDeterministicCodemods,
   type CodemodProposal,
@@ -15,6 +23,8 @@ import {
 } from './codemodRegistry.js';
 import {
   planMultiFileRecipes,
+  resolveMultiFileRecipeIdsForBugClass,
+  selectApplicableMultiFileRecipeIds,
   type MultiFileRecipeId,
   type RecipeFileEdit,
   type RecipePlanResult
@@ -34,8 +44,14 @@ export interface VerifiedAutoFixOptions {
   apply?: boolean;
   /** Optional subset of codemod IDs to run independently (filtered before chaining edits). */
   codemodIds?: readonly DeterministicCodemodId[];
-  /** Optional subset of Wave H multi-file chain-breaker recipe IDs to execute. */
+  /** Optional subset of Wave H multi-file chain-breaker recipe IDs to execute. When omitted (and codemodIds is omitted), applicable MULTI_FILE_RECIPE_IDS are auto-selected. */
   recipeIds?: readonly MultiFileRecipeId[];
+  /** Optional bugClass filter shared identically across preview and apply planning to guarantee planDigest parity. */
+  bugClass?: string;
+  /** Disable automatic multi-file recipe selection when recipeIds is omitted. Default true. */
+  autoSelectRecipes?: boolean;
+  /** Optional pre-warmed repository context handle to avoid redundant repo walks before applying edits. */
+  warmContext?: WarmContextHandle;
   /** Optional TOCTOU file content SHA-256 locks keyed by relative POSIX path (`null` = expect non-existent). */
   expectedBeforeSha256?: Readonly<Record<string, string | null>>;
   /** Optional planDigest from a dry-run preview; when provided, rejects if the planned codemod diff drifted. */
@@ -114,6 +130,187 @@ export interface VerifiedAutoFixResult {
   diff: AuditDiffReport;
 }
 
+export interface PlanAutoFixBundleOptions {
+  repoRoot: string;
+  files: readonly RepoFileEntry[];
+  findings: readonly AuditFinding[];
+  appContext: ArcContextGraphV2;
+  staticDir?: string;
+  bugClass?: string;
+  codemodIds?: readonly DeterministicCodemodId[];
+  recipeIds?: readonly MultiFileRecipeId[];
+  autoSelectRecipes?: boolean;
+  online?: boolean;
+  syncLockfile?: boolean;
+  maxChangedFiles?: number;
+}
+
+export interface MergedBundleFileEdit {
+  filePath: string;
+  bugClass?: string;
+  description: string;
+  beforeContent: string | null;
+  afterContent: string;
+  sourceId: string;
+}
+
+export interface PlannedAutoFixBundle {
+  proposals: CodemodProposal[];
+  effectiveRecipeIds: readonly MultiFileRecipeId[];
+  recipeResults: RecipePlanResult[];
+  recipeEdits: RecipeFileEdit[];
+  planDigest: string;
+  mergedFileEdits: MergedBundleFileEdit[];
+}
+
+function normalizeRelPosix(raw: string): string {
+  return raw.replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+/**
+ * Canonical single-source-of-truth planner shared by `/api/autofix/preview`, `/api/autofix/apply`,
+ * `runVerifiedAutoFixWithChainZeroGate`, `runAutoFixLoop`, and `--pr-comment` so every caller
+ * produces 100% identical virtual-overlay edits and `planDigest` across any combination of
+ * `bugClass`, `codemodIds`, and `recipeIds`.
+ */
+export async function planAutoFixBundle(
+  opts: PlanAutoFixBundleOptions
+): Promise<PlannedAutoFixBundle> {
+  const requestedBugClass = opts.bugClass?.trim() || undefined;
+  const shouldPlanCodemods = opts.codemodIds !== undefined || opts.recipeIds === undefined;
+
+  let proposals: CodemodProposal[] = shouldPlanCodemods
+    ? planDeterministicCodemods({
+        repoRoot: opts.repoRoot,
+        files: opts.files,
+        findings: opts.findings,
+        staticDir: opts.staticDir,
+        codemodIds: opts.codemodIds
+      })
+    : [];
+  if (requestedBugClass) {
+    proposals = proposals.filter((p) => p.bugClass === requestedBugClass);
+  }
+
+  const effectiveRecipeIds: readonly MultiFileRecipeId[] =
+    opts.recipeIds !== undefined
+      ? opts.recipeIds
+      : opts.codemodIds !== undefined
+        ? []
+        : opts.autoSelectRecipes === false
+          ? []
+          : requestedBugClass
+            ? resolveMultiFileRecipeIdsForBugClass(requestedBugClass)
+            : selectApplicableMultiFileRecipeIds(opts.findings, opts.appContext);
+
+  let recipeResults: RecipePlanResult[] = [];
+  const recipeEdits: RecipeFileEdit[] = [];
+  if (effectiveRecipeIds.length > 0) {
+    // Overlay already-planned single-file codemod edits onto virtual files so multi-file
+    // recipes compose cleanly without clobbering codemod edits, and exclude (file, bugClass)
+    // pairs already handled by a codemod.
+    const codemodAfterByFile = new Map<string, string>();
+    const codemodHandledFileBugClass = new Set<string>();
+    for (const p of proposals) {
+      const norm = normalizeRelPosix(p.filePath);
+      codemodAfterByFile.set(norm, p.afterContent);
+      codemodHandledFileBugClass.add(`${norm}::${p.bugClass}`);
+    }
+    const recipeInputFiles: readonly RepoFileEntry[] =
+      codemodAfterByFile.size > 0
+        ? opts.files.map((f) => {
+            const norm = normalizeRelPosix(f.relPath);
+            const patched = codemodAfterByFile.get(norm);
+            if (patched === undefined) return f;
+            return {
+              ...f,
+              sizeBytes: Buffer.byteLength(patched, 'utf8'),
+              readText: () => patched
+            };
+          })
+        : opts.files;
+
+    const recipeInputFindings = opts.findings.filter((f) => {
+      if (requestedBugClass && f.bugClass !== requestedBugClass) return false;
+      if (
+        proposals.length > 0 &&
+        f.filePath &&
+        codemodHandledFileBugClass.has(`${normalizeRelPosix(f.filePath)}::${f.bugClass}`)
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    recipeResults = await planMultiFileRecipes({
+      repoRoot: opts.repoRoot,
+      files: recipeInputFiles,
+      findings: recipeInputFindings,
+      appContext: opts.appContext,
+      recipeIds: effectiveRecipeIds,
+      online: opts.online ?? false,
+      syncLockfile: opts.syncLockfile ?? false,
+      maxChangedFiles: opts.maxChangedFiles
+    });
+    for (const rr of recipeResults) {
+      recipeEdits.push(...rr.edits);
+    }
+  }
+
+  const planDigest = computePlanDigest(proposals, recipeEdits);
+
+  // Merge codemod + recipe edits per normalized file while preserving the original pre-patch
+  // beforeContent (critical when both a codemod and a recipe modify the same file).
+  const mergedByFile = new Map<string, MergedBundleFileEdit>();
+  for (const p of proposals) {
+    const norm = normalizeRelPosix(p.filePath);
+    const existing = mergedByFile.get(norm);
+    if (existing) {
+      existing.afterContent = p.afterContent;
+      existing.description = `${existing.description}; ${p.description}`;
+      existing.sourceId = `${existing.sourceId}+${p.codemodId}`;
+    } else {
+      mergedByFile.set(norm, {
+        filePath: norm,
+        bugClass: p.bugClass,
+        description: p.description,
+        beforeContent: p.beforeContent,
+        afterContent: p.afterContent,
+        sourceId: p.codemodId
+      });
+    }
+  }
+  for (const rr of recipeResults) {
+    for (const e of rr.edits) {
+      const norm = normalizeRelPosix(e.relPath);
+      const existing = mergedByFile.get(norm);
+      if (existing) {
+        existing.afterContent = e.afterContent;
+        existing.description = `${existing.description}; ${e.description}`;
+        existing.sourceId = `${existing.sourceId}+${rr.recipeId}`;
+      } else {
+        mergedByFile.set(norm, {
+          filePath: norm,
+          ...(requestedBugClass ? { bugClass: requestedBugClass } : {}),
+          description: e.description,
+          beforeContent: e.beforeContent,
+          afterContent: e.afterContent,
+          sourceId: rr.recipeId
+        });
+      }
+    }
+  }
+
+  return {
+    proposals,
+    effectiveRecipeIds,
+    recipeResults,
+    recipeEdits,
+    planDigest,
+    mergedFileEdits: [...mergedByFile.values()]
+  };
+}
+
 export function computePlanDigest(
   proposals: readonly CodemodProposal[],
   recipeEdits: readonly RecipeFileEdit[] = []
@@ -123,13 +320,13 @@ export function computePlanDigest(
       kind: 'codemod',
       codemodId: p.codemodId,
       bugClass: p.bugClass,
-      filePath: p.filePath,
+      filePath: normalizeRelPosix(p.filePath),
       beforeSha: crypto.createHash('sha256').update(p.beforeContent, 'utf8').digest('hex'),
       afterSha: crypto.createHash('sha256').update(p.afterContent, 'utf8').digest('hex')
     })),
     ...recipeEdits.map((e) => ({
       kind: 'recipe',
-      filePath: e.relPath,
+      filePath: normalizeRelPosix(e.relPath),
       beforeSha:
         e.beforeContent !== null
           ? crypto.createHash('sha256').update(e.beforeContent, 'utf8').digest('hex')
@@ -310,47 +507,33 @@ export async function runVerifiedAutoFixWithChainZeroGate(
 
   try {
     const headSha = readGitHeadSha(repoRoot);
+    const warm =
+      opts.warmContext ?? loadOrRefreshWarmContext(repoRoot, { ignoreDirs, ignoreFiles });
+    const files = warm.files;
     const before: AuditReport = await runAudit({
-      tier: 'fast',
+      tier: opts.tier ?? 'fast',
       repoPath: repoRoot,
       ignoreDirs,
       ignoreFiles,
-      outDir: outBefore
+      outDir: outBefore,
+      warmContext: warm
     });
 
-    const warm = loadOrRefreshWarmContext(repoRoot, { ignoreDirs, ignoreFiles });
-    const files = warm.files;
-    const shouldPlanCodemods = opts.codemodIds !== undefined || opts.recipeIds === undefined;
-    const proposals = shouldPlanCodemods
-      ? planDeterministicCodemods({
-          repoRoot,
-          files,
-          findings: before.findings,
-          staticDir: opts.staticDir,
-          codemodIds: opts.codemodIds
-        })
-      : [];
-
-    let recipeResults: RecipePlanResult[] = [];
-    const recipeEdits: RecipeFileEdit[] = [];
-    if (opts.recipeIds && opts.recipeIds.length > 0) {
-      const appContext = warm.appContext;
-      recipeResults = await planMultiFileRecipes({
-        repoRoot,
-        files,
-        findings: before.findings,
-        appContext,
-        recipeIds: opts.recipeIds,
-        online: opts.online ?? false,
-        syncLockfile: opts.syncLockfile ?? false,
-        maxChangedFiles: opts.maxChangedFiles
-      });
-      for (const rr of recipeResults) {
-        recipeEdits.push(...rr.edits);
-      }
-    }
-
-    const planDigest = computePlanDigest(proposals, recipeEdits);
+    const bundle = await planAutoFixBundle({
+      repoRoot,
+      files,
+      findings: before.findings,
+      appContext: warm.appContext,
+      staticDir: opts.staticDir,
+      bugClass: opts.bugClass,
+      codemodIds: opts.codemodIds,
+      recipeIds: opts.recipeIds,
+      autoSelectRecipes: opts.autoSelectRecipes,
+      online: opts.online,
+      syncLockfile: opts.syncLockfile,
+      maxChangedFiles: opts.maxChangedFiles
+    });
+    const { proposals, effectiveRecipeIds, recipeResults, recipeEdits, planDigest } = bundle;
     const chainsBefore = before.summary.compoundChainCount ?? 0;
 
     if (opts.expectedHeadSha && headSha !== opts.expectedHeadSha) {
@@ -443,23 +626,27 @@ export async function runVerifiedAutoFixWithChainZeroGate(
     // Snapshot observed file SHA-256 hashes & enforce caller-supplied TOCTOU expectedBeforeSha256 lock
     const observedBeforeShaByFile = new Map<string, string | null>();
     const allRelPaths = new Set<string>([
-      ...proposals.map((p) => p.filePath),
-      ...recipeEdits.map((e) => e.relPath),
-      ...Object.keys(opts.expectedBeforeSha256 ?? {})
+      ...proposals.map((p) => normalizeRelPosix(p.filePath)),
+      ...recipeEdits.map((e) => normalizeRelPosix(e.relPath)),
+      ...Object.keys(opts.expectedBeforeSha256 ?? {}).map((k) => normalizeRelPosix(k))
     ]);
     for (const relPath of allRelPaths) {
       const absTarget = path.join(repoRoot, relPath);
       const currentSha = fs.existsSync(absTarget) ? sha256Buffer(fs.readFileSync(absTarget)) : null;
       observedBeforeShaByFile.set(relPath, currentSha);
+      const expectedEntry =
+        opts.expectedBeforeSha256 && relPath in opts.expectedBeforeSha256
+          ? opts.expectedBeforeSha256[relPath]
+          : undefined;
       if (opts.expectedBeforeSha256 && relPath in opts.expectedBeforeSha256) {
-        if (currentSha !== opts.expectedBeforeSha256[relPath]) {
+        if (currentSha !== expectedEntry) {
           const emptyDiff = diffReports(before, before);
           return {
             outcome: 'REJECTED_TOCTOU_HASH_DRIFT',
             accepted: false,
             appliedToTarget: false,
             rolledBack: false,
-            reason: `TOCTOU hash drift on ${relPath}: expected ${String(opts.expectedBeforeSha256[relPath])}, found ${String(currentSha)}.`,
+            reason: `TOCTOU hash drift on ${relPath}: expected ${String(expectedEntry)}, found ${String(currentSha)}.`,
             planDigest,
             ...(headSha ? { headSha } : {}),
             proposalsPlanned: proposals,
@@ -490,11 +677,11 @@ export async function runVerifiedAutoFixWithChainZeroGate(
     const finalContentByFile = new Map<string, string>();
     const appliedProposals: CodemodProposal[] = [];
     for (const prop of proposals) {
-      finalContentByFile.set(prop.filePath, prop.afterContent);
+      finalContentByFile.set(normalizeRelPosix(prop.filePath), prop.afterContent);
       appliedProposals.push(prop);
     }
     for (const edit of recipeEdits) {
-      finalContentByFile.set(edit.relPath, edit.afterContent);
+      finalContentByFile.set(normalizeRelPosix(edit.relPath), edit.afterContent);
     }
     const candidateEdits: CandidateFileEdit[] = [...finalContentByFile.entries()].map(
       ([relPath, content]) => ({ relPath, content })
@@ -514,7 +701,7 @@ export async function runVerifiedAutoFixWithChainZeroGate(
 
     const rescanTier: 'fast' | 'push' | 'release' =
       opts.tier ??
-      (opts.recipeIds?.includes('workspace-synced-reachable-cve-bump') ? 'push' : 'fast');
+      (effectiveRecipeIds.includes('workspace-synced-reachable-cve-bump') ? 'push' : 'fast');
 
     let after: AuditReport = before;
     let diff: AuditDiffReport = diffReports(before, before);
@@ -547,12 +734,22 @@ export async function runVerifiedAutoFixWithChainZeroGate(
         diff = diffReports(before, after);
         const chainsNow = after.summary.compoundChainCount ?? 0;
         const newChainsNow = diff.newCompoundChains?.length ?? 0;
-        const ok = diff.newRegressions.length === 0 && newChainsNow === 0 && chainsNow <= chainsBefore;
+        const beforeInvIds = new Set(
+          before.findings.filter((f) => f.auditorId === 'invariants-v1').map((f) => f.id)
+        );
+        const newInvariantViolations = after.findings.filter(
+          (f) => f.auditorId === 'invariants-v1' && !beforeInvIds.has(f.id)
+        );
+        const ok =
+          diff.newRegressions.length === 0 &&
+          newChainsNow === 0 &&
+          chainsNow <= chainsBefore &&
+          newInvariantViolations.length === 0;
         return {
           passed: ok,
           output: ok
             ? `WeldDiff clean: score ${before.summary.score} -> ${after.summary.score}, chains ${chainsBefore} -> ${chainsNow}, 0 regressions`
-            : `WeldDiff regression: newRegressions=${diff.newRegressions.length}, chains ${chainsBefore} -> ${chainsNow}`
+            : `WeldDiff regression: newRegressions=${diff.newRegressions.length}, chains ${chainsBefore} -> ${chainsNow}, newInvariants=${newInvariantViolations.length}`
         };
       },
       runRegressionSuite: async () => {
@@ -649,11 +846,18 @@ export async function runVerifiedAutoFixWithChainZeroGate(
       }
     }
 
+    const beforeInvariantIds = new Set(
+      before.findings.filter((f) => f.auditorId === 'invariants-v1').map((f) => f.id)
+    );
+    const introducedInvariantViolation = after.findings.some(
+      (f) => f.auditorId === 'invariants-v1' && !beforeInvariantIds.has(f.id)
+    );
     const forbiddenMarkerViolations = patchLoopRes.policyViolations.filter((v) =>
       v.includes('Forbidden weakening marker')
     );
     const chainZeroFailure = Boolean(opts.requireChainZero) && !chainZeroProven;
-    const accepted = patchLoopRes.accepted && !chainZeroFailure && !liveRegression;
+    const accepted =
+      patchLoopRes.accepted && !chainZeroFailure && !liveRegression && !introducedInvariantViolation;
 
     let appliedToTarget = false;
     let rolledBack = false;
@@ -677,6 +881,9 @@ export async function runVerifiedAutoFixWithChainZeroGate(
         fails.push(
           `required verification gate skipped (typecheck=${typecheckStatus}: ${typecheckRes.output}, tests=${testsStatus}: ${testsRes.output})`
         );
+      } else if (introducedInvariantViolation) {
+        outcome = 'REJECTED_INVARIANT_VIOLATION';
+        fails.push('introduced blocking architecture invariant violation');
       } else if (forbiddenMarkerViolations.length > 0) {
         outcome = 'REJECTED_FORBIDDEN_MARKER';
         fails.push(`forbidden weakening marker rejected (${forbiddenMarkerViolations.join(', ')})`);

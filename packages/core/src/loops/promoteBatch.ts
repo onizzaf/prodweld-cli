@@ -13,6 +13,7 @@ import {
 } from '../exchange/gapLaneRouter.js';
 import {
   loadGapInbox,
+  refreshDiscoveryDigest,
   renderGapBacklogMarkdown,
   resolveExchangeDir,
   sortGapsForQueue,
@@ -438,9 +439,18 @@ export async function buildGapPromotionBatchPlan(
     .filter((p) => p.status === 'accepted')
     .sort((a, b) => b.coOccurrenceCount - a.coOccurrenceCount || a.proposalId.localeCompare(b.proposalId));
 
+  const toPortablePath = (p: string): string => {
+    const rel = path.relative(rootDir, p);
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      return rel.split(path.sep).join('/');
+    }
+    if (!rel) return '.';
+    return path.basename(p);
+  };
+
   const partialPlan: Omit<GapPromotionBatchPlan, 'executionBrief'> = {
     generatedAt: nowIso,
-    exchangeDir,
+    exchangeDir: toPortablePath(exchangeDir),
     recommendedBranch,
     highestAutoId,
     nextAutoId: `AUTO-${highestAutoId + 1}`,
@@ -695,6 +705,9 @@ export async function verifyAndCloseImplementedGaps(
     };
     writeUtf8Atomic(inboxPath, `${JSON.stringify(nextInbox, null, 2)}\n`);
     writeUtf8Atomic(backlogPath, renderGapBacklogMarkdown(nextInbox));
+    await refreshDiscoveryDigest(exchangeDir, nowIso);
+  } else if (closed.length > 0 && unverified.length === 0) {
+    await refreshDiscoveryDigest(exchangeDir, nowIso);
   }
 
   const ok = unverified.length === 0;

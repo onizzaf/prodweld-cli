@@ -1,4 +1,4 @@
-import { findCallExpressions } from '../../analysis/astHelper.js';
+import { findCallExpressions, parseSourceFile } from '../../analysis/astHelper.js';
 import {
   CROSS_SERVER_SHADOWING_RE,
   DESTRUCTIVE_TOOL_NAME_RE,
@@ -66,9 +66,48 @@ const LOOP_NUMERIC_GUARD_RE =
 const LLM_OUTPUT_EXTRACT_RE =
   /JSON\.parse\s*\(|\.text\s*\(\s*\)|choices\[0\]\.message\.content|content\[0\]\.text/;
 const GEN_HTML_SAFETY_RE =
-  /\/<[^>]+>\/|containsHtml|stripHtml|sanitizeHtml|DOMPurify|escapeHtml|hasHtml|hasHtmlMarkup|containsHtmlMarkup/i;
+  /\/<[^>]+>\/|\/<(?:script|iframe|svg|img|a\b|\\\/?\??\[a-z)|containsHtml|stripHtml|sanitizeHtml|DOMPurify|escapeHtml|hasHtml|hasHtmlMarkup|containsHtmlMarkup/i;
 const GEN_BRANDING_OR_SHAPE_RE =
   /containsVendorBranding|forbiddenBranding|vendorBranding|stripBranding|Array\.isArray|typeof\s+[^;\n]{1,40}===\s*['"]object['"]/i;
+
+// Signal 77: AI/LLM output safety filter obfuscation hardening (zero-width/bidi/tag chars, case-sensitive acronyms, hidden links/PII)
+const LLM_SAFETY_FILTER_DECL_RE =
+  /\b(?:(?:async\s+)?function\s+(?:validate|sanitize|filter|check|moderate|isSafe|hasUnsafe|containsForbidden|guard)[A-Za-z0-9_]*(?:Llm|Model(?:Output|Response)|Gen(?:erative)?(?:Output|Response|Text)|Prompt(?:Output|Safety|Leak|Text|Injection)?|Ai(?:Output|Response|Text|Safety|Content)|Chat(?:Output|Response|Safety)|OutputSafety|ResponseSafety|VendorBranding|ForbiddenBranding|ContentSafety|Moderation|SafetyFilter)[A-Za-z0-9_]*\s*\(|(?:const|let|var)\s+(?:validate|sanitize|filter|check|moderate|isSafe|hasUnsafe|containsForbidden|guard)[A-Za-z0-9_]*(?:Llm|Model(?:Output|Response)|Gen(?:erative)?(?:Output|Response|Text)|Prompt(?:Output|Safety|Leak|Text|Injection)?|Ai(?:Output|Response|Text|Safety|Content)|Chat(?:Output|Response|Safety)|OutputSafety|ResponseSafety|VendorBranding|ForbiddenBranding|ContentSafety|Moderation|SafetyFilter)[A-Za-z0-9_]*\s*=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>))/;
+const LLM_FILTER_TEXT_CHECK_RE = /\.(?:test|match|includes|search)\s*\(/;
+const LLM_SAFETY_SEMANTIC_SIGNAL_RE =
+  /\b(?:openai|chatgpt|claude|anthropic|gemini|blocklist|denylist|forbidden|moderation|unsafe|safety|pii|ssn|vendorBranding|forbiddenBranding|prompt|markdown)\b|\/<[^>]+>\/|\/<(?:script|iframe|svg|img|a\b)/i;
+const VALID_NFKC_NORM_RE = /\bnormalize\s*\(\s*['"`]NFKC['"`]\s*\)/;
+const UNICODE_CF_STRIP_RE = /\\p\{(?:Cf|Format)\}/;
+const UNICODE_ZW_RANGE_RE = /\\u200[b-fB-F]|\\u[fF][eE][fF][fF]/;
+const UNICODE_BIDI_RANGE_RE = /\\u202[a-eA-E]/;
+const UNICODE_TAG_OR_FORMAT_RANGE_RE = /\\u\{[eE]00[0-7][0-9a-fA-F]\}|0x[eE]0000|\\u206[0-9a-fA-F]/i;
+
+function hasFullUnicodeObfuscationNormalization(code: string): boolean {
+  if (!VALID_NFKC_NORM_RE.test(code)) return false;
+  if (UNICODE_CF_STRIP_RE.test(code)) return true;
+  return (
+    UNICODE_ZW_RANGE_RE.test(code) &&
+    UNICODE_BIDI_RANGE_RE.test(code) &&
+    UNICODE_TAG_OR_FORMAT_RANGE_RE.test(code)
+  );
+}
+const CASE_FOLD_NORM_RE = /\.(?:toLowerCase|toUpperCase|toLocaleLowerCase)\s*\(\s*\)/;
+const CASE_SENSITIVE_TERM_INCLUDES_RE =
+  /\.includes\s*\(\s*['"](?:[^'"]*[A-Z]{2,}[^'"]*|OpenAI|ChatGPT|Claude|Anthropic|Gemini|Google|GPT|SSN|PII|API_KEY|Bearer)['"]\s*\)/;
+const CASE_SENSITIVE_BLOCKLIST_RE =
+  /\b(?:BLOCKLIST|FORBIDDEN|DENYLIST|BANNED|BRANDING|SAFETY|PII)[A-Z0-9_]*\s*=\s*\/[^/\n]+\/(?![a-z]*i)/;
+const HIDDEN_LINK_OR_MARKDOWN_GUARD_RE =
+  /javascript:|\\\[[^\]]*\\\]\\\(|https?:\\\/\\\/|\b(?:stripMarkdownLinks|stripLinks|rejectLinks|containsLink|hasHiddenLink|markdownLink)\b/i;
+const PII_FILTER_GUARD_RE =
+  /\b(?:redactPii|stripPii|containsPii|hasPii|maskPii|piiPattern|ssnRegex|emailRegex|phoneRegex)\b|\\b\\d\{3\}-\\d\{2\}-\\d\{4\}|@\S+\\\./i;
+
+// GHSA CWE-409: Multimodal image memory exhaustion / unbounded VLM media inputs
+const MULTIMODAL_IMAGE_PAYLOAD_RE =
+  /\b(?:image_url|inlineData|inline_data)\b|\btype\s*:\s*['"](?:image|image_url|input_image)['"]|\bmedia_type\s*:\s*['"]image\//;
+const DYNAMIC_IMAGE_SOURCE_RE =
+  /\b(?:req\.|request\.|body\.|file\b|files\b|buffer\b|base64|dataUrl|imageUrl|imgUrl|imageBase64|formData|upload|attachment|toString\s*\(\s*['"]base64['"]\s*\))/i;
+const IMAGE_SIZE_OR_PIXEL_GUARD_RE =
+  /\b(?:maxImageBytes|MAX_IMAGE_BYTES|MAX_IMAGE_SIZE|MAX_FILE_SIZE|MAX_UPLOAD_BYTES|maxBytes|maxPixels|MAX_PIXELS|maxDimension|MAX_DIMENSION|byteLength|contentLength|fileSize)\b|\b(?:image|img|file|buf|buffer|base64|data|bytes|payload|blob|attachment)[A-Za-z0-9_]*\.(?:size|length|byteLength)\s*(?:>|>=|<|<=)|\.(?:size|length)\s*(?:>|>=)\s*(?:[1-9]\d{2,}|[1-9]_\d{3}|\bMAX_[A-Z0-9_]+|\bmax[A-Z][A-Za-z0-9_]*)|\bdetail\s*:\s*['"]low['"]|\bsharp\s*\(|\bresize\s*\(/i;
 
 // 12. Wave I: Toxic 3-leg agentic dataflows & LLM tenantId confusion
 const AGENT_UNTRUSTED_INPUT_RE =
@@ -232,14 +271,300 @@ function hasNonCommentMatch(text: string, re: RegExp): boolean {
   return false;
 }
 
+const TOKEN_LIMIT_PROP_NAMES = new Set([
+  'max_tokens',
+  'max_completion_tokens',
+  'maxOutputTokens',
+  'maxTokens'
+]);
+
+function isDisablingTokenValue(ts: any, expr: any): boolean {
+  if (!expr) return true;
+  let cur = expr;
+  while (cur && (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur))) {
+    cur = cur.expression;
+  }
+  if (!cur) return true;
+  if (cur.kind === ts.SyntaxKind.NullKeyword) return true;
+  if (ts.isIdentifier(cur) && (cur.text === 'undefined' || cur.text === 'Infinity' || cur.text === 'NaN')) {
+    return true;
+  }
+  if (
+    ts.isPropertyAccessExpression(cur) &&
+    ts.isIdentifier(cur.expression) &&
+    cur.expression.text === 'Number' &&
+    (cur.name.text === 'POSITIVE_INFINITY' || cur.name.text === 'NaN')
+  ) {
+    return true;
+  }
+  if (ts.isNumericLiteral(cur) && Number(cur.text) <= 0) return true;
+  if (
+    ts.isPrefixUnaryExpression(cur) &&
+    cur.operator === ts.SyntaxKind.MinusToken &&
+    ts.isNumericLiteral(cur.operand)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function getPropKeyName(ts: any, prop: any): string | null {
+  if (ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop)) {
+    const n = prop.name;
+    if (ts.isIdentifier(n) || ts.isStringLiteral(n)) return n.text;
+  }
+  return null;
+}
+
+function bindingPatternContainsName(ts: any, bindingName: any, identName: string): boolean {
+  if (!bindingName) return false;
+  if (ts.isIdentifier(bindingName)) return bindingName.text === identName;
+  if (ts.isObjectBindingPattern(bindingName) || ts.isArrayBindingPattern(bindingName)) {
+    for (const el of bindingName.elements ?? []) {
+      if (ts.isBindingElement(el) && bindingPatternContainsName(ts, el.name, identName)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function findLocalObjectLiteralBinding(
+  ts: any,
+  callNode: any,
+  identName: string,
+  mutatedIdents: ReadonlySet<string>,
+  isThisProp = false
+): any | null {
+  const mutKey = isThisProp ? `this.${identName}` : identName;
+  if (mutatedIdents.has(mutKey) || mutatedIdents.has(identName)) return null;
+  let cur = callNode.parent;
+  while (cur) {
+    if (!isThisProp) {
+      if (
+        ts.isFunctionDeclaration(cur) ||
+        ts.isFunctionExpression(cur) ||
+        ts.isArrowFunction(cur) ||
+        ts.isMethodDeclaration(cur) ||
+        ts.isConstructorDeclaration(cur) ||
+        ts.isGetAccessorDeclaration(cur) ||
+        ts.isSetAccessorDeclaration(cur)
+      ) {
+        for (const param of cur.parameters ?? []) {
+          if (bindingPatternContainsName(ts, param.name, identName)) {
+            return null;
+          }
+        }
+      }
+      if (ts.isBlock(cur) || ts.isSourceFile(cur)) {
+        for (let i = (cur.statements?.length ?? 0) - 1; i >= 0; i--) {
+          const stmt = cur.statements[i];
+          if (stmt.pos >= callNode.pos) continue;
+          if (ts.isVariableStatement(stmt)) {
+            for (const decl of stmt.declarationList.declarations) {
+              if (!bindingPatternContainsName(ts, decl.name, identName)) continue;
+              if (ts.isIdentifier(decl.name) && decl.name.text === identName && decl.initializer) {
+                let init = decl.initializer;
+                while (init && (ts.isParenthesizedExpression(init) || ts.isAsExpression(init))) {
+                  init = init.expression;
+                }
+                if (ts.isObjectLiteralExpression(init)) return init;
+              }
+              // Shadowed by a non-object-literal declaration in inner scope — stop walking outer scopes
+              return null;
+            }
+          }
+        }
+      }
+    } else if (ts.isClassLike(cur)) {
+      for (const member of cur.members ?? []) {
+        if (
+          ts.isPropertyDeclaration(member) &&
+          member.name &&
+          ts.isIdentifier(member.name) &&
+          member.name.text === identName &&
+          member.initializer
+        ) {
+          let init = member.initializer;
+          while (init && (ts.isParenthesizedExpression(init) || ts.isAsExpression(init))) {
+            init = init.expression;
+          }
+          if (ts.isObjectLiteralExpression(init)) return init;
+          return null;
+        }
+      }
+      return null;
+    }
+    cur = cur.parent;
+  }
+  return null;
+}
+
+function inspectObjectLiteralTokenCap(
+  ts: any,
+  objLit: any,
+  callNode: any,
+  mutatedIdents: ReadonlySet<string>,
+  depth = 0
+): 'set' | 'unset' | 'none' {
+  if (!objLit || !ts.isObjectLiteralExpression(objLit) || depth > 2) return 'none';
+  let state: 'set' | 'unset' | 'none' = 'none';
+  for (const prop of objLit.properties) {
+    if (ts.isSpreadAssignment(prop)) {
+      let expr = prop.expression;
+      while (expr && (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr))) {
+        expr = expr.expression;
+      }
+      let nested: 'set' | 'unset' | 'none' = 'none';
+      if (ts.isObjectLiteralExpression(expr)) {
+        nested = inspectObjectLiteralTokenCap(ts, expr, callNode, mutatedIdents, depth + 1);
+      } else if (ts.isIdentifier(expr)) {
+        const bound = findLocalObjectLiteralBinding(ts, callNode, expr.text, mutatedIdents, false);
+        if (bound) nested = inspectObjectLiteralTokenCap(ts, bound, callNode, mutatedIdents, depth + 1);
+      } else if (
+        ts.isPropertyAccessExpression(expr) &&
+        expr.expression.kind === ts.SyntaxKind.ThisKeyword &&
+        ts.isIdentifier(expr.name)
+      ) {
+        const bound = findLocalObjectLiteralBinding(ts, callNode, expr.name.text, mutatedIdents, true);
+        if (bound) nested = inspectObjectLiteralTokenCap(ts, bound, callNode, mutatedIdents, depth + 1);
+      }
+      if (nested !== 'none') state = nested;
+      continue;
+    }
+    const key = getPropKeyName(ts, prop);
+    if (!key) continue;
+    if (TOKEN_LIMIT_PROP_NAMES.has(key)) {
+      if (ts.isShorthandPropertyAssignment(prop)) {
+        state = 'set';
+      } else if (ts.isPropertyAssignment(prop)) {
+        state = isDisablingTokenValue(ts, prop.initializer) ? 'unset' : 'set';
+      }
+    } else if (key === 'generationConfig' && ts.isPropertyAssignment(prop)) {
+      let genInit = prop.initializer;
+      while (genInit && (ts.isParenthesizedExpression(genInit) || ts.isAsExpression(genInit))) {
+        genInit = genInit.expression;
+      }
+      if (ts.isObjectLiteralExpression(genInit)) {
+        const nested = inspectObjectLiteralTokenCap(ts, genInit, callNode, mutatedIdents, depth + 1);
+        if (nested !== 'none') state = nested;
+      }
+    }
+  }
+  return state;
+}
+
+function objectLiteralHasTokenCap(
+  ts: any,
+  objLit: any,
+  callNode: any,
+  mutatedIdents: ReadonlySet<string>,
+  depth = 0
+): boolean {
+  return inspectObjectLiteralTokenCap(ts, objLit, callNode, mutatedIdents, depth) === 'set';
+}
+
+function getMutationRootKey(ts: any, expr: any): string | null {
+  let c = expr;
+  while (c && (ts.isParenthesizedExpression(c) || ts.isAsExpression(c) || ts.isNonNullExpression(c))) {
+    c = c.expression;
+  }
+  while (c && (ts.isPropertyAccessExpression(c) || ts.isElementAccessExpression(c))) {
+    if (
+      ts.isPropertyAccessExpression(c) &&
+      c.expression.kind === ts.SyntaxKind.ThisKeyword &&
+      ts.isIdentifier(c.name)
+    ) {
+      return `this.${c.name.text}`;
+    }
+    c = c.expression;
+  }
+  return c && ts.isIdentifier(c) ? c.text : null;
+}
+
+function getAstCallHasSpreadTokenCap(text: string, filePath: string, targetLine: number): boolean {
+  const parsed = parseSourceFile(filePath, text);
+  if (!parsed) return false;
+  const { ts, sourceFile } = parsed;
+
+  const mutatedIdents = new Set<string>();
+  const collectMutations = (node: any): void => {
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+    ) {
+      const rootKey = getMutationRootKey(ts, node.left);
+      if (rootKey) mutatedIdents.add(rootKey);
+    }
+    if (ts.isDeleteExpression(node)) {
+      const rootKey = getMutationRootKey(ts, node.expression);
+      if (rootKey) mutatedIdents.add(rootKey);
+    }
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      ts.isIdentifier(node.expression.expression) &&
+      node.expression.expression.text === 'Object' &&
+      (node.expression.name.text === 'assign' || node.expression.name.text === 'defineProperty') &&
+      node.arguments?.[0]
+    ) {
+      const rootKey = getMutationRootKey(ts, node.arguments[0]);
+      if (rootKey) mutatedIdents.add(rootKey);
+    }
+    ts.forEachChild(node, collectMutations);
+  };
+  collectMutations(sourceFile);
+
+  let foundCapped = false;
+  const visit = (node: any): void => {
+    if (foundCapped) return;
+    if (ts.isCallExpression(node)) {
+      const startLine = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+      const exprEndLine = sourceFile.getLineAndCharacterOfPosition(node.expression.getEnd()).line + 1;
+      if (targetLine >= startLine && targetLine <= exprEndLine) {
+        const arg0 = node.arguments?.[0];
+        if (arg0) {
+          let unwrapped = arg0;
+          while (unwrapped && (ts.isParenthesizedExpression(unwrapped) || ts.isAsExpression(unwrapped))) {
+            unwrapped = unwrapped.expression;
+          }
+          if (ts.isObjectLiteralExpression(unwrapped)) {
+            if (objectLiteralHasTokenCap(ts, unwrapped, node, mutatedIdents)) {
+              foundCapped = true;
+              return;
+            }
+          } else if (ts.isIdentifier(unwrapped)) {
+            const bound = findLocalObjectLiteralBinding(ts, node, unwrapped.text, mutatedIdents, false);
+            if (bound && objectLiteralHasTokenCap(ts, bound, node, mutatedIdents)) {
+              foundCapped = true;
+              return;
+            }
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return foundCapped;
+}
+
 function detectUnboundedLlmCost(text: string, filePath: string): { line: number; evidence: string } | null {
+  const DISABLING_TOKEN_CAP_RE =
+    /\b(?:max_tokens|max_completion_tokens|maxOutputTokens|maxTokens)\s*:\s*(?:undefined|null|NaN|Infinity|Number\.(?:POSITIVE_INFINITY|NaN)|-\s*\d+|0(?![.\d]))/;
+
   // AST check for Vercel AI SDK calls first (ignores comments/strings and catches multiline options)
   const vercelCalls = findCallExpressions(text, VERCEL_AI_SDK_CALLEES, filePath);
   for (const call of vercelCalls) {
     const firstArg = call.argsText[0] ?? '';
     if (!firstArg.includes('{')) continue;
     if (!/\b(?:model|prompt|messages|schema)\b/.test(firstArg)) continue;
-    if (!TOKEN_LIMIT_RE.test(firstArg)) {
+    const hasRegexCap = TOKEN_LIMIT_RE.test(firstArg) && !DISABLING_TOKEN_CAP_RE.test(firstArg);
+    if (!hasRegexCap) {
+      if ((firstArg.includes('...') || DISABLING_TOKEN_CAP_RE.test(firstArg)) && getAstCallHasSpreadTokenCap(text, filePath, call.line)) {
+        continue;
+      }
       return {
         line: call.line,
         evidence: call.text.replace(/\s+/g, ' ').slice(0, 140)
@@ -255,9 +580,14 @@ function detectUnboundedLlmCost(text: string, filePath: string): { line: number;
     const openIdx = m.index + m[0].length - 1;
     const win = extractCallWindow(text, openIdx, 500);
     if (!win.includes('{')) continue;
-    if (!TOKEN_LIMIT_RE.test(win)) {
+    const hasRegexCap = TOKEN_LIMIT_RE.test(win) && !DISABLING_TOKEN_CAP_RE.test(win);
+    if (!hasRegexCap) {
+      const line = findLineNumber(text, m.index);
+      if ((win.includes('...') || DISABLING_TOKEN_CAP_RE.test(win)) && getAstCallHasSpreadTokenCap(text, filePath, line)) {
+        continue;
+      }
       return {
-        line: findLineNumber(text, m.index),
+        line,
         evidence: `${m[0]}${win.slice(1)}`.replace(/\s+/g, ' ').slice(0, 140)
       };
     }
@@ -544,6 +874,42 @@ export const auditor: ProdWeldRepoAuditor = {
         });
       }
 
+      // 1b. GHSA CWE-409: Unbounded multimodal image payload passed to LLM/VLM without byte/pixel cap
+      const strippedForHardening =
+        MULTIMODAL_IMAGE_PAYLOAD_RE.test(text) ||
+        LLM_SAFETY_FILTER_DECL_RE.test(text) ||
+        LLM_OUTPUT_EXTRACT_RE.test(text)
+          ? getStrippedCode(file)
+          : '';
+      if (strippedForHardening) {
+        const imgMatch = MULTIMODAL_IMAGE_PAYLOAD_RE.exec(strippedForHardening);
+        LLM_CALL_RE.lastIndex = 0;
+        const hasLlmOrVlmContext =
+          LLM_CALL_RE.test(strippedForHardening) ||
+          /\b(?:vllm|openai|anthropic|gemini|vision|multimodal)\b/i.test(strippedForHardening);
+        if (
+          imgMatch &&
+          hasLlmOrVlmContext &&
+          DYNAMIC_IMAGE_SOURCE_RE.test(strippedForHardening) &&
+          !IMAGE_SIZE_OR_PIXEL_GUARD_RE.test(strippedForHardening)
+        ) {
+          findings.push({
+            id: `llm-unbounded-multimodal-image-${normPath}`,
+            auditorId: AUDITOR_ID,
+            bugClass: 'llm-unbounded-token-cost',
+            severity: 'P1',
+            title: `Unbounded multimodal image input passed to LLM/VLM without byte or pixel limit in ${normPath}`,
+            detail:
+              'Passing dynamic or caller-supplied image payloads (base64/inlineData/image_url) into a multimodal LLM/VLM without enforcing byte-size, pixel-dimension, or detail limits enables memory exhaustion (CWE-409) and runaway vision-token spend.',
+            evidence: imgMatch[0].slice(0, 90),
+            filePath: normPath,
+            line: findLineNumber(text, imgMatch.index),
+            recommendation:
+              'Validate maximum image byte length and pixel dimensions (or downscale via sharp/resize and enforce detail: "low") before forwarding images to multimodal LLM APIs.'
+          });
+        }
+      }
+
       // 2. RAG missing tenant filter (LangChain, Pinecone, Qdrant, Chroma, Supabase, pgvector)
       const ragHit = detectMissingRagTenantFilter(text);
       if (ragHit) {
@@ -818,10 +1184,12 @@ export const auditor: ProdWeldRepoAuditor = {
       // 7. Unvalidated generative model output (HTML/script, vendor branding, malformed JSON/shape)
       LLM_CALL_RE.lastIndex = 0;
       const genCallMatch = LLM_CALL_RE.exec(text);
+      let emittedGenSafety = false;
       if (genCallMatch && !isCommentLine(text, genCallMatch.index) && LLM_OUTPUT_EXTRACT_RE.test(text)) {
         const hasHtmlCheck = GEN_HTML_SAFETY_RE.test(text);
         const hasShapeOrBrandCheck = GEN_BRANDING_OR_SHAPE_RE.test(text);
         if (!hasHtmlCheck || !hasShapeOrBrandCheck) {
+          emittedGenSafety = true;
           const missing: string[] = [];
           if (!hasHtmlCheck) missing.push('HTML/script markup check');
           if (!hasShapeOrBrandCheck) missing.push('branding or strict JSON shape validation');
@@ -839,6 +1207,86 @@ export const auditor: ProdWeldRepoAuditor = {
             recommendation:
               'Validate generated text/JSON for strict non-null plain object shape, strip or reject HTML tags, reject vendor/model branding phrases, and verify target-locale script/word rules before returning.'
           });
+        }
+      }
+
+      // 7b. Signal 77: AI/LLM output safety filter obfuscation hardening (zero-width/bidi/tag chars, case-sensitive acronyms, hidden links/PII)
+      // Scope strictly to files that IMPLEMENT plain-text safety/blocklist matching (.test/.match/.includes/.search),
+      // never penalizing callers that simply delegate to imported helpers like containsHtmlMarkup()/containsVendorBranding().
+      if (!emittedGenSafety && strippedForHardening && LLM_FILTER_TEXT_CHECK_RE.test(strippedForHardening)) {
+        const filterDeclMatch = LLM_SAFETY_FILTER_DECL_RE.exec(strippedForHardening);
+        let filterBody = '';
+        if (filterDeclMatch) {
+          const braceSearchEnd = Math.min(strippedForHardening.length, filterDeclMatch.index + filterDeclMatch[0].length + 220);
+          const openBraceIdx = strippedForHardening.indexOf('{', filterDeclMatch.index + filterDeclMatch[0].length - 1);
+          if (openBraceIdx !== -1 && openBraceIdx < braceSearchEnd) {
+            filterBody = extractBraceBlock(strippedForHardening, openBraceIdx, 4000);
+          } else {
+            filterBody = strippedForHardening.slice(filterDeclMatch.index, Math.min(strippedForHardening.length, filterDeclMatch.index + 600));
+          }
+        }
+        const isDeclaredFilterImpl = Boolean(
+          filterDeclMatch &&
+            LLM_FILTER_TEXT_CHECK_RE.test(filterBody) &&
+            LLM_SAFETY_SEMANTIC_SIGNAL_RE.test(filterBody || strippedForHardening)
+        );
+        const isInlineLlmFilterImpl = Boolean(
+          genCallMatch &&
+            !isCommentLine(text, genCallMatch.index) &&
+            LLM_OUTPUT_EXTRACT_RE.test(strippedForHardening) &&
+            (GEN_HTML_SAFETY_RE.test(strippedForHardening) ||
+              GEN_BRANDING_OR_SHAPE_RE.test(strippedForHardening) ||
+              /\b(?:BLOCKLIST|FORBIDDEN|DENYLIST|BANNED|PII)\b/i.test(strippedForHardening))
+        );
+        if (isDeclaredFilterImpl || isInlineLlmFilterImpl) {
+          const scopeText = isDeclaredFilterImpl
+            ? `${filterDeclMatch?.[0] ?? ''} ${filterBody}`
+            : strippedForHardening;
+          const bypassGaps: string[] = [];
+          const hasUnicodeStrip = hasFullUnicodeObfuscationNormalization(strippedForHardening);
+          if (!hasUnicodeStrip) {
+            bypassGaps.push('zero-width/bidi/Unicode-tag normalization');
+          }
+          const hasCaseSensitiveCheck =
+            !CASE_FOLD_NORM_RE.test(scopeText) &&
+            !CASE_FOLD_NORM_RE.test(strippedForHardening) &&
+            (CASE_SENSITIVE_TERM_INCLUDES_RE.test(scopeText) ||
+              CASE_SENSITIVE_BLOCKLIST_RE.test(strippedForHardening));
+          if (hasCaseSensitiveCheck) {
+            bypassGaps.push('case-insensitive acronym/blocklist matching');
+          }
+          const checksHtmlOnly =
+            GEN_HTML_SAFETY_RE.test(scopeText) &&
+            !HIDDEN_LINK_OR_MARKDOWN_GUARD_RE.test(strippedForHardening) &&
+            /\b(?:blocklist|forbidden|safety|moderate|sanitize|filter|prompt)/i.test(strippedForHardening);
+          if (checksHtmlOnly) {
+            bypassGaps.push('hidden Markdown/URI link guard');
+          }
+          const checksPromptSafetyWithoutPii =
+            /\b(?:prompt|pii|personal|moderation|safetyFilter|validateModelOutput|sanitizeLlmOutput)\b/i.test(
+              scopeText
+            ) && !PII_FILTER_GUARD_RE.test(strippedForHardening);
+          if (checksPromptSafetyWithoutPii) {
+            bypassGaps.push('PII leak redaction');
+          }
+
+          if (bypassGaps.length > 0) {
+            const anchorIdx = filterDeclMatch?.index ?? genCallMatch?.index ?? 0;
+            findings.push({
+              id: `unvalidated-generative-output-safety-obfuscation-${normPath}`,
+              auditorId: AUDITOR_ID,
+              bugClass: 'unvalidated-generative-output-safety',
+              severity: 'P1',
+              title: `LLM output safety filter vulnerable to obfuscation bypass (missing ${bypassGaps.join(', ')}) in ${normPath}`,
+              detail:
+                'Plain-text AI/LLM output filters that skip zero-width/bidi/Unicode-tag stripping, case folding, hidden Markdown/URI link checks, or PII guards can be bypassed by obfuscated prompts and model responses.',
+              evidence: `safety filter lacks ${bypassGaps.join(', ')}`,
+              filePath: normPath,
+              line: findLineNumber(text, anchorIdx),
+              recommendation:
+                'Normalize LLM output with NFKC, strip [\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF] and Unicode Tag characters (\\p{Cf}) before matching, use case-insensitive checks for acronyms/branding, block hidden Markdown/javascript: links, and redact PII.'
+            });
+          }
         }
       }
 

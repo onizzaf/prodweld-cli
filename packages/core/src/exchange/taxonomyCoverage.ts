@@ -1,5 +1,5 @@
-import { AUDITOR_PROPRIETARY_REGISTRY } from '../report/sanitization.js';
-import { BUG_CLASS_FAMILY_MAP } from './catalog.js';
+import { AUDITOR_PROPRIETARY_REGISTRY, resolveCanonicalAuditorId } from '../report/sanitization.js';
+import { BUG_CLASS_FAMILY_MAP } from './bugClassFamilyMap.js';
 
 export type TaxonomyFramework =
   | 'owasp-web-2021'
@@ -68,7 +68,7 @@ const FRAMEWORK_LABELS: Readonly<Record<TaxonomyFramework, string>> = {
   'launch-deploy-ops-ux': 'Production Launch, Edge Ops & Mobile UX'
 };
 
-const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
+export const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
   // OWASP Web Top 10 (2021): A01–A10
   {
     framework: 'owasp-web-2021',
@@ -134,7 +134,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'llm-unbounded-token-cost',
       'llm-rag-missing-tenant-filter'
     ],
-    auditorIds: ['stripe-auth', 'billing-webhook-replay'],
+    auditorIds: ['stripe-auth'],
     minCoveredCount: 2
   },
   {
@@ -168,7 +168,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'deprecated-http-header-or-csp',
       'deprecated-browser-api'
     ],
-    auditorIds: ['dependencies', 'supply-chain-hygiene', 'deprecated-web-features'],
+    auditorIds: ['dependencies', 'deprecated-web-features'],
     minCoveredCount: 2
   },
   {
@@ -185,7 +185,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'insecure-auth-config',
       'client-token-localstorage'
     ],
-    auditorIds: ['auth-crypto', 'oauth-session-security'],
+    auditorIds: ['auth-crypto'],
     minCoveredCount: 2
   },
   {
@@ -201,14 +201,14 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'risky-install-lifecycle-script',
       'unpinned-git-or-url-dependency'
     ],
-    auditorIds: ['supply-chain-hygiene', 'stripe-auth'],
+    auditorIds: ['dependencies', 'stripe-auth'],
     minCoveredCount: 2
   },
   {
     framework: 'owasp-web-2021',
     controlId: 'A09',
     title: 'Security Logging and Monitoring Failures',
-    bugClasses: ['security-log-redaction-gap', 'missing-audit-logging'],
+    bugClasses: ['log-secret-leakage'],
     partialBugClasses: [
       'console-error',
       'uncaught-exception',
@@ -217,7 +217,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'false-green-test'
     ],
     minCoveredCount: 1,
-    note: 'Runtime errors and CI gate integrity are covered; structured security audit-trail logging remains partial.'
+    note: 'Secret leakage in logs, runtime errors, and CI gate integrity are covered; structured security audit-trail logging remains partial.'
   },
   {
     framework: 'owasp-web-2021',
@@ -240,7 +240,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'missing-rls',
       'fuzz-auth-boundary-leak'
     ],
-    auditorIds: ['api-abuse-cors', 'graphql-trpc-security'],
+    auditorIds: ['api-abuse-cors', 'api-framework-security'],
     minCoveredCount: 2
   },
   {
@@ -255,7 +255,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'insecure-auth-config',
       'auth-flow-failure'
     ],
-    auditorIds: ['auth-crypto', 'oauth-session-security', 'auth-flows'],
+    auditorIds: ['auth-crypto', 'auth-flows'],
     minCoveredCount: 2
   },
   {
@@ -263,7 +263,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
     controlId: 'API3',
     title: 'Broken Object Property Level Authorization',
     bugClasses: ['mass-assignment-orm-write', 'trpc-missing-input-validation-or-idor'],
-    auditorIds: ['injection-and-upload', 'graphql-trpc-security'],
+    auditorIds: ['injection-and-upload', 'api-framework-security'],
     minCoveredCount: 1
   },
   {
@@ -289,7 +289,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'graphql-resolver-missing-auth-guard',
       'nextjs-unprotected-server-action'
     ],
-    auditorIds: ['api-framework-security', 'graphql-trpc-security'],
+    auditorIds: ['api-framework-security'],
     minCoveredCount: 2
   },
   {
@@ -302,7 +302,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'webhook-missing-idempotency',
       'webhook-replay-timestamp-unguarded'
     ],
-    auditorIds: ['stripe-auth', 'billing-webhook-replay'],
+    auditorIds: ['stripe-auth'],
     minCoveredCount: 2
   },
   {
@@ -349,7 +349,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'unverified-stripe-webhook',
       'webhook-parsed-json-before-verify',
       'tls-verification-disabled',
-      'unsafe-external-fetch-timeout'
+      'outbound-fetch-missing-timeout'
     ],
     partialBugClasses: ['unexpected-third-party-request', 'missing-or-invalid-sri'],
     minCoveredCount: 2
@@ -367,7 +367,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'insecure-auth-config',
       'auth-flow-failure'
     ],
-    auditorIds: ['auth-crypto', 'oauth-session-security'],
+    auditorIds: ['auth-crypto'],
     minCoveredCount: 2
   },
   {
@@ -380,7 +380,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'client-token-localstorage',
       'jwt-missing-expiration-or-alg-pinning'
     ],
-    auditorIds: ['oauth-session-security', 'auth-crypto'],
+    auditorIds: ['auth-crypto'],
     minCoveredCount: 2
   },
   {
@@ -395,7 +395,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'graphql-resolver-missing-auth-guard',
       'unprotected-trpc-or-cron-endpoint'
     ],
-    auditorIds: ['supabase-firebase-rules', 'graphql-trpc-security'],
+    auditorIds: ['supabase-firebase-rules', 'api-framework-security'],
     minCoveredCount: 2
   },
   {
@@ -430,10 +430,10 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
     framework: 'owasp-asvs-l2',
     controlId: 'V7',
     title: 'Error Handling and Logging',
-    bugClasses: ['security-log-redaction-gap', 'missing-audit-logging'],
+    bugClasses: ['log-secret-leakage'],
     partialBugClasses: ['uncaught-exception', 'console-error', 'fuzz-uncaught-runtime-crash'],
     minCoveredCount: 1,
-    note: 'Runtime crash and console errors are covered; structured server-side audit logging remains partial.'
+    note: 'Secret leakage in logs, runtime crash, and console errors are covered; structured server-side audit logging remains partial.'
   },
   {
     framework: 'owasp-asvs-l2',
@@ -474,7 +474,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'hallucinated-dependency-package',
       'python-code-injection-sink'
     ],
-    auditorIds: ['supply-chain-hygiene'],
+    auditorIds: ['dependencies'],
     minCoveredCount: 2
   },
   {
@@ -500,7 +500,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'live-cors-origin-reflection',
       'live-exposed-api-docs-or-admin'
     ],
-    auditorIds: ['graphql-trpc-security', 'api-framework-security', 'live-bundle-api-probe'],
+    auditorIds: ['api-framework-security', 'live-bundle-api-probe'],
     minCoveredCount: 2
   },
   {
@@ -582,7 +582,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
     controlId: '4.1.2',
     title: 'Name, Role, Value',
     bugClasses: ['unlabeled-control', 'keyboard-or-live-region-gap', 'unstyled-disabled-button', 'a11y-axe-violation'],
-    auditorIds: ['a11y', 'disabled-button-a11y'],
+    auditorIds: ['a11y', 'vibe-code-structural'],
     minCoveredCount: 1
   },
 
@@ -594,10 +594,9 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
     bugClasses: [
       'sw-caches-sensitive-api-or-token',
       'pwa-incomplete-manifest-or-icons',
-      'pwa-missing-mobile-viewport-meta',
-      'sw-caches-authenticated-api'
+      'pwa-missing-mobile-viewport-meta'
     ],
-    auditorIds: ['pwa-service-worker', 'service-worker-pwa'],
+    auditorIds: ['pwa-service-worker'],
     minCoveredCount: 1,
     note: 'Checks Service Worker private/API caching boundaries, bypass guards, PWA manifest/icons, and mobile viewport meta tags.'
   },
@@ -607,8 +606,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
     title: 'Mobile Viewport & Sticky Occlusion',
     bugClasses: [
       'mobile-sticky-header-occlusion',
-      'initial-load-scroll-hijack',
-      'mobile-fixed-occlusion'
+      'initial-load-scroll-hijack'
     ],
     partialBugClasses: ['horizontal-overflow', 'dom-or-svg-geometry-collision'],
     auditorIds: ['responsive'],
@@ -624,8 +622,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'electron-unvalidated-ipc-or-shell',
       'local-server-non-loopback-bind',
       'local-server-missing-host-or-token-guard',
-      'local-server-token-or-export-leak',
-      'electron-context-isolation-disabled'
+      'local-server-token-or-export-leak'
     ],
     auditorIds: ['desktop-companion-security'],
     minCoveredCount: 1
@@ -639,7 +636,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'postmessage-wildcard-secret-leak',
       'broadcast-channel-unvalidated-action'
     ],
-    auditorIds: ['postmessage-origin'],
+    auditorIds: ['hygiene'],
     minCoveredCount: 1
   },
   {
@@ -661,8 +658,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
     bugClasses: [
       'edge-cache-auth-leak',
       'outbound-fetch-missing-timeout',
-      'csv-formula-injection',
-      'edge-cache-private-response'
+      'csv-formula-injection'
     ],
     auditorIds: ['edge-cache-and-resilience'],
     minCoveredCount: 1
@@ -680,7 +676,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'github-actions-script-injection'
     ],
     partialBugClasses: ['docker-root-or-secret-arg'],
-    auditorIds: ['iac-cloud-exposure'],
+    auditorIds: ['infra-config'],
     minCoveredCount: 1
   },
   {
@@ -709,7 +705,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'hallucinated-dependency-package',
       'known-dependency-cve'
     ],
-    auditorIds: ['supply-chain-hygiene', 'dependencies'],
+    auditorIds: ['dependencies'],
     minCoveredCount: 2
   },
   {
@@ -736,7 +732,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'graphql-introspection-enabled-prod',
       'graphql-missing-depth-or-complexity-limit'
     ],
-    auditorIds: ['browser-extension-security', 'rich-media-canvas', 'privacy-consent', 'file-parsing-prototype'],
+    auditorIds: ['browser-extension-security', 'rich-media-canvas', 'privacy-consent', 'injection-and-upload'],
     minCoveredCount: 2
   },
   {
@@ -766,7 +762,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'iac-hardcoded-wildcard-iam',
       'docker-root-or-secret-arg'
     ],
-    auditorIds: ['infra-config', 'iac-cloud-exposure'],
+    auditorIds: ['infra-config'],
     minCoveredCount: 2,
     note: 'Prevents placeholder wrangler/cloud binding IDs and optional R2/KV 404/503 read cliffs.'
   },
@@ -781,7 +777,7 @@ const TAXONOMY_CONTROL_SPECS: readonly TaxonomyControlSpec[] = [
       'oauth-missing-state-or-pkce',
       'session-cookie-unsafe-options'
     ],
-    auditorIds: ['live-bundle-api-probe', 'billing-webhook-replay', 'oauth-session-security'],
+    auditorIds: ['live-bundle-api-probe', 'stripe-auth', 'auth-crypto'],
     minCoveredCount: 2,
     note: 'Verifies Cloudflare Access / SSO 302 login redirects never swallow machine HMAC callbacks or authenticated assets.'
   },
@@ -848,7 +844,12 @@ export function evaluateTaxonomyCoverage(input?: {
   const auditorIdList = input?.auditorIds ?? Object.keys(AUDITOR_PROPRIETARY_REGISTRY);
 
   const bugClassSet = new Set(bugClassList.map((b) => b.trim()).filter(Boolean));
-  const auditorIdSet = new Set(auditorIdList.map((a) => a.trim()).filter(Boolean));
+  const auditorIdSet = new Set(
+    auditorIdList
+      .map((a) => a.trim())
+      .filter(Boolean)
+      .map((a) => (a === 'service-worker-pwa' ? 'pwa-service-worker' : resolveCanonicalAuditorId(a)))
+  );
 
   const controls: TaxonomyControlCoverage[] = TAXONOMY_CONTROL_SPECS.map((spec) => {
     const matchedBugClasses = spec.bugClasses.filter((bc) => bugClassSet.has(bc));

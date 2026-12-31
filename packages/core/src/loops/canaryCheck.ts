@@ -1,3 +1,4 @@
+import { parseCspDirectives, splitHttpCspPolicies } from '../analysis/cspPolicyAnalyzer.js';
 import { parseOriginSafe } from '../analysis/urlParseSafe.js';
 import { extractHtmlAssetRefs } from '../auditors/url/launchExposure.auditor.js';
 import { verifySriIntegrityBytes } from '../auditors/url/securityAndPerf.auditor.js';
@@ -13,6 +14,8 @@ export interface CanaryCheckOptions {
   wwwRedirect?: boolean;
   expectCorp?: readonly string[];
   allowedOrigins?: readonly string[];
+  /** Optional runtime third-party origins observed by a live browser pass (complements static HTML & inline loader checks). */
+  runtimeThirdPartyOrigins?: readonly string[];
   corsProbePaths?: readonly string[];
   stripePaymentLinks?: readonly string[];
   fetchFn?: typeof fetch;
@@ -22,18 +25,105 @@ export interface CanaryCheckOptions {
 export interface CanaryCheckResult {
   ok: boolean;
   baseUrl: string;
+  targetUrl: string;
   checkedAt: string;
   checks: CanaryCheckItem[];
 }
 
+export interface AntiBotInterstitialResult {
+  detected: boolean;
+  provider?: string;
+  indicator?: string;
+}
+
 const DEFAULT_TIMEOUT_MS = 10_000;
 
-function normalizeBaseUrl(raw: string): string {
+interface NormalizedCanaryTarget {
+  baseOrigin: string;
+  targetUrl: string;
+  targetPathLabel: string;
+  isHttps: boolean;
+}
+
+function normalizeCanaryTarget(raw: string): NormalizedCanaryTarget {
   const parsed = new URL(raw.trim());
   if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
     throw new Error(`Invalid canary target URL "${raw}". Expected http:// or https:// origin.`);
   }
-  return parsed.origin;
+  const baseOrigin = parsed.origin;
+  const pathname = parsed.pathname || '/';
+  const search = parsed.search || '';
+  const targetPathLabel = `${pathname}${search}`;
+  const targetUrl = `${baseOrigin}${targetPathLabel}`;
+  return {
+    baseOrigin,
+    targetUrl,
+    targetPathLabel,
+    isHttps: parsed.protocol === 'https:'
+  };
+}
+
+function evaluateClickjackingHeaders(xfo: string, csp: string | null): { ok: boolean; reason?: string } {
+  const xfoClean = xfo.trim().toUpperCase();
+  const hasValidXfo = xfoClean === 'DENY' || xfoClean === 'SAMEORIGIN';
+
+  if (csp) {
+    const policies = splitHttpCspPolicies(csp);
+    let hasRestrictiveFrameAncestors = false;
+    for (const policy of policies) {
+      const directives = parseCspDirectives(policy);
+      const frameAncestors = directives.get('frame-ancestors');
+      if (!frameAncestors || frameAncestors.length === 0) continue;
+      if (frameAncestors.includes('*')) {
+        return {
+          ok: false,
+          reason:
+            "CSP frame-ancestors * allows arbitrary cross-origin framing — replace * with 'none' or explicit allowlisted origins"
+        };
+      }
+      hasRestrictiveFrameAncestors = true;
+    }
+    if (hasRestrictiveFrameAncestors || hasValidXfo) {
+      return { ok: true };
+    }
+  } else if (hasValidXfo) {
+    return { ok: true };
+  }
+
+  return { ok: false, reason: 'X-Frame-Options (or restrictive CSP frame-ancestors)' };
+}
+
+export function detectAntiBotInterstitial(html: string, headers: Headers): AntiBotInterstitialResult {
+  const cfMitigated = (headers.get('cf-mitigated') ?? '').trim().toLowerCase();
+  if (cfMitigated === 'challenge') {
+    return { detected: true, provider: 'Cloudflare', indicator: 'cf-mitigated: challenge header' };
+  }
+  const headerNames: string[] = [];
+  headers.forEach((_v, k) => headerNames.push(k.toLowerCase()));
+  if (headerNames.some((n) => n === 'x-datadome-cid' || n === 'x-dd-b')) {
+    return { detected: true, provider: 'DataDome', indicator: 'DataDome challenge response header' };
+  }
+
+  if (/\/_fs-ch-[A-Za-z0-9_-]+\//i.test(html) || /\b_fs_ch_st_[A-Za-z0-9_-]*/i.test(html)) {
+    return { detected: true, provider: 'Fastly', indicator: 'Fastly bot-challenge interstitial (/_fs-ch-)' };
+  }
+  if (
+    /\/cdn-cgi\/challenge-platform\//i.test(html) ||
+    (/<title>\s*Just a moment\.{0,3}\s*<\/title>/i.test(html) && /\bcf_chl_opt\b/i.test(html))
+  ) {
+    return { detected: true, provider: 'Cloudflare', indicator: 'Cloudflare JS challenge interstitial' };
+  }
+  if (/\b(?:awswaf|aws-waf-captcha)\b/i.test(html) || /\/challenge\.js\b/i.test(html) && /\baws\b/i.test(html)) {
+    return { detected: true, provider: 'AWS WAF', indicator: 'AWS WAF bot challenge interstitial' };
+  }
+  if (/(?:geo\.)?captcha-delivery\.com/i.test(html)) {
+    return { detected: true, provider: 'DataDome', indicator: 'DataDome captcha interstitial' };
+  }
+  if (/\b_pxCaptcha\b/i.test(html) || /\/px-captcha\b/i.test(html)) {
+    return { detected: true, provider: 'PerimeterX', indicator: 'PerimeterX captcha interstitial' };
+  }
+
+  return { detected: false };
 }
 
 function withTimeout(timeoutMs: number): { signal?: AbortSignal } {
@@ -42,31 +132,82 @@ function withTimeout(timeoutMs: number): { signal?: AbortSignal } {
     : {};
 }
 
+interface ExtractedSubresource {
+  tag: 'script' | 'link' | 'dynamic-loader';
+  url: string;
+  integrity: string;
+  isDynamic?: boolean;
+}
+
 function extractExternalSubresourcesFromHtml(
   html: string,
-  baseUrl: string
-): Array<{ tag: 'script' | 'link'; url: string; integrity: string }> {
-  const out: Array<{ tag: 'script' | 'link'; url: string; integrity: string }> = [];
-  for (const m of html.matchAll(/<script\b([^>]+)>/gi)) {
+  pageUrl: string
+): ExtractedSubresource[] {
+  const out: ExtractedSubresource[] = [];
+  const seenDynamicUrls = new Set<string>();
+
+  for (const m of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
     const attrs = m[1] ?? '';
+    const inlineBody = m[2] ?? '';
     const src = /\bsrc\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1]?.trim();
-    if (!src) continue;
-    const integrity = /\bintegrity\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1]?.trim() ?? '';
-    try {
-      out.push({ tag: 'script', url: new URL(src, baseUrl).href, integrity });
-    } catch {
-      // ignore unparseable URL
+    if (src) {
+      const integrity = /\bintegrity\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1]?.trim() ?? '';
+      try {
+        out.push({ tag: 'script', url: new URL(src, pageUrl).href, integrity });
+      } catch {
+        // ignore unparseable URL
+      }
+      continue;
+    }
+
+    if (!inlineBody) continue;
+    // Detect inline JS dynamic script injections (document.createElement('script'), dynamic import(), new URL())
+    const hasCreateScript = /createElement\s*\(\s*["']script["']\s*\)/i.test(inlineBody);
+    const dynamicCandidates: string[] = [];
+    for (const dm of inlineBody.matchAll(/\bimport\s*\(\s*["'](https?:\/\/[^"']+)["']\s*\)/gi)) {
+      if (dm[1]) dynamicCandidates.push(dm[1]);
+    }
+    if (hasCreateScript) {
+      for (const sm of inlineBody.matchAll(/(?:\.src\s*=\s*|new\s+URL\s*\(\s*)["'](https?:\/\/[^"']+)["']/gi)) {
+        if (sm[1]) dynamicCandidates.push(sm[1]);
+      }
+      for (const lm of inlineBody.matchAll(/["'](https?:\/\/(?:www\.)?(?:googletagmanager\.com|google-analytics\.com|connect\.facebook\.net|cdn\.segment\.com|js\.intercomcdn\.com|static\.cloudflareinsights\.com)\/[^"']*)["']/gi)) {
+        if (lm[1]) dynamicCandidates.push(lm[1]);
+      }
+    }
+    for (const rawDyn of dynamicCandidates) {
+      try {
+        const resolved = new URL(rawDyn, pageUrl).href;
+        if (seenDynamicUrls.has(resolved)) continue;
+        seenDynamicUrls.add(resolved);
+        out.push({ tag: 'dynamic-loader', url: resolved, integrity: '', isDynamic: true });
+      } catch {
+        // ignore unparseable URL
+      }
     }
   }
+
   for (const m of html.matchAll(/<link\b([^>]+)>/gi)) {
     const attrs = m[1] ?? '';
-    const rel = /\brel\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1]?.toLowerCase() ?? '';
-    if (!rel.split(/\s+/).includes('stylesheet')) continue;
+    const relTokens = (/\brel\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1]?.toLowerCase() ?? '').split(/\s+/);
+    const isSubresourceRel =
+      relTokens.includes('stylesheet') ||
+      relTokens.includes('modulepreload') ||
+      relTokens.includes('preload') ||
+      relTokens.includes('preconnect') ||
+      relTokens.includes('dns-prefetch');
+    if (!isSubresourceRel) continue;
     const href = /\bhref\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1]?.trim();
     if (!href) continue;
     const integrity = /\bintegrity\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1]?.trim() ?? '';
+    const requiresSri = relTokens.includes('stylesheet') || relTokens.includes('modulepreload');
     try {
-      out.push({ tag: 'link', url: new URL(href, baseUrl).href, integrity });
+      out.push({
+        tag: 'link',
+        url: new URL(href, pageUrl).href,
+        integrity,
+        isDynamic: !requiresSri
+      });
     } catch {
       // ignore
     }
@@ -83,9 +224,11 @@ function extractStripePaymentLinksFromHtml(html: string): string[] {
 }
 
 export async function runCanaryCheck(opts: CanaryCheckOptions): Promise<CanaryCheckResult> {
-  const baseUrl = normalizeBaseUrl(opts.url);
+  const target = normalizeCanaryTarget(opts.url);
+  const baseUrl = target.baseOrigin;
+  const targetUrl = target.targetUrl;
   const parsedBase = new URL(baseUrl);
-  const isHttps = parsedBase.protocol === 'https:';
+  const isHttps = target.isHttps;
   const baseOrigin = parsedBase.origin.toLowerCase();
   const fetchFn = opts.fetchFn ?? fetch;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -106,14 +249,22 @@ export async function runCanaryCheck(opts: CanaryCheckOptions): Promise<CanaryCh
 
   let rootHtml = '';
   let rootFetchOk = false;
+  let rootAntiBot: AntiBotInterstitialResult = { detected: false };
 
-  // 1. GET / security headers
-  await runCheck('GET / security headers', async () => {
-    const res = await fetchFn(`${baseUrl}/`, { method: 'GET', ...withTimeout(timeoutMs) });
+  // 1. GET targetUrl security headers (preserves requested subpath & query string)
+  await runCheck(`GET ${target.targetPathLabel} security headers`, async () => {
+    const res = await fetchFn(targetUrl, { method: 'GET', ...withTimeout(timeoutMs) });
     if (res.status !== 200) {
       return { ok: false, detail: `Expected HTTP 200, got ${res.status}` };
     }
     rootHtml = await res.text();
+    rootAntiBot = detectAntiBotInterstitial(rootHtml, res.headers);
+    if (rootAntiBot.detected) {
+      return {
+        ok: false,
+        detail: `Anti-bot challenge interstitial detected (${rootAntiBot.provider}: ${rootAntiBot.indicator}) — refusing false-green header check on HTTP 200 challenge page`
+      };
+    }
     rootFetchOk = true;
     const missing: string[] = [];
     const csp = res.headers.get('content-security-policy');
@@ -124,9 +275,10 @@ export async function runCanaryCheck(opts: CanaryCheckOptions): Promise<CanaryCh
     if ((res.headers.get('x-content-type-options') ?? '').toLowerCase() !== 'nosniff') {
       missing.push('X-Content-Type-Options: nosniff');
     }
-    const xfo = (res.headers.get('x-frame-options') ?? '').toUpperCase();
-    if (!xfo && !(csp && /frame-ancestors/i.test(csp))) {
-      missing.push('X-Frame-Options (or CSP frame-ancestors)');
+    const xfo = res.headers.get('x-frame-options') ?? '';
+    const clickjacking = evaluateClickjackingHeaders(xfo, csp);
+    if (!clickjacking.ok) {
+      missing.push(clickjacking.reason ?? 'X-Frame-Options (or restrictive CSP frame-ancestors)');
     }
     if (!res.headers.get('referrer-policy')) missing.push('Referrer-Policy');
     if (!res.headers.get('cross-origin-opener-policy')) missing.push('Cross-Origin-Opener-Policy');
@@ -137,12 +289,18 @@ export async function runCanaryCheck(opts: CanaryCheckOptions): Promise<CanaryCh
     return { ok: true, detail: 'HTTP 200 with CSP, HSTS, nosniff, XFO/frame-ancestors, Referrer-Policy, COOP, CORP' };
   });
 
-  // 2. Live SRI & zero unexpected third-party subresources on /
+  // 2. Live SRI & zero unexpected third-party subresources (static HTML + inline dynamic loaders + optional runtime origins)
   await runCheck('Live SRI & third-party subresource integrity', async () => {
+    if (rootAntiBot.detected) {
+      return {
+        ok: false,
+        detail: `Cannot verify subresource integrity because GET ${target.targetPathLabel} returned an anti-bot challenge interstitial (${rootAntiBot.provider})`
+      };
+    }
     if (!rootFetchOk) {
       return {
         ok: false,
-        detail: 'Cannot verify subresource integrity because GET / did not return HTTP 200'
+        detail: `Cannot verify subresource integrity because GET ${target.targetPathLabel} did not return HTTP 200`
       };
     }
     const allowedSet = new Set(
@@ -150,7 +308,7 @@ export async function runCanaryCheck(opts: CanaryCheckOptions): Promise<CanaryCh
         .map((o) => parseOriginSafe(o) ?? o.trim().toLowerCase().replace(/\/+$/, ''))
         .filter(Boolean)
     );
-    const subresources = extractExternalSubresourcesFromHtml(rootHtml, `${baseUrl}/`);
+    const subresources = extractExternalSubresourcesFromHtml(rootHtml, targetUrl);
     const external = subresources.filter((s) => {
       const orig = parseOriginSafe(s.url);
       return Boolean(orig && orig !== baseOrigin);
@@ -160,8 +318,13 @@ export async function runCanaryCheck(opts: CanaryCheckOptions): Promise<CanaryCh
     for (const sub of external) {
       const orig = parseOriginSafe(sub.url)!;
       if (!allowedSet.has(orig)) {
-        issues.push(`unexpected 3rd-party origin ${orig} (${sub.url})`);
+        issues.push(
+          sub.isDynamic
+            ? `unexpected dynamic/hinted 3rd-party origin ${orig} (${sub.url})`
+            : `unexpected 3rd-party origin ${orig} (${sub.url})`
+        );
       }
+      if (sub.isDynamic) continue;
       if (!sub.integrity) {
         issues.push(`missing SRI integrity on <${sub.tag}> ${sub.url}`);
         continue;
@@ -178,15 +341,28 @@ export async function runCanaryCheck(opts: CanaryCheckOptions): Promise<CanaryCh
       }
     }
 
+    const runtimeOrigins = opts.runtimeThirdPartyOrigins ?? [];
+    for (const rawOrigin of runtimeOrigins) {
+      const orig = parseOriginSafe(rawOrigin);
+      if (!orig || orig === baseOrigin) continue;
+      if (!allowedSet.has(orig)) {
+        issues.push(`unexpected runtime 3rd-party origin ${orig}`);
+      }
+    }
+
     if (issues.length > 0) {
       return { ok: false, detail: issues.join('; ') };
     }
+    const runtimeNote =
+      runtimeOrigins.length > 0
+        ? ` + ${runtimeOrigins.length} runtime origin(s)`
+        : ' (static HTML & inline dynamic loader scope; pass runtimeThirdPartyOrigins from a live browser run for full runtime coverage)';
     return {
       ok: true,
       detail:
         external.length === 0
-          ? 'Zero unexpected third-party subresources detected on /'
-          : `${external.length} external subresource(s) verified with valid SRI and allowlisted origins`
+          ? `Zero unexpected third-party subresources detected on ${target.targetPathLabel}${runtimeNote}`
+          : `${external.length} external subresource(s) verified with valid SRI and allowlisted origins${runtimeNote}`
     };
   });
 
@@ -364,6 +540,7 @@ export async function runCanaryCheck(opts: CanaryCheckOptions): Promise<CanaryCh
   return {
     ok: checks.every((c) => c.ok),
     baseUrl,
+    targetUrl,
     checkedAt: new Date().toISOString(),
     checks
   };

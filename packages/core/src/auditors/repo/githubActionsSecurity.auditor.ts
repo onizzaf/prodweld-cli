@@ -1,17 +1,20 @@
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
+import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const WORKFLOW_PATH_RE = /(?:^|\/)\.github\/workflows\/[^/]+\.ya?ml$/i;
 const SHA_PIN_RE = /^[0-9a-f]{40}$/i;
+const OFFICIAL_ACTION_OWNER_RE = /^(?:actions|github)\//i;
+const VERSION_TAG_PIN_RE = /^v\d+(?:\.\d+){0,2}$/i;
 
 // High-risk untrusted GitHub event contexts that allow shell script injection when interpolated directly in `run:`.
 const UNTRUSTED_EXPR_RE =
   /\$\{\{\s*github\.event\.(?:issue\.title|issue\.body|pull_request\.title|pull_request\.body|pull_request\.head\.ref|pull_request\.head\.label|comment\.body|review\.body|review_comment\.body|discussion\.title|discussion\.body|pages\[\d+\]\.page_name|commits\[[^\]]+\]\.message|head_commit\.message|head_commit\.author\.name|workflow_run\.head_branch|workflow_run\.head_commit\.message)|\$\{\{\s*github\.head_ref\s*\}\}/i;
 
-const WRITE_ALL_PERMS_RE = /^\s*permissions\s*:\s*(?:write-all|\{\s*\}\s*#.*write-all)/m;
-const HAS_PERMISSIONS_RE = /^\s*permissions\s*:/m;
+const WRITE_ALL_PERMS_RE = /^[ \t]*permissions\s*:\s*(?:write-all|\{\s*\}\s*#.*write-all)/m;
+const HAS_PERMISSIONS_RE = /^[ \t]*permissions\s*:/m;
 const DEPLOY_OR_PUBLISH_WORKFLOW_RE = /(?:deploy|publish|release|cd)/i;
-const HAS_TIMEOUT_MINUTES_RE = /^\s*timeout-minutes\s*:\s*\d+/m;
-const CHECKOUT_STEP_RE = /^\s*-\s*(?:name\s*:.*\r?\n\s*)?uses\s*:\s*['"]?actions\/checkout@[^\s'"]+/gm;
+const HAS_TIMEOUT_MINUTES_RE = /^[ \t]*timeout-minutes\s*:\s*\d+/m;
+const CHECKOUT_STEP_RE = /^[ \t]*-[ \t]*(?:name\s*:[^\r\n]*\r?\n[ \t]*)?uses\s*:\s*['"]?actions\/checkout@[^\s'"]+/gm;
 const PERSIST_CREDS_FALSE_RE = /\bpersist-credentials\s*:\s*false\b/i;
 const GIT_PUSH_RE = /\bgit\s+push\b/;
 
@@ -21,6 +24,16 @@ function findLineNumber(content: string, index: number): number {
     if (content.charCodeAt(i) === 10) line++;
   }
   return line;
+}
+
+function findFirstYamlKeyLine(yaml: string): number {
+  const lines = yaml.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed === '---') continue;
+    return i + 1;
+  }
+  return 1;
 }
 
 function extractRunBlockSpans(yaml: string): Array<{ startLine: number; text: string }> {
@@ -71,7 +84,7 @@ export const auditor: ProdWeldRepoAuditor = {
   ],
   run(ctx) {
     const findings: AuditFinding[] = [];
-    const workflowFiles = ctx.files.filter((f) => WORKFLOW_PATH_RE.test(f.relPath.replaceAll('\\', '/')));
+    const workflowFiles = getProductionFiles(ctx).filter((f) => WORKFLOW_PATH_RE.test(f.relPath.replaceAll('\\', '/')));
 
     if (workflowFiles.length === 0) {
       return {
@@ -95,8 +108,10 @@ export const auditor: ProdWeldRepoAuditor = {
       checksEvaluated += 3;
 
       // 1. Missing least-privilege `permissions:` or dangerous `permissions: write-all`
-      if (!HAS_PERMISSIONS_RE.test(text) || WRITE_ALL_PERMS_RE.test(text)) {
-        const isWriteAll = WRITE_ALL_PERMS_RE.test(text);
+      const firstKeyLine = findFirstYamlKeyLine(text);
+      const writeAllMatch = WRITE_ALL_PERMS_RE.exec(text);
+      if (!HAS_PERMISSIONS_RE.test(text) || writeAllMatch) {
+        const isWriteAll = Boolean(writeAllMatch);
         findings.push({
           id: `gha-perms-${file.relPath}`,
           auditorId: 'github-actions-security',
@@ -109,48 +124,94 @@ export const auditor: ProdWeldRepoAuditor = {
             'Workflows without explicit least-privilege permissions inherit broad default GITHUB_TOKEN write scopes, magnifying supply-chain compromise blast radius.',
           evidence: isWriteAll ? 'permissions: write-all' : 'Missing top-level permissions: declaration',
           filePath: file.relPath,
-          line: 1,
+          line: writeAllMatch ? findLineNumber(text, writeAllMatch.index) : firstKeyLine,
           recommendation:
             'Add a top-level `permissions:\\n  contents: read` block and grant additional scopes strictly per job where needed.'
         });
       }
 
-      // 2. Unpinned third-party `uses:` references (grouped per unique action per workflow file;
-      //    uses horizontal whitespace `[ \t]*` so CRLF `\r\n` never shifts line numbers off by -1)
+      // 2. Unpinned `uses:` references (uses horizontal whitespace `[ \t]*` so CRLF `\r\n` never
+      //    shifts line numbers off by -1):
+      //    - Third-party actions and floating branch refs (@main, @master, @HEAD, etc.) -> P1 blocking per unique ref.
+      //    - Official first-party actions/* & github/* pinned to semver/major tags (@vN, @vN.M, @vN.M.P) -> P2 advisory rolled up once per workflow file.
       const usesRe = /^[ \t]*(?:-\s*)?uses\s*:\s*['"]?([^\s#'"]+)['"]?/gm;
-      const unpinnedByRef = new Map<string, { firstLine: number; count: number }>();
+      const blockingUnpinnedByRef = new Map<string, { firstLine: number; count: number; isBranchRef: boolean }>();
+      const officialTagByRef = new Map<string, { firstLine: number; count: number }>();
       let um: RegExpExecArray | null;
       while ((um = usesRe.exec(text)) !== null) {
         const refRaw = um[1]!.trim();
         if (refRaw.startsWith('./') || refRaw.startsWith('docker://')) continue;
         const atIdx = refRaw.lastIndexOf('@');
+        const actionName = atIdx >= 0 ? refRaw.slice(0, atIdx) : refRaw;
         const ref = atIdx >= 0 ? refRaw.slice(atIdx + 1) : '';
         if (!SHA_PIN_RE.test(ref)) {
           const usesOffset = um[0].indexOf('uses');
           const line = findLineNumber(text, um.index + (usesOffset >= 0 ? usesOffset : 0));
-          const existing = unpinnedByRef.get(refRaw);
-          if (existing) {
-            existing.count += 1;
+          const isOfficialVersionTag =
+            OFFICIAL_ACTION_OWNER_RE.test(actionName) && VERSION_TAG_PIN_RE.test(ref);
+          if (isOfficialVersionTag) {
+            const existing = officialTagByRef.get(refRaw);
+            if (existing) {
+              existing.count += 1;
+            } else {
+              officialTagByRef.set(refRaw, { firstLine: line, count: 1 });
+            }
           } else {
-            unpinnedByRef.set(refRaw, { firstLine: line, count: 1 });
+            const existing = blockingUnpinnedByRef.get(refRaw);
+            if (existing) {
+              existing.count += 1;
+            } else {
+              blockingUnpinnedByRef.set(refRaw, {
+                firstLine: line,
+                count: 1,
+                isBranchRef: OFFICIAL_ACTION_OWNER_RE.test(actionName) && !VERSION_TAG_PIN_RE.test(ref)
+              });
+            }
           }
         }
       }
-      for (const [refRaw, info] of unpinnedByRef.entries()) {
+      for (const [refRaw, info] of blockingUnpinnedByRef.entries()) {
         const countSuffix = info.count > 1 ? `; ${info.count} occurrences in workflow` : '';
         findings.push({
           id: `gha-unpinned-${file.relPath}-${info.firstLine}`,
           auditorId: 'github-actions-security',
           bugClass: 'github-actions-unpinned-sha',
           severity: 'P1',
-          title: `Unpinned GitHub Action "${refRaw}" in ${file.relPath}`,
+          title: info.isBranchRef
+            ? `Unpinned GitHub Action on mutable branch ref "${refRaw}" in ${file.relPath}`
+            : `Unpinned third-party GitHub Action "${refRaw}" in ${file.relPath}`,
           detail:
-            'Referencing a GitHub Action by mutable tag (e.g. @v4 or @main) instead of an immutable 40-character commit SHA exposes CI runners to silent tag-hijack supply-chain attacks.',
+            'Referencing a third-party GitHub Action or a mutable branch ref (e.g. @main, @master, @HEAD) instead of an immutable 40-character commit SHA exposes CI runners to silent supply-chain hijack attacks.',
           evidence: `uses: ${refRaw} (line ${info.firstLine}${countSuffix})`,
           filePath: file.relPath,
           line: info.firstLine,
           recommendation:
-            'Pin third-party GitHub Actions to a full 40-character commit SHA with an inline version comment (e.g. uses: actions/checkout@<40-char-sha> # v4).'
+            'Pin third-party GitHub Actions and branch refs to a full 40-character commit SHA with an inline version comment (e.g. uses: owner/action@<40-char-sha> # v4).'
+        });
+      }
+      if (officialTagByRef.size > 0) {
+        const entries = [...officialTagByRef.entries()];
+        const firstLine = Math.min(...entries.map(([, info]) => info.firstLine));
+        const totalOccurrences = entries.reduce((sum, [, info]) => sum + info.count, 0);
+        const sampleRefs = entries.slice(0, 4).map(([refRaw]) => refRaw);
+        const extraRefs = entries.length > 4 ? ` (+${entries.length - 4} more)` : '';
+        const occSuffix = totalOccurrences > 1 ? `; ${totalOccurrences} occurrences in workflow` : '';
+        findings.push({
+          id: `gha-unpinned-official-${file.relPath}`,
+          auditorId: 'github-actions-security',
+          bugClass: 'github-actions-unpinned-sha',
+          severity: 'P2',
+          title:
+            entries.length === 1
+              ? `Official GitHub Action "${entries[0]![0]}" uses version tag instead of commit SHA in ${file.relPath}`
+              : `${entries.length} official GitHub Actions use version tags instead of commit SHAs in ${file.relPath}`,
+          detail:
+            'Official actions/* and github/* version tags (e.g. @v4) are lower risk than third-party actions or floating branch refs, but pinning them to immutable 40-character commit SHAs provides defense-in-depth against tag-repoint supply-chain attacks.',
+          evidence: `uses: ${sampleRefs.join(', ')}${extraRefs} (line ${firstLine}${occSuffix})`,
+          filePath: file.relPath,
+          line: firstLine,
+          recommendation:
+            'Optionally pin official GitHub Actions to full 40-character commit SHAs with inline version comments (e.g. uses: actions/checkout@<40-char-sha> # v4).'
         });
       }
 
@@ -191,7 +252,7 @@ export const auditor: ProdWeldRepoAuditor = {
           !GIT_PUSH_RE.test(text) &&
           !PERSIST_CREDS_FALSE_RE.test(text);
         if (missingTimeout || missingPersistFalse) {
-          const line = checkoutMatch ? findLineNumber(text, checkoutMatch.index) : 1;
+          const line = checkoutMatch ? findLineNumber(text, checkoutMatch.index) : firstKeyLine;
           const reasons: string[] = [];
           if (missingTimeout) reasons.push('job omits timeout-minutes');
           if (missingPersistFalse) reasons.push('actions/checkout omits persist-credentials: false');

@@ -1,10 +1,57 @@
-import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
+import type { ArcContextGraphV2, AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
 import { billingWebhookReplayChecks } from './checks/billingWebhookReplayChecks.js';
 import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
 import { extractDelimitedWindow, getStrippedCode, splitTopLevelArgs } from './lexingHelpers.js';
 import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const TLS_DISABLE_RE = new RegExp(`(?:NODE_TLS_REJECT_UNAUTHORIZED\\s*[:=]\\s*['"]?0|rejectUnauthorized\\s*:\\s*false)`);
+// GHSA CWE-696: sync TLS hostname verification bypass via no-op checkServerIdentity
+const TLS_CHECKSERVERIDENTITY_BYPASS_RE =
+  /\bcheckServerIdentity\s*(?::\s*(?:\([^)]*\)\s*=>\s*(?:undefined|null|void\s+0|\{\s*(?:return(?:\s+(?:undefined|null|void\s+0))?\s*;?)?\s*\})|function(?:\s+[A-Za-z_$][\w$]*)?\s*\([^)]*\)\s*\{\s*(?:return(?:\s+(?:undefined|null|void\s+0))?\s*;?)?\s*\})|\([^)]*\)\s*\{\s*(?:return(?:\s+(?:undefined|null|void\s+0))?\s*;?)?\s*\})/;
+// Signal 61: deprecated TLS versions / weak cipher suites
+const TLS_DEPRECATED_VERSION_RE =
+  /\b(?:minVersion|maxVersion)\s*:\s*['"](?:SSLv[23]|TLSv1(?:\.1)?)['"]|\bsecureProtocol\s*:\s*['"](?:SSLv[23]_method|TLSv1(?:_1)?_(?:client_|server_)?method)['"]/i;
+const TLS_CIPHERS_PROP_RE = /\bciphers\s*:\s*['"`]([^'"`\n]+)['"`]/g;
+const TLS_WEAK_CIPHER_TOKEN_RE = /(?:^|[-_])(?:RC4|3DES|DES|EXP|EXPORT|aNULL|eNULL|NULL|MD5)(?:$|[-_])/;
+// GHSA CWE-436 (node-forge PEM parser disagreement) & CWE-1287 (ASN.1 / PKCS#12 type confusion)
+const NODE_FORGE_IMPORT_RE = /['"]node-forge['"]/;
+const NODE_FORGE_PEM_PARSE_RE =
+  /\bforge\.(?:pem\.decode|pki\.(?:certificateFromPem|privateKeyFromPem|publicKeyFromPem))\s*\(/;
+const NODE_FORGE_PEM_PARSE_ESM_RE =
+  /\b(?:pem\.decode|pki\.(?:certificateFromPem|privateKeyFromPem|publicKeyFromPem))\s*\(/;
+const NODE_FORGE_PEM_GUARD_RE =
+  /\bnew\s+X509Certificate\b|\b(?:strictPem|verifySinglePem|assertSinglePemBlock)\b|\b(?:blocks|msgs|messages|certs|entries|pems|pemBlocks)\s*\.length\s*(?:===|!==|>|>=)\s*1\b|\bBEGIN CERTIFICATE\b[\s\S]{0,160}\.length\s*(?:===|!==|>|>=)\s*1\b/;
+const NODE_FORGE_ASN1_PARSE_RE =
+  /\bforge\.(?:asn1\.fromDer|pkcs12\.pkcs12FromAsn1)\s*\(/;
+const NODE_FORGE_ASN1_PARSE_ESM_RE =
+  /\b(?:asn1\.fromDer|pkcs12\.pkcs12FromAsn1)\s*\(/;
+const NODE_FORGE_ASN1_GUARD_RE = /\b(?:forge\.asn1\.validate|asn1\.validate|new\s+X509Certificate|X509Certificate|assertAsn1Schema)\b/;
+// Signal 61: modern crypto minimums (RSA >= 3072, P-384+ recommended, flag DSA & sub-256 EC curves)
+const DSA_KEYGEN_OR_SIGN_RE =
+  /\bgenerateKeyPair(?:Sync)?\s*\(\s*['"]dsa['"]|\bcreateSign\s*\(\s*['"]DSA(?:-SHA1)?['"]/i;
+const RSA_KEYGEN_MODULUS_RE =
+  /\b(?:generateKeyPair(?:Sync)?\s*\(\s*['"]rsa(?:-pss)?['"][\s\S]{0,500}?\bmodulusLength\s*:\s*(\d+)|subtle\.generateKey\s*\(\s*\{[^}]{0,300}\bname\s*:\s*['"]RSA(?:-[A-Z0-9-]+)?['"][^}]{0,300}\bmodulusLength\s*:\s*(\d+)|forge\.pki\.rsa\.generateKeyPair\s*\(\s*(?:\{[^}]{0,160}\bbits\s*:\s*)?(\d+))/g;
+const WEAK_EC_CURVE_RE =
+  /\bnamedCurve\s*:\s*['"](secp192r1|prime192v1|secp224r1|P-192|P-224|sect163k1|sect163r2|c2pnb163v1)['"]/i;
+const P256_KEYGEN_CURVE_RE =
+  /\b(?:generateKeyPair(?:Sync)?\s*\(\s*['"]ec['"][\s\S]{0,260}?|subtle\.generateKey\s*\(\s*\{[^}]{0,240}\bname\s*:\s*['"]EC(?:DSA|DH)['"][^}]{0,200}?)\bnamedCurve\s*:\s*['"](prime256v1|P-256|secp256r1)['"]/i;
+const P256_STANDARD_MANDATED_CTX_RE = /\b(?:vapid[A-Za-z0-9_]*|webpush[A-Za-z0-9_]*|web-push|webauthn[A-Za-z0-9_]*|fido2?|es256|jwt[A-Za-z0-9_]*)\b/i;
+
+function findWeakEnabledTlsCipher(code: string): { token: string; index: number } | null {
+  TLS_CIPHERS_PROP_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = TLS_CIPHERS_PROP_RE.exec(code)) !== null) {
+    const rawList = m[1] ?? '';
+    for (const part of rawList.split(/[:\s,]+/)) {
+      const trimmed = part.trim();
+      if (!trimmed || trimmed.startsWith('!') || trimmed.startsWith('-')) continue;
+      if (TLS_WEAK_CIPHER_TOKEN_RE.test(trimmed)) {
+        return { token: trimmed, index: m.index };
+      }
+    }
+  }
+  return null;
+}
 const JWT_SIGN_CALL_RE = /\bjwt\.sign\s*\(/g;
 const JWT_SECRET_FALLBACK_RE = /(?:\|\||\?\?)\s*['"`][^'"`]+['"`]/;
 const JWT_WEAK_LITERAL_SECRET_RE =
@@ -397,12 +444,44 @@ export const auditor: ProdWeldRepoAuditor = {
       string,
       ReturnType<typeof collectDelegatedImportEdges>
     >();
+    // Merge ArcContext v2 resolved symbolEdges (tsconfig aliases, workspace packages, multi-hop barrels)
+    // and reject any security-theater webhook-verifier stubs detected by ArcContext.
+    const arcV2 = ctx.appContext as Partial<ArcContextGraphV2> | undefined;
+    const theaterStubKeys = new Set<string>();
+    for (const stub of arcV2?.securityTheaterStubs ?? []) {
+      if (stub.claimedRole === 'webhook-verifier') {
+        theaterStubKeys.add(`${normalizePosixPath(stub.filePath)}::${stub.fnName.toLowerCase()}`);
+      }
+    }
+
     for (const { normPath, code } of parsedFiles) {
       const fns = extractFunctionBodies(code);
       bodiesByPath.set(normPath, fns);
-      importEdgesByPath.set(normPath, collectDelegatedImportEdges(code, normPath, fileDefsByPath));
+      const edges = collectDelegatedImportEdges(code, normPath, fileDefsByPath);
+      if (arcV2?.symbolEdges) {
+        for (const se of arcV2.symbolEdges) {
+          if (normalizePosixPath(se.fromFile) !== normPath || !se.targetFile) continue;
+          const targetNorm = normalizePosixPath(se.targetFile);
+          if (!fileDefsByPath.has(targetNorm)) continue;
+          if (se.importedName === '*' || se.importedName === 'default') {
+            if (!edges.containers.get(se.localName)) {
+              edges.containers.set(se.localName, targetNorm);
+            }
+          } else {
+            const localLower = se.localName.toLowerCase();
+            if (!edges.named.get(localLower)?.targetPath) {
+              edges.named.set(localLower, {
+                targetPath: targetNorm,
+                importedLower: se.importedName.toLowerCase()
+              });
+            }
+          }
+        }
+      }
+      importEdgesByPath.set(normPath, edges);
       const directVerified = new Set<string>();
       for (const fn of fns) {
+        if (theaterStubKeys.has(`${normPath}::${fn.nameLower}`)) continue;
         if (
           HAS_CONSTRUCT_EVENT_CALL_RE.test(fn.body) ||
           (HAS_CRYPTO_WEBHOOK_VERIFY_RE.test(fn.body) &&
@@ -413,6 +492,26 @@ export const auditor: ProdWeldRepoAuditor = {
       }
       if (directVerified.size > 0) {
         verifiedFnsByPath.set(normPath, directVerified);
+      }
+    }
+
+    // Prune security-theater webhook-verifier stubs from fileDefsByPath verified sets
+    // and rebuild repo-wide delegate lookup sets so pruned stubs never survive via fallback.
+    if (theaterStubKeys.size > 0) {
+      for (const [fp, defs] of fileDefsByPath.entries()) {
+        for (const v of [...defs.verified]) {
+          if (theaterStubKeys.has(`${fp}::${v}`)) {
+            defs.verified.delete(v);
+          }
+        }
+      }
+      repoVerifiedDelegates.clear();
+      repoUnverifiedDelegates.clear();
+      for (const defs of fileDefsByPath.values()) {
+        for (const v of defs.verified) repoVerifiedDelegates.add(v);
+        for (const d of defs.defined) {
+          if (!defs.verified.has(d)) repoUnverifiedDelegates.add(d);
+        }
       }
     }
 
@@ -528,9 +627,9 @@ export const auditor: ProdWeldRepoAuditor = {
           const matchesExplicitDelegate =
             DELEGATED_VERIFY_NAMES.some((n) => n.toLowerCase() === edge.importedLower) &&
             Boolean(fileDefsByPath.get(edge.targetPath)?.verified.has(edge.importedLower));
-          const matchesTransitiveDelegate =
-            Boolean(verifiedFnsByPath.get(edge.targetPath)?.has(edge.importedLower)) &&
-            ANY_VERIFY_HELPER_NAME_RE.test(edge.importedLower);
+          const matchesTransitiveDelegate = Boolean(
+            verifiedFnsByPath.get(edge.targetPath)?.has(edge.importedLower)
+          );
           if (!matchesExplicitDelegate && !matchesTransitiveDelegate) continue;
           const aliasCallRe = new RegExp(`\\b${localLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`, 'i');
           if (aliasCallRe.test(code)) {
@@ -644,7 +743,7 @@ export const auditor: ProdWeldRepoAuditor = {
         }
       }
 
-      // Disabled TLS verification
+      // Disabled TLS verification (rejectUnauthorized, NODE_TLS_REJECT_UNAUTHORIZED, CWE-696 checkServerIdentity bypass, deprecated TLSv1/1.1)
       const tlsMatch = TLS_DISABLE_RE.exec(code);
       if (tlsMatch) {
         findings.push({
@@ -659,6 +758,177 @@ export const auditor: ProdWeldRepoAuditor = {
           line: findLineNumber(text, tlsMatch.index),
           recommendation: 'Remove rejectUnauthorized: false and NODE_TLS_REJECT_UNAUTHORIZED=0.'
         });
+      }
+
+      const csiBypassMatch = TLS_CHECKSERVERIDENTITY_BYPASS_RE.exec(code);
+      if (csiBypassMatch) {
+        findings.push({
+          id: `tls-checkserveridentity-bypass-${file.relPath}`,
+          auditorId: 'stripe-auth',
+          bugClass: 'tls-verification-disabled',
+          severity: 'P0',
+          title: `TLS hostname verification bypassed via no-op checkServerIdentity in ${file.relPath}`,
+          detail:
+            'Overriding checkServerIdentity to return undefined/null silently disables TLS certificate hostname verification (CWE-696), enabling active MitM attacks with any valid CA-signed certificate.',
+          evidence: csiBypassMatch[0].replace(/\s+/g, ' ').slice(0, 120),
+          filePath: file.relPath,
+          line: findLineNumber(text, csiBypassMatch.index),
+          recommendation:
+            'Remove the no-op checkServerIdentity override or delegate strictly to tls.checkServerIdentity(host, cert).'
+        });
+      }
+
+      const deprecatedTlsMatch = TLS_DEPRECATED_VERSION_RE.exec(code);
+      if (deprecatedTlsMatch) {
+        findings.push({
+          id: `tls-deprecated-version-${file.relPath}`,
+          auditorId: 'stripe-auth',
+          bugClass: 'tls-verification-disabled',
+          severity: 'P0',
+          title: `Deprecated TLS/SSL protocol version configured in ${file.relPath}`,
+          detail:
+            'Configuring SSLv3, TLSv1, or TLSv1.1 allows protocol downgrade attacks and violates modern TLS 1.3 security minimums.',
+          evidence: deprecatedTlsMatch[0],
+          filePath: file.relPath,
+          line: findLineNumber(text, deprecatedTlsMatch.index),
+          recommendation: "Set minVersion: 'TLSv1.3' (or at minimum 'TLSv1.2' with AEAD-only ciphers) and remove legacy secureProtocol methods."
+        });
+      } else if (/\bminVersion\s*:\s*['"]TLSv1\.2['"]/.test(code)) {
+        const weakCipher = findWeakEnabledTlsCipher(code);
+        if (weakCipher) {
+          findings.push({
+            id: `tls-weak-cipher-${file.relPath}`,
+            auditorId: 'stripe-auth',
+            bugClass: 'tls-verification-disabled',
+            severity: 'P1',
+            title: `TLS 1.2 configuration permits weak/legacy cipher (${weakCipher.token}) in ${file.relPath}`,
+            detail:
+              'Pairing TLSv1.2 with legacy ciphers (RC4, 3DES, DES, EXPORT, NULL, MD5) weakens transport confidentiality below modern TLS 1.3 baselines.',
+            evidence: weakCipher.token,
+            filePath: file.relPath,
+            line: findLineNumber(text, weakCipher.index),
+            recommendation: "Upgrade to minVersion: 'TLSv1.3' or restrict ciphers strictly to ECDHE + AES-GCM / ChaCha20-Poly1305."
+          });
+        }
+      }
+
+      const importsNodeForge = NODE_FORGE_IMPORT_RE.test(code);
+      // GHSA CWE-436: node-forge PEM parser disagreement
+      const forgePemMatch =
+        NODE_FORGE_PEM_PARSE_RE.exec(code) ??
+        (importsNodeForge ? NODE_FORGE_PEM_PARSE_ESM_RE.exec(code) : null);
+      if (forgePemMatch && !NODE_FORGE_PEM_GUARD_RE.test(code)) {
+        findings.push({
+          id: `tls-forge-pem-disagreement-${file.relPath}`,
+          auditorId: 'stripe-auth',
+          bugClass: 'tls-verification-disabled',
+          severity: 'P1',
+          title: `Unvalidated node-forge PEM parsing vulnerable to parser disagreement (CWE-436) in ${file.relPath}`,
+          detail:
+            'node-forge PEM decoders can accept trailing/multiple PEM blocks or malformed encapsulation boundaries differently from OpenSSL/Node crypto, enabling signature and certificate trust-chain confusion (CWE-436).',
+          evidence: forgePemMatch[0],
+          filePath: file.relPath,
+          line: findLineNumber(text, forgePemMatch.index),
+          recommendation:
+            'Prefer native node:crypto X509Certificate / createPublicKey for PEM parsing, or enforce strict single-block PEM boundary validation before calling node-forge.'
+        });
+      }
+
+      // GHSA CWE-1287: node-forge ASN.1 / PKCS#12 type confusion
+      const forgeAsn1Match =
+        NODE_FORGE_ASN1_PARSE_RE.exec(code) ??
+        (importsNodeForge ? NODE_FORGE_ASN1_PARSE_ESM_RE.exec(code) : null);
+      if (forgeAsn1Match && !NODE_FORGE_ASN1_GUARD_RE.test(code)) {
+        findings.push({
+          id: `tls-forge-asn1-type-confusion-${file.relPath}`,
+          auditorId: 'stripe-auth',
+          bugClass: 'tls-verification-disabled',
+          severity: 'P1',
+          title: `Unvalidated node-forge ASN.1/PKCS#12 decoding vulnerable to type confusion (CWE-1287) in ${file.relPath}`,
+          detail:
+            'Decoding untrusted DER/ASN.1 or PKCS#12 structures with node-forge without strict schema validation (forge.asn1.validate) risks X.509/PKCS#12 type-confusion bypasses (CWE-1287).',
+          evidence: forgeAsn1Match[0],
+          filePath: file.relPath,
+          line: findLineNumber(text, forgeAsn1Match.index),
+          recommendation:
+            'Validate decoded ASN.1 structures against an explicit strict schema via forge.asn1.validate() or migrate to native node:crypto X509Certificate.'
+        });
+      }
+
+      // Signal 61: Modern crypto minimums (flag DSA, RSA < 3072, weak EC curves)
+      const dsaMatch = DSA_KEYGEN_OR_SIGN_RE.exec(code);
+      if (dsaMatch) {
+        findings.push({
+          id: `crypto-deprecated-dsa-${file.relPath}`,
+          auditorId: 'stripe-auth',
+          bugClass: 'insecure-auth-config',
+          severity: 'P1',
+          title: `Deprecated DSA cryptographic algorithm used in ${file.relPath}`,
+          detail:
+            'DSA is deprecated under modern cryptographic standards (FIPS 186-5 / NIST SP 800-131A) and vulnerable to catastrophic nonce-reuse key recovery.',
+          evidence: dsaMatch[0],
+          filePath: file.relPath,
+          line: findLineNumber(text, dsaMatch.index),
+          recommendation: 'Replace DSA with Ed25519, ECDSA (P-384+), or RSA-3072+.'
+        });
+      }
+
+      RSA_KEYGEN_MODULUS_RE.lastIndex = 0;
+      let rsaMatch: RegExpExecArray | null;
+      while ((rsaMatch = RSA_KEYGEN_MODULUS_RE.exec(code)) !== null) {
+        const bits = Number.parseInt(rsaMatch[1] ?? rsaMatch[2] ?? rsaMatch[3] ?? '0', 10);
+        if (bits > 0 && bits < 3072) {
+          findings.push({
+            id: `crypto-weak-rsa-modulus-${file.relPath}`,
+            auditorId: 'stripe-auth',
+            bugClass: 'insecure-auth-config',
+            severity: bits < 2048 ? 'P0' : 'P1',
+            title: `RSA key size (${bits}-bit) below modern 3072-bit minimum in ${file.relPath}`,
+            detail:
+              bits < 2048
+                ? `Generating ${bits}-bit RSA keys is cryptographically broken and factorable.`
+                : `Generating ${bits}-bit RSA keys falls below the modern 3072-bit security floor for long-lived keys.`,
+            evidence: rsaMatch[0].replace(/\s+/g, ' ').slice(0, 120),
+            filePath: file.relPath,
+            line: findLineNumber(text, rsaMatch.index),
+            recommendation: 'Use modulusLength: 3072 (or 4096) for RSA keys, or migrate to Ed25519 / ECDSA P-384.'
+          });
+          break;
+        }
+      }
+
+      const weakEcMatch = WEAK_EC_CURVE_RE.exec(code);
+      if (weakEcMatch) {
+        findings.push({
+          id: `crypto-weak-ec-curve-${file.relPath}`,
+          auditorId: 'stripe-auth',
+          bugClass: 'insecure-auth-config',
+          severity: 'P0',
+          title: `Weak elliptic curve (${weakEcMatch[1]}) configured in ${file.relPath}`,
+          detail:
+            `Elliptic curve ${weakEcMatch[1]} provides insufficient security strength under modern cryptographic baselines.`,
+          evidence: weakEcMatch[0],
+          filePath: file.relPath,
+          line: findLineNumber(text, weakEcMatch.index),
+          recommendation: 'Upgrade to secp384r1 (P-384), secp521r1 (P-521), or Ed25519.'
+        });
+      } else {
+        const p256Match = P256_KEYGEN_CURVE_RE.exec(code);
+        if (p256Match && !P256_STANDARD_MANDATED_CTX_RE.test(code)) {
+          findings.push({
+            id: `crypto-ec-below-p384-${file.relPath}`,
+            auditorId: 'stripe-auth',
+            bugClass: 'insecure-auth-config',
+            severity: 'P2',
+            title: `Long-lived EC key uses ${p256Match[1]} below P-384+ recommendation in ${file.relPath}`,
+            detail:
+              'For newly generated long-lived EC keys outside protocols that mandate P-256 (VAPID/WebAuthn/ES256), P-384 (secp384r1) or Ed25519 provides stronger future-proof margin.',
+            evidence: p256Match[0].replace(/\s+/g, ' ').slice(0, 120),
+            filePath: file.relPath,
+            line: findLineNumber(text, p256Match.index),
+            recommendation: "Upgrade namedCurve to 'secp384r1' (P-384) or use Ed25519 unless the target protocol mandates P-256."
+          });
+        }
       }
 
       // Weak JWT fallback secret (handles both single-line and multiline jwt.sign() calls)

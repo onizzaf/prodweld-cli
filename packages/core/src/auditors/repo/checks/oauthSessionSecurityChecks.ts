@@ -1,3 +1,4 @@
+import { parseSourceFile } from '../../../analysis/astHelper.js';
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../../types.js';
 import {
   extractDelimitedWindow,
@@ -81,6 +82,237 @@ function extractFluentChain(code: string, startAfterFirstCloseIdx: number): stri
     pos = openIdx + win.length;
   }
   return code.slice(startAfterFirstCloseIdx, pos);
+}
+
+function getAstSafeJoseJwtVerifyLines(code: string, filePath: string): Set<number> {
+  const safeLines = new Set<number>();
+  const parsed = parseSourceFile(filePath, code);
+  if (!parsed) return safeLines;
+  const { ts, sourceFile } = parsed;
+
+  const jwksFactoryNames = new Set<string>();
+  const jwksTypeNames = new Set<string>();
+  const jwtVerifyNames = new Set<string>();
+  const joseNamespaces = new Set<string>();
+
+  for (const stmt of sourceFile.statements ?? []) {
+    if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+    const mod = stmt.moduleSpecifier.text;
+    if (mod !== 'jose' && !mod.startsWith('jose/')) continue;
+    const clause = stmt.importClause;
+    if (!clause) continue;
+    if (clause.name && ts.isIdentifier(clause.name)) {
+      joseNamespaces.add(clause.name.text);
+    }
+    const bindings = clause.namedBindings;
+    if (!bindings) continue;
+    if (ts.isNamespaceImport(bindings) && ts.isIdentifier(bindings.name)) {
+      joseNamespaces.add(bindings.name.text);
+    } else if (ts.isNamedImports(bindings)) {
+      for (const el of bindings.elements ?? []) {
+        const imported = el.propertyName ? el.propertyName.text : el.name.text;
+        const local = el.name.text;
+        if (imported === 'createRemoteJWKSet' || imported === 'createLocalJWKSet') {
+          jwksFactoryNames.add(local);
+        } else if (imported === 'JWTVerifyGetKey') {
+          jwksTypeNames.add(local);
+        } else if (imported === 'jwtVerify') {
+          jwtVerifyNames.add(local);
+        }
+      }
+    }
+  }
+
+  // Also support CommonJS `const { createRemoteJWKSet } = require('jose')`
+  const collectCjs = (node: any): void => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      node.initializer &&
+      ts.isCallExpression(node.initializer) &&
+      ts.isIdentifier(node.initializer.expression) &&
+      node.initializer.expression.text === 'require' &&
+      node.initializer.arguments?.[0] &&
+      ts.isStringLiteral(node.initializer.arguments[0])
+    ) {
+      const mod = node.initializer.arguments[0].text;
+      if (mod === 'jose' || mod.startsWith('jose/')) {
+        if (ts.isIdentifier(node.name)) {
+          joseNamespaces.add(node.name.text);
+        } else if (ts.isObjectBindingPattern(node.name)) {
+          for (const el of node.name.elements ?? []) {
+            if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) continue;
+            const imported =
+              el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text;
+            const local = el.name.text;
+            if (imported === 'createRemoteJWKSet' || imported === 'createLocalJWKSet') {
+              jwksFactoryNames.add(local);
+            } else if (imported === 'jwtVerify') {
+              jwtVerifyNames.add(local);
+            }
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, collectCjs);
+  };
+  collectCjs(sourceFile);
+
+  if (
+    jwksFactoryNames.size === 0 &&
+    jwksTypeNames.size === 0 &&
+    jwtVerifyNames.size === 0 &&
+    joseNamespaces.size === 0
+  ) {
+    return safeLines;
+  }
+
+  const mutatedIdents = new Set<string>();
+  const collectMutations = (node: any): void => {
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+      ts.isIdentifier(node.left)
+    ) {
+      mutatedIdents.add(node.left.text);
+    }
+    ts.forEachChild(node, collectMutations);
+  };
+  collectMutations(sourceFile);
+
+  const unwrap = (expr: any): any => {
+    let cur = expr;
+    while (cur && (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur) || ts.isNonNullExpression(cur))) {
+      cur = cur.expression;
+    }
+    return cur;
+  };
+
+  const isJwksFactoryCall = (expr: any): boolean => {
+    const cur = unwrap(expr);
+    if (!cur || !ts.isCallExpression(cur)) return false;
+    if (ts.isIdentifier(cur.expression)) return jwksFactoryNames.has(cur.expression.text);
+    if (
+      ts.isPropertyAccessExpression(cur.expression) &&
+      ts.isIdentifier(cur.expression.expression) &&
+      joseNamespaces.has(cur.expression.expression.text)
+    ) {
+      return cur.expression.name.text === 'createRemoteJWKSet' || cur.expression.name.text === 'createLocalJWKSet';
+    }
+    return false;
+  };
+
+  const isJwksTypeNode = (typeNode: any): boolean => {
+    if (!typeNode || !ts.isTypeReferenceNode(typeNode)) return false;
+    const tn = typeNode.typeName;
+    if (ts.isIdentifier(tn)) return jwksTypeNames.has(tn.text);
+    if (ts.isQualifiedName(tn) && ts.isIdentifier(tn.left) && ts.isIdentifier(tn.right)) {
+      return joseNamespaces.has(tn.left.text) && tn.right.text === 'JWTVerifyGetKey';
+    }
+    return false;
+  };
+
+  const isJwtVerifyCall = (expr: any): boolean => {
+    if (ts.isIdentifier(expr)) return jwtVerifyNames.has(expr.text);
+    if (
+      ts.isPropertyAccessExpression(expr) &&
+      ts.isIdentifier(expr.expression) &&
+      joseNamespaces.has(expr.expression.text)
+    ) {
+      return expr.name.text === 'jwtVerify';
+    }
+    return false;
+  };
+
+  const collectBindingNames = (bindingName: any, out: Set<string>): void => {
+    if (!bindingName) return;
+    if (ts.isIdentifier(bindingName)) {
+      out.add(bindingName.text);
+      return;
+    }
+    if (ts.isObjectBindingPattern(bindingName) || ts.isArrayBindingPattern(bindingName)) {
+      for (const el of bindingName.elements ?? []) {
+        if (ts.isBindingElement(el)) collectBindingNames(el.name, out);
+      }
+    }
+  };
+
+  const visit = (node: any, inheritedSafe: ReadonlySet<string>): void => {
+    let localSafe = inheritedSafe;
+
+    if (
+      ts.isFunctionDeclaration(node) ||
+      ts.isFunctionExpression(node) ||
+      ts.isArrowFunction(node) ||
+      ts.isMethodDeclaration(node) ||
+      ts.isConstructorDeclaration(node) ||
+      ts.isGetAccessorDeclaration(node) ||
+      ts.isSetAccessorDeclaration(node)
+    ) {
+      const nextSafe = new Set<string>(inheritedSafe);
+      for (const param of node.parameters ?? []) {
+        const names = new Set<string>();
+        collectBindingNames(param.name, names);
+        for (const n of names) nextSafe.delete(n);
+        if (ts.isIdentifier(param.name) && isJwksTypeNode(param.type) && !mutatedIdents.has(param.name.text)) {
+          nextSafe.add(param.name.text);
+        }
+      }
+      localSafe = nextSafe;
+    } else if (ts.isCatchClause(node) && node.variableDeclaration) {
+      const nextSafe = new Set<string>(inheritedSafe);
+      const names = new Set<string>();
+      collectBindingNames(node.variableDeclaration.name, names);
+      for (const n of names) nextSafe.delete(n);
+      localSafe = nextSafe;
+    }
+
+    if (ts.isBlock(node) || ts.isSourceFile(node)) {
+      const seqSafe = new Set<string>(localSafe);
+      for (const stmt of node.statements ?? []) {
+        if (ts.isVariableStatement(stmt)) {
+          for (const decl of stmt.declarationList.declarations) {
+            if (decl.initializer) visit(decl.initializer, seqSafe);
+            const names = new Set<string>();
+            collectBindingNames(decl.name, names);
+            for (const n of names) seqSafe.delete(n);
+            if (
+              ts.isIdentifier(decl.name) &&
+              !mutatedIdents.has(decl.name.text) &&
+              ((decl.initializer && isJwksFactoryCall(decl.initializer)) ||
+                (isJwksTypeNode(decl.type) &&
+                  (!decl.initializer || !ts.isAsExpression(decl.initializer))))
+            ) {
+              seqSafe.add(decl.name.text);
+            }
+          }
+        } else {
+          visit(stmt, seqSafe);
+        }
+      }
+      return;
+    }
+
+    if (ts.isCallExpression(node) && isJwtVerifyCall(node.expression)) {
+      const keyArg = unwrap(node.arguments?.[1]);
+      if (
+        keyArg &&
+        (isJwksFactoryCall(keyArg) ||
+          (ts.isIdentifier(keyArg) && localSafe.has(keyArg.text) && !mutatedIdents.has(keyArg.text)))
+      ) {
+        const startLine = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+        const exprEndLine = sourceFile.getLineAndCharacterOfPosition(node.expression.getEnd()).line + 1;
+        for (let ln = startLine; ln <= exprEndLine; ln++) {
+          safeLines.add(ln);
+        }
+      }
+    }
+
+    ts.forEachChild(node, (child: any) => visit(child, localSafe));
+  };
+
+  visit(sourceFile, new Set<string>());
+  return safeLines;
 }
 
 export const oauthSessionSecurityChecks: ProdWeldRepoAuditor = {
@@ -266,6 +498,9 @@ export const oauthSessionSecurityChecks: ProdWeldRepoAuditor = {
 
       if (!jwtHardeningHit) {
         const importsJose = /(?:from\s+|require\s*\(\s*)['"]jose(?:\/[^'"]*)?['"]/.test(code);
+        const safeJoseJwksLines = importsJose
+          ? getAstSafeJoseJwtVerifyLines(text, file.relPath)
+          : new Set<number>();
         JWT_VERIFY_CALL_RE.lastIndex = 0;
         let vm: RegExpExecArray | null;
         while ((vm = JWT_VERIFY_CALL_RE.exec(code)) !== null) {
@@ -276,6 +511,15 @@ export const oauthSessionSecurityChecks: ProdWeldRepoAuditor = {
           // (whose underlying `jwt.verify(..., { algorithms: [...] })` is audited in its own module).
           if (/^jwtVerify\s*\($/.test(vm[0]) && !importsJose && args.length < 2) {
             continue;
+          }
+          // In `jose`, `jwtVerify(token, jwks, ...)` with an AST-verified `createRemoteJWKSet`/
+          // `createLocalJWKSet` or unshadowed `JWTVerifyGetKey` binding strictly rejects `alg: "none"`,
+          // validates `exp`, and enforces JWK key-type/alg matching.
+          if (importsJose && /^jwtVerify\s*\($/.test(vm[0])) {
+            const callLine = findLineNumber(code, vm.index);
+            if (safeJoseJwksLines.has(callLine)) {
+              continue;
+            }
           }
           const optionsArg = args[2] ?? '';
           let resolvedOpts = optionsArg;

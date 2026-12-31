@@ -28,6 +28,7 @@ import {
   type CisaKevCatalogResult
 } from '../../feeds/cisaKevClient.js';
 import {
+  compareSemverVersions,
   parseRepoDependencies,
   queryOsvBatch,
   type OsvAdvisory,
@@ -37,7 +38,31 @@ import {
 export type CisaKevRunner = () => Promise<CisaKevCatalogResult>;
 
 const LOCKFILES = ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', 'bun.lock'];
-const NPM_AUDIT_TIMEOUT_MS = 20_000;
+
+const CI_CONFIG_PATH_PATTERNS: readonly RegExp[] = [
+  /^\.github\/workflows\/[^/]+\.ya?ml$/i,
+  /^\.gitlab-ci\.ya?ml$/i,
+  /^\.circleci\/config\.ya?ml$/i,
+  /^azure-pipelines\.ya?ml$/i,
+  /^\.azure-pipelines\/[^/]+\.ya?ml$/i,
+  /^bitbucket-pipelines\.ya?ml$/i,
+  /^\.buildkite\/[^/]+\.ya?ml$/i,
+  /^\.woodpecker\.ya?ml$/i,
+  /^\.woodpecker\/[^/]+\.ya?ml$/i,
+  /^\.drone\.ya?ml$/i,
+  /^\.(?:gitea|forgejo)\/workflows\/[^/]+\.ya?ml$/i,
+  /^Jenkinsfile$/i,
+  /^\.travis\.ya?ml$/i,
+  /^\.semaphore\/[^/]+\.ya?ml$/i,
+  /^appveyor\.ya?ml$/i,
+  /^cloudbuild\.ya?ml$/i
+];
+
+export function isAutomatedCiConfigPath(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  return CI_CONFIG_PATH_PATTERNS.some((re) => re.test(normalized));
+}
+const NPM_AUDIT_TIMEOUT_MS = 45_000;
 const NPM_AUDIT_MAX_BUFFER = 10 * 1024 * 1024;
 
 export interface NpmAuditExecResult {
@@ -314,7 +339,10 @@ function buildKevUnavailableFinding(sourceFile: string, reason?: string): AuditF
   };
 }
 
-function buildOsvFinding(adv: OsvAdvisory & { activelyExploited?: boolean }): AuditFinding {
+function buildOsvFinding(
+  adv: OsvAdvisory & { activelyExploited?: boolean },
+  isDevOnly = false
+): AuditFinding {
   const malId = [adv.id, ...adv.aliases].find((id) => /^MAL-/i.test(id));
   const isMalicious = Boolean(adv.isMaliciousPackage || malId);
   const advLabel = isMalicious && malId ? malId : (adv.cveId ?? adv.ghsaId ?? adv.id);
@@ -322,12 +350,17 @@ function buildOsvFinding(adv: OsvAdvisory & { activelyExploited?: boolean }): Au
   const unpatchedTag = adv.fixAvailable ? '' : ' (unpatched — no fix available)';
   const kevTag = adv.activelyExploited ? ' [CISA KEV ACTIVE EXPLOIT]' : '';
   const malTag = isMalicious ? ' [MALICIOUS PACKAGE]' : '';
+  const devTag = isDevOnly && !isMalicious && !adv.activelyExploited ? ' [dev-only]' : '';
+  const rawSeverity: FindingSeverity = isMalicious || adv.activelyExploited ? 'P0' : adv.severity;
+  const effectiveSeverity: FindingSeverity =
+    isDevOnly && !isMalicious && !adv.activelyExploited ? 'P2' : rawSeverity;
   const evidenceParts = [
     `package=${adv.packageName}`,
     `ecosystem=${adv.ecosystem}`,
     `version=${adv.installedVersion}`,
     `advisory=${advLabel}`,
     `fixAvailable=${String(adv.fixAvailable)}`,
+    ...(isDevOnly ? ['devOnly=true'] : []),
     ...(adv.activelyExploited ? ['activelyExploited=true'] : []),
     ...(isMalicious ? ['isMaliciousPackage=true'] : []),
     ...(safeFixedIn ? [`fixedIn=${safeFixedIn}`] : []),
@@ -338,11 +371,12 @@ function buildOsvFinding(adv: OsvAdvisory & { activelyExploited?: boolean }): Au
     id: `deps-cve-osv-${sanitizePackageId(adv.packageName)}-${sanitizePackageId(advLabel)}`,
     auditorId: 'dependencies',
     bugClass: 'known-dependency-cve',
-    severity: isMalicious || adv.activelyExploited ? 'P0' : adv.severity,
-    title: `${advLabel} in "${adv.packageName}@${adv.installedVersion}"${malTag}${kevTag}${unpatchedTag}: ${adv.summary}`,
+    severity: effectiveSeverity,
+    ...(effectiveSeverity !== rawSeverity ? { originalSeverity: rawSeverity } : {}),
+    title: `${advLabel} in "${adv.packageName}@${adv.installedVersion}"${malTag}${kevTag}${devTag}${unpatchedTag}: ${adv.summary}`,
     detail: adv.fixAvailable
-      ? `OSV.dev reported a ${isMalicious ? 'P0 (OpenSSF Malicious Package)' : adv.activelyExploited ? 'P0 (CISA KEV actively exploited)' : adv.severity} vulnerability (${[adv.id, ...adv.aliases].join(', ')}) in ${adv.ecosystem} package "${adv.packageName}@${adv.installedVersion}" (${adv.sourceFile}). Fixed in ${safeFixedIn ?? 'unknown'}.`
-      : `OSV.dev reported a ${isMalicious ? 'P0 (OpenSSF Malicious Package)' : adv.activelyExploited ? 'P0 (CISA KEV actively exploited)' : adv.severity} vulnerability (${[adv.id, ...adv.aliases].join(', ')}) in ${adv.ecosystem} package "${adv.packageName}@${adv.installedVersion}" (${adv.sourceFile}) with fixAvailable=false (no patched version released yet).`,
+      ? `OSV.dev reported a ${isMalicious ? 'P0 (OpenSSF Malicious Package)' : adv.activelyExploited ? 'P0 (CISA KEV actively exploited)' : isDevOnly ? `${rawSeverity} dev-only (downgraded to P2 advisory)` : adv.severity} vulnerability (${[adv.id, ...adv.aliases].join(', ')}) in ${adv.ecosystem} package "${adv.packageName}@${adv.installedVersion}" (${adv.sourceFile}). Fixed in ${safeFixedIn ?? 'unknown'}.`
+      : `OSV.dev reported a ${isMalicious ? 'P0 (OpenSSF Malicious Package)' : adv.activelyExploited ? 'P0 (CISA KEV actively exploited)' : isDevOnly ? `${rawSeverity} dev-only (downgraded to P2 advisory)` : adv.severity} vulnerability (${[adv.id, ...adv.aliases].join(', ')}) in ${adv.ecosystem} package "${adv.packageName}@${adv.installedVersion}" (${adv.sourceFile}) with fixAvailable=false (no patched version released yet).`,
     evidence: evidenceParts.join(', '),
     filePath: adv.sourceFile,
     recommendation:
@@ -356,6 +390,14 @@ function buildOsvFinding(adv: OsvAdvisory & { activelyExploited?: boolean }): Au
     ...(isMalicious ? { isMaliciousPackage: true } : {}),
     ...(safeFixedIn ? { fixedIn: safeFixedIn } : {})
   };
+}
+
+function pickHigherFixedVersion(current?: string, candidate?: string): string | undefined {
+  if (!candidate) return current;
+  if (!current) return candidate;
+  const cmp = compareSemverVersions(candidate, current);
+  if (cmp !== null) return cmp > 0 ? candidate : current;
+  return current;
 }
 
 export function createDependenciesAuditor(deps?: {
@@ -377,7 +419,7 @@ export function createDependenciesAuditor(deps?: {
     tier: 'push',
     displayName: 'WeldSupply — Dependencies, Lockfile, CVE & CI Gate Auditor',
     description:
-      'Verifies deterministic lockfiles, pinned dependency ranges, an automated GitHub Actions CI gate, and optional live npm + OSV.dev CVE audits.',
+      'Verifies deterministic lockfiles, pinned dependency ranges, an automated CI gate (GitHub Actions, GitLab CI, CircleCI, etc.), and optional live npm + OSV.dev CVE audits.',
     bugClasses: [
       'missing-lockfile',
       'unpinned-dependency',
@@ -389,6 +431,8 @@ export function createDependenciesAuditor(deps?: {
       const findings: AuditFinding[] = [];
       let checksEvaluated = 0;
 
+      const prodDirectDeps = new Set<string>();
+      const devDirectDeps = new Set<string>();
       const pkgFile = ctx.files.find((f) => f.relPath === 'package.json');
       if (pkgFile) {
         checksEvaluated++;
@@ -403,6 +447,7 @@ export function createDependenciesAuditor(deps?: {
             detail: 'Without a lockfile (package-lock.json / pnpm-lock.yaml / yarn.lock), installs are non-deterministic and can break silently in production.',
             evidence: 'No lockfile detected alongside package.json',
             filePath: 'package.json',
+            line: 1,
             recommendation: 'Run your package manager install and commit the generated lockfile.'
           });
         }
@@ -414,6 +459,14 @@ export function createDependenciesAuditor(deps?: {
             dependencies?: Record<string, string>;
             devDependencies?: Record<string, string>;
           };
+          for (const name of Object.keys(pkg.dependencies ?? {})) {
+            prodDirectDeps.add(name.toLowerCase());
+          }
+          for (const name of Object.keys(pkg.devDependencies ?? {})) {
+            if (!prodDirectDeps.has(name.toLowerCase())) {
+              devDirectDeps.add(name.toLowerCase());
+            }
+          }
           const allDeps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
           const findDepLine = (depName: string): number => {
             const escaped = depName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -468,19 +521,20 @@ export function createDependenciesAuditor(deps?: {
 
       if (!isStandaloneNonGitFolder) {
         checksEvaluated++;
-        const hasCi = ctx.files.some(
-          (f) => f.relPath.startsWith('.github/workflows/') && (f.relPath.endsWith('.yml') || f.relPath.endsWith('.yaml'))
-        );
+        const hasCi = ctx.files.some((f) => isAutomatedCiConfigPath(f.relPath));
         if (!hasCi) {
           findings.push({
             id: 'deps-missing-ci-gate',
             auditorId: 'dependencies',
             bugClass: 'missing-ci-gate',
-            severity: 'P1',
-            title: 'Missing automated GitHub Actions CI gate',
-            detail: 'No workflow exists under .github/workflows/ to block broken pull requests before deploy.',
-            evidence: '0 workflow files found under .github/workflows/',
-            recommendation: 'Install the ProdWeld pre-deploy CI workflow so regressions fail automatically on every push/PR.'
+            severity: 'P2',
+            title: 'Missing automated CI gate',
+            detail:
+              'No automated CI configuration (.github/workflows/, .gitlab-ci.yml, .circleci/config.yml, Jenkinsfile, etc.) was detected to block broken pull requests before deploy.',
+            evidence:
+              '0 automated CI config files found (.github/workflows/, .gitlab-ci.yml, .circleci/config.yml, etc.)',
+            recommendation:
+              'Install a pre-deploy CI workflow (e.g. GitHub Actions, GitLab CI, or CircleCI) running ProdWeld so regressions fail automatically on every push/PR.'
           });
         }
       } else {
@@ -492,10 +546,30 @@ export function createDependenciesAuditor(deps?: {
         let npmAuditSucceeded = false;
         let npmUnavailableEmitted = false;
         const npmFindingByPkg = new Map<string, AuditFinding>();
-        const npmOriginalEvidenceByFinding = new Map<AuditFinding, string>();
-        const mergedNpmFindings = new Set<AuditFinding>();
+        const npmFindingRolledAdvisoryCount = new Map<AuditFinding, number>();
 
         const parsedDeps = parseRepoDependencies(ctx.files);
+        // Determine packages whose every occurrence in the lockfile is dev-only (`dev: true`)
+        // and that are NOT listed in package.json production `dependencies`.
+        const npmDevOnlyPackages = new Set<string>();
+        const npmPkgSeenProd = new Set<string>(prodDirectDeps);
+        const npmPkgSeenDev = new Set<string>(devDirectDeps);
+        for (const dep of parsedDeps) {
+          if (dep.ecosystem !== 'npm') continue;
+          const lowerName = dep.name.toLowerCase();
+          const hasAuthoritativeDevFlag = /(?:^|\/)(?:package-lock|npm-shrinkwrap)\.json$/i.test(dep.sourceFile);
+          if (dep.isDevOnly) {
+            npmPkgSeenDev.add(lowerName);
+          } else if (hasAuthoritativeDevFlag) {
+            npmPkgSeenProd.add(lowerName);
+          }
+        }
+        for (const name of npmPkgSeenDev) {
+          if (!npmPkgSeenProd.has(name)) {
+            npmDevOnlyPackages.add(name);
+          }
+        }
+
         if (hasPackageLock) checksEvaluated++;
         if (parsedDeps.length > 0) checksEvaluated++;
 
@@ -541,11 +615,24 @@ export function createDependenciesAuditor(deps?: {
             npmAuditSucceeded = true;
             const npmFindings = extractFindingsFromNpmReport(parsed);
             for (const nf of npmFindings) {
-              findings.push(nf);
               const pkgMatch = /(?:^|,\s*)package=([^,]+)/.exec(nf.evidence);
-              if (pkgMatch && pkgMatch[1]) {
-                npmFindingByPkg.set(pkgMatch[1].trim().toLowerCase(), nf);
-                npmOriginalEvidenceByFinding.set(nf, nf.evidence.toLowerCase());
+              const pkgLower = pkgMatch?.[1]?.trim().toLowerCase();
+              if (pkgLower && npmDevOnlyPackages.has(pkgLower)) {
+                if (nf.severity !== 'P2') {
+                  nf.originalSeverity = nf.severity;
+                  nf.severity = 'P2';
+                }
+                if (!nf.title.includes('[dev-only]')) {
+                  nf.title = `${nf.title} [dev-only]`;
+                }
+                if (!nf.evidence.includes('devOnly=true')) {
+                  nf.evidence = `${nf.evidence}, devOnly=true`;
+                }
+              }
+              findings.push(nf);
+              if (pkgLower) {
+                npmFindingByPkg.set(pkgLower, nf);
+                npmFindingRolledAdvisoryCount.set(nf, 1);
               }
             }
           }
@@ -556,61 +643,148 @@ export function createDependenciesAuditor(deps?: {
             const escalated = kevRes.ok
               ? applyCisaKevEscalation(osvRes.advisories, kevRes.cveIds).advisories
               : osvRes.advisories.map((a) => ({ ...a, activelyExploited: false }));
+
+            // Roll up online package alerts to 1 finding per package (keeping MAL-* and unpatched CISA KEV
+            // advisories isolated whenever fixAvailable conflicts with a patched finding on the same package).
             const seenOsvTokensByPkg = new Map<string, Set<string>>();
-            for (const adv of escalated) {
-              const pkgKey = `${adv.ecosystem}::${adv.packageName.toLowerCase()}`;
-              const allIds = [adv.id, ...adv.aliases].map((id) => id.toLowerCase());
+            const rolledFindingByBucket = new Map<
+              string,
+              { finding: AuditFinding; advisoryLabels: Set<string>; advisoryTokensLower: Set<string> }
+            >();
 
-              if (adv.ecosystem === 'npm') {
-                const existingNpm = npmFindingByPkg.get(adv.packageName.toLowerCase());
-                if (existingNpm && !mergedNpmFindings.has(existingNpm)) {
-                  const originalEvidence =
-                    npmOriginalEvidenceByFinding.get(existingNpm) ?? existingNpm.evidence.toLowerCase();
-                  const matchesSameAdvisory = allIds.some(
-                    (id) => id.length > 0 && originalEvidence.includes(id)
-                  );
-                  const hasMetadataConflict =
-                    (existingNpm.fixAvailable !== undefined &&
-                      existingNpm.fixAvailable !== adv.fixAvailable) ||
-                    (existingNpm.activelyExploited === true && !adv.activelyExploited) ||
-                    (adv.activelyExploited === true && existingNpm.activelyExploited === false);
+            const applyRolledTitleSuffix = (finding: AuditFinding, extraCount: number): void => {
+              const stripped = finding.title.replace(/\s*\(\+\s*\d+\s+more\s+advisor(?:y|ies)\)$/, '');
+              finding.title =
+                extraCount > 0
+                  ? `${stripped} (+ ${extraCount} more ${extraCount === 1 ? 'advisory' : 'advisories'})`
+                  : stripped;
+            };
 
-                  if (matchesSameAdvisory && !hasMetadataConflict) {
-                    mergedNpmFindings.add(existingNpm);
-                    if (SEV_RANK[adv.severity] > SEV_RANK[existingNpm.severity]) {
-                      existingNpm.severity = adv.severity;
-                    }
-                    if (adv.activelyExploited) {
-                      existingNpm.severity = 'P0';
-                      existingNpm.activelyExploited = true;
-                    }
-                    if (adv.isMaliciousPackage) {
-                      existingNpm.severity = 'P0';
-                      existingNpm.isMaliciousPackage = true;
-                    }
-                    existingNpm.fixAvailable = adv.fixAvailable;
-                    const safeFixedIn = adv.fixAvailable ? adv.fixedIn : undefined;
-                    if (adv.fixAvailable === false) {
-                      delete existingNpm.fixedIn;
-                    } else if (safeFixedIn) {
-                      existingNpm.fixedIn = safeFixedIn;
-                    }
-                    const advLabel = adv.cveId ?? adv.ghsaId ?? adv.id;
-                    if (!existingNpm.evidence.toLowerCase().includes(advLabel.toLowerCase())) {
-                      existingNpm.evidence = `${existingNpm.evidence}, osv=${advLabel}, fixAvailable=${String(adv.fixAvailable)}${adv.activelyExploited ? ', activelyExploited=true' : ''}${safeFixedIn ? `, fixedIn=${safeFixedIn}` : ''}`;
-                    }
-                    let seenTokens = seenOsvTokensByPkg.get(pkgKey);
-                    if (!seenTokens) {
-                      seenTokens = new Set<string>();
-                      seenOsvTokensByPkg.set(pkgKey, seenTokens);
-                    }
-                    for (const id of allIds) {
-                      seenTokens.add(id);
-                    }
-                    continue;
-                  }
+            const mergeAdvisoryIntoFinding = (
+              target: AuditFinding,
+              advisoryLabels: Set<string>,
+              advisoryTokensLower: Set<string>,
+              adv: OsvAdvisory & { activelyExploited?: boolean },
+              isDevOnly: boolean
+            ): void => {
+              const allAdvIds = [adv.id, ...adv.aliases].filter((id) => id.trim().length > 0);
+              const malId = allAdvIds.find((id) => /^MAL-/i.test(id));
+              const isMalicious = Boolean(adv.isMaliciousPackage || malId);
+              const advLabel = isMalicious && malId ? malId : (adv.cveId ?? adv.ghsaId ?? adv.id);
+              const rawIncomingSev: FindingSeverity =
+                isMalicious || adv.activelyExploited ? 'P0' : adv.severity;
+              const effectiveIncomingSev: FindingSeverity =
+                isDevOnly && !isMalicious && !adv.activelyExploited ? 'P2' : rawIncomingSev;
+
+              if (SEV_RANK[effectiveIncomingSev] > SEV_RANK[target.severity]) {
+                target.severity = effectiveIncomingSev;
+              }
+              if (
+                isDevOnly &&
+                !isMalicious &&
+                !adv.activelyExploited &&
+                target.severity === 'P2' &&
+                SEV_RANK[rawIncomingSev] > SEV_RANK[target.originalSeverity ?? 'P2']
+              ) {
+                target.originalSeverity = rawIncomingSev;
+              }
+              if (adv.activelyExploited) {
+                target.severity = 'P0';
+                target.activelyExploited = true;
+                delete target.originalSeverity;
+                target.title = target.title.replace(/\s*\[dev-only\]/g, '');
+                if (!target.title.includes('[CISA KEV ACTIVE EXPLOIT]')) {
+                  target.title = `${target.title} [CISA KEV ACTIVE EXPLOIT]`;
                 }
               }
+              if (isMalicious) {
+                target.severity = 'P0';
+                target.isMaliciousPackage = true;
+                delete target.originalSeverity;
+                target.title = target.title.replace(/\s*\[dev-only\]/g, '');
+                if (!target.title.includes('[MALICIOUS PACKAGE]')) {
+                  target.title = `${target.title} [MALICIOUS PACKAGE]`;
+                }
+              }
+              if (adv.fixAvailable === false && target.fixAvailable === undefined) {
+                target.fixAvailable = false;
+                delete target.fixedIn;
+              } else if (adv.fixAvailable) {
+                target.fixAvailable = true;
+                target.title = target.title.replace(/\s*\(unpatched — no fix available\)/g, '');
+                const bestFix = pickHigherFixedVersion(target.fixedIn, adv.fixedIn);
+                if (bestFix) {
+                  target.fixedIn = bestFix;
+                  target.recommendation = `Upgrade "${adv.packageName}" in ${adv.sourceFile} to >= ${bestFix} (${adv.advisoryUrl}).`;
+                }
+              }
+
+              const lowerEvidence = target.evidence.toLowerCase();
+              const isSameAdvisoryAsExisting = allAdvIds.some(
+                (id) => advisoryTokensLower.has(id.toLowerCase()) || lowerEvidence.includes(id.toLowerCase())
+              );
+              if (!isSameAdvisoryAsExisting) {
+                advisoryLabels.add(advLabel);
+              }
+              for (const id of allAdvIds) {
+                advisoryTokensLower.add(id.toLowerCase());
+              }
+
+              if (!lowerEvidence.includes(advLabel.toLowerCase())) {
+                const extraTags: string[] = [];
+                if (advisoryLabels.size <= 4) {
+                  extraTags.push(`osv=${advLabel}`);
+                }
+                if (adv.activelyExploited && !target.evidence.includes('activelyExploited=true')) {
+                  extraTags.push('activelyExploited=true');
+                }
+                if (isMalicious && !target.evidence.includes('isMaliciousPackage=true')) {
+                  extraTags.push('isMaliciousPackage=true');
+                }
+                if (extraTags.length > 0) {
+                  target.evidence = `${target.evidence}, ${extraTags.join(', ')}`;
+                }
+              }
+              if (target.fixAvailable !== undefined) {
+                if (/fixAvailable=(?:true|false)/.test(target.evidence)) {
+                  target.evidence = target.evidence.replace(
+                    /fixAvailable=(?:true|false)/,
+                    `fixAvailable=${String(target.fixAvailable)}`
+                  );
+                } else {
+                  target.evidence = `${target.evidence}, fixAvailable=${String(target.fixAvailable)}`;
+                }
+              }
+              if (target.fixedIn) {
+                if (/fixedIn=[^,]+/.test(target.evidence)) {
+                  target.evidence = target.evidence.replace(/fixedIn=[^,]+/, `fixedIn=${target.fixedIn}`);
+                } else {
+                  target.evidence = `${target.evidence}, fixedIn=${target.fixedIn}`;
+                }
+              }
+              if (advisoryLabels.size > 1) {
+                if (/advisoryCount=\d+/.test(target.evidence)) {
+                  target.evidence = target.evidence.replace(
+                    /advisoryCount=\d+/,
+                    `advisoryCount=${advisoryLabels.size}`
+                  );
+                } else {
+                  target.evidence = `${target.evidence}, advisoryCount=${advisoryLabels.size}`;
+                }
+                applyRolledTitleSuffix(target, advisoryLabels.size - 1);
+              }
+            };
+
+            for (const adv of escalated) {
+              const pkgLower = adv.packageName.toLowerCase();
+              const pkgKey = `${adv.ecosystem}::${pkgLower}`;
+              const allIds = [adv.id, ...adv.aliases].map((id) => id.toLowerCase());
+              const isMalicious = Boolean(
+                adv.isMaliciousPackage || allIds.some((id) => id.startsWith('mal-'))
+              );
+              const isDevOnly =
+                Boolean(adv.isDevOnly) ||
+                (adv.ecosystem === 'npm' && npmDevOnlyPackages.has(pkgLower));
 
               let seenTokens = seenOsvTokensByPkg.get(pkgKey);
               if (!seenTokens) {
@@ -624,7 +798,69 @@ export function createDependenciesAuditor(deps?: {
                 seenTokens.add(id);
               }
 
-              findings.push(buildOsvFinding(adv));
+              // Keep unpatched KEV / MAL-* isolated from patched advisories on the same package (F-07/F-08)
+              const isolateUnpatchedCritical =
+                adv.fixAvailable === false && (adv.activelyExploited === true || isMalicious);
+              const bucketKey = isolateUnpatchedCritical ? `${pkgKey}::unpatched-critical` : pkgKey;
+
+              if (adv.ecosystem === 'npm' && !isolateUnpatchedCritical) {
+                const existingNpm = npmFindingByPkg.get(pkgLower);
+                if (existingNpm) {
+                  let bucket = rolledFindingByBucket.get(bucketKey);
+                  if (!bucket) {
+                    const initialLabels = new Set<string>();
+                    const initialTokensLower = new Set<string>();
+                    for (const m of existingNpm.evidence.matchAll(/\b(GHSA-[A-Za-z0-9-]+|CVE-\d{4}-\d{4,})\b/gi)) {
+                      if (m[1]) {
+                        initialLabels.add(m[1]);
+                        initialTokensLower.add(m[1].toLowerCase());
+                      }
+                    }
+                    bucket = {
+                      finding: existingNpm,
+                      advisoryLabels: initialLabels,
+                      advisoryTokensLower: initialTokensLower
+                    };
+                    rolledFindingByBucket.set(bucketKey, bucket);
+                  }
+                  const hasFixConflict =
+                    existingNpm.fixAvailable !== undefined &&
+                    existingNpm.fixAvailable !== adv.fixAvailable &&
+                    (adv.activelyExploited === true || existingNpm.activelyExploited === true);
+                  if (!hasFixConflict) {
+                    mergeAdvisoryIntoFinding(
+                      bucket.finding,
+                      bucket.advisoryLabels,
+                      bucket.advisoryTokensLower,
+                      adv,
+                      isDevOnly
+                    );
+                    npmFindingRolledAdvisoryCount.set(existingNpm, bucket.advisoryLabels.size);
+                    continue;
+                  }
+                }
+              }
+
+              const existingRolled = rolledFindingByBucket.get(bucketKey);
+              if (existingRolled) {
+                mergeAdvisoryIntoFinding(
+                  existingRolled.finding,
+                  existingRolled.advisoryLabels,
+                  existingRolled.advisoryTokensLower,
+                  adv,
+                  isDevOnly
+                );
+                continue;
+              }
+
+              const created = buildOsvFinding(adv, isDevOnly);
+              const primaryLabel = adv.cveId ?? adv.ghsaId ?? adv.id;
+              rolledFindingByBucket.set(bucketKey, {
+                finding: created,
+                advisoryLabels: new Set([primaryLabel]),
+                advisoryTokensLower: new Set(allIds)
+              });
+              findings.push(created);
             }
             if (!kevRes.ok) {
               findings.push(

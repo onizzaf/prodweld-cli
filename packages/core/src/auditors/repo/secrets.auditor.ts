@@ -1,16 +1,18 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { createHmac } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
+import { parseSourceFile, type ParsedSourceFile } from '../../analysis/astHelper.js';
+import type { ArcContextGraphV2, AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
 import { getStrippedCode } from './lexingHelpers.js';
 import { CURATED_SECRET_PATTERNS, type SecretPattern } from './secretPatterns.js';
 import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
-const GIT_LOG_TIMEOUT_MS = 10_000;
-const GIT_LOG_MAX_BUFFER = 20 * 1024 * 1024;
+const GIT_LOG_TIMEOUT_MS = 15_000;
+const GIT_LOG_MAX_BUFFER = 48 * 1024 * 1024;
 export const DEFAULT_GIT_LOG_MAX_COMMITS = 250;
 
-function buildGitLogArgs(maxCommits: number): string[] {
+export function buildGitLogArgs(maxCommits: number): string[] {
   const boundedCommits =
     Number.isFinite(maxCommits) && maxCommits > 0
       ? Math.floor(maxCommits)
@@ -19,6 +21,13 @@ function buildGitLogArgs(maxCommits: number): string[] {
   args.push(
     '--no-merges',
     '--diff-filter=AM',
+    '--no-textconv',
+    '--no-ext-diff',
+    '--no-color',
+    '--src-prefix=a/',
+    '--dst-prefix=b/',
+    '-U0',
+    '--format=commit %H',
     '-p',
     '--',
     '.',
@@ -29,7 +38,18 @@ function buildGitLogArgs(maxCommits: number): string[] {
     ':!pnpm-lock.yaml',
     ':!fixtures/**',
     ':!*.test.*',
-    ':!*.spec.*'
+    ':!*.spec.*',
+    ':!*.pdf',
+    ':!*.png',
+    ':!*.jpg',
+    ':!*.jpeg',
+    ':!*.gif',
+    ':!*.ico',
+    ':!*.webp',
+    ':!*.woff',
+    ':!*.woff2',
+    ':!*.zip',
+    ':!*.exe'
   );
   return args;
 }
@@ -811,6 +831,7 @@ function isExampleOrTemplateFile(relPath: string): boolean {
     base === '.env.example' ||
     base === '.env.sample' ||
     base === '.env.template' ||
+    /^\.?env[-_.](?:example|sample|template)(?:\.[^.]+)?$/i.test(base) ||
     /\.(?:example|sample|template)(?:\.[^.]+)?$/i.test(base) ||
     /\.(?:example|sample|template)\./i.test(base)
   );
@@ -827,44 +848,196 @@ function isCommittedEnvFile(relPath: string): boolean {
   return base === '.env' || base.startsWith('.env.');
 }
 
-const TEST_ENV_FILENAME_RE = /^\.env\.test$/i;
+const LOCAL_DEV_OR_TEST_ENV_FILENAME_RE = /^\.env\.(?:development|test)$/i;
+const PUBLIC_OR_DEFAULT_ENV_FILENAME_RE = /^\.env(?:\.(?:development|production|test))?$/i;
+const PUBLIC_CLIENT_ENV_KEY_RE = /^(?:NEXT_PUBLIC|VITE|PUBLIC|NUXT_PUBLIC|REACT_APP|EXPO_PUBLIC)_/;
+const SENSITIVE_PUBLIC_KEY_SUFFIX_RE =
+  /(?:^|_)(?:SECRET(?:_KEY|_TOKEN)?|PRIVATE(?:_KEY|_TOKEN)?|SERVICE_ROLE(?:_KEY)?|PASSWORD|PASSWD|PASS|PWD|DB_PASS|ACCESS_TOKEN|AUTH_TOKEN|REFRESH_TOKEN|API_KEY|SIGNING_KEY|ENCRYPTION_KEY|MASTER_KEY|CLIENT_SECRET|WEBHOOK_SECRET|OAUTH_SECRET|JWT_KEY|SESSION_KEY|COOKIE_KEY|HMAC_KEY|ADMIN_KEY|BEARER|CREDENTIALS?|TOKEN)$/i;
+const SAFE_PUBLIC_KEY_SUFFIX_RE =
+  /(?:SITE_KEY|PUBLISHABLE_KEY|ANON_KEY|PUBLIC_KEY|TRACKING_ID|MEASUREMENT_ID|APP_ID|CLIENT_ID)$/i;
+const SENSITIVE_URL_QUERY_KEY_RE =
+  /^(?:api[-_]?key|apikey|token|access[-_]?token|auth|auth[-_]?token|secret|client[-_]?secret|key|password|passwd|pwd|pass|sig|signature|bearer)$/i;
+const SUPABASE_LOCAL_DEMO_JWT_SECRET =
+  'super-secret-jwt-token-with-at-least-32-characters-long';
 const SAFE_TEST_ENV_LOCAL_URL_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/.*)?$/i;
 const SAFE_TEST_ENV_PLACEHOLDER_RE =
-  /^(?:|test|mock|dummy|fake|local|dev|development|example|placeholder|changeme|replace[_-]?me|true|false|\d+|your[_-]?[a-z0-9_-]+)$/i;
+  /^(?:|test|mock|dummy|fake|local|dev|development|example|placeholder|changeme|replace[_-]?me|true|false|\d+|localhost|127\.0\.0\.1|your[_-]?[a-z0-9_-]+)$/i;
+const SAFE_LOCAL_MAIL_CRED_RE = /^(?:user|password|pass|admin|mailpit|inbucket|mailhog)$/i;
+const SAFE_TEST_EMAIL_RE = /^[^@\s]+@(?:example\.(?:com|org|net)|localhost|[a-z0-9-]+\.(?:test|local|dev))$/i;
+const PLACEHOLDER_DB_HOST_RE =
+  /^(?:host|hostname|db[-_]?host|your[-_]?host|example\.(?:com|org|net)|[a-z0-9.-]+\.example\.(?:com|org|net)|<[^>]+>|\[[^\]]+\])$/i;
+const DOC_DEMO_DB_HOST_RE = /(?:^|[-.])(?:12345|00000|example|demo|sample)(?:[-.]|$)/i;
+
+function findFirstNonCommentLine(text: string): number {
+  const lines = text.split(/\r?\n/);
+  let firstNonBlank = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const t = (lines[i] ?? '').trim();
+    if (!t) continue;
+    if (!firstNonBlank) firstNonBlank = i + 1;
+    if (!t.startsWith('#')) return i + 1;
+  }
+  return firstNonBlank || 1;
+}
+
+function isVerifiedSupabaseLocalDemoJwt(val: string): boolean {
+  const parts = val.split('.');
+  if (parts.length !== 3 || !parts[0]?.startsWith('eyJ') || !parts[1] || !parts[2]) return false;
+  try {
+    const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as Record<string, unknown>;
+    if (header.alg !== 'HS256') return false;
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as Record<string, unknown>;
+    if (payload.iss !== 'supabase-demo') return false;
+    if (payload.role !== 'anon' && payload.role !== 'service_role') return false;
+    // Cryptographically verify signature against Supabase CLI's well-known public local demo secret
+    const expectedSig = createHmac('sha256', SUPABASE_LOCAL_DEMO_JWT_SECRET)
+      .update(`${parts[0]}.${parts[1]}`)
+      .digest('base64url');
+    return parts[2] === expectedSig;
+  } catch {
+    return false;
+  }
+}
+
+function parseEnvValueStripInlineComment(rawVal: string): string {
+  const trimmed = rawVal.trim();
+  if (!trimmed) return '';
+  const first = trimmed[0];
+  if (first === '"' || first === "'") {
+    for (let i = 1; i < trimmed.length; i++) {
+      if (trimmed[i] === '\\' && first === '"') {
+        i++;
+        continue;
+      }
+      if (trimmed[i] === first) {
+        const after = trimmed.slice(i + 1).trim();
+        if (!after || after.startsWith('#')) {
+          return trimmed.slice(1, i).trim();
+        }
+        break;
+      }
+    }
+  }
+  return trimmed.replace(/\s+#.*$/, '').trim();
+}
+
+function hasEmbeddedHttpUrlSecret(val: string, relPath: string): boolean {
+  if (!/^https?:\/\//i.test(val)) return false;
+  try {
+    const parsed = new URL(val);
+    if (parsed.password || (parsed.username && parsed.password !== '')) {
+      if (!isPlaceholderDbCredential(parsed.username, parsed.password, parsed.host, relPath)) {
+        return true;
+      }
+    }
+    for (const [k, v] of parsed.searchParams.entries()) {
+      if (!v) continue;
+      if (SECRET_PATTERNS.some((pat) => pat.regex.test(v))) return true;
+      if (SENSITIVE_URL_QUERY_KEY_RE.test(k) && !SAFE_TEST_ENV_PLACEHOLDER_RE.test(v)) {
+        return true;
+      }
+      if (isHighEntropySecretCandidate(v, { keyContext: k })) return true;
+    }
+  } catch {
+    // Malformed http(s) URL — treat conservatively if it contains user:pass@ syntax
+    if (/^https?:\/\/[^/\s:@]+:[^/\s@]+@/i.test(val)) return true;
+  }
+  return false;
+}
 
 function isSafePlaceholderTestEnv(relPath: string, text: string): boolean {
   const base = path.posix.basename(relPath);
-  if (!TEST_ENV_FILENAME_RE.test(base)) return false;
+  if (!PUBLIC_OR_DEFAULT_ENV_FILENAME_RE.test(base)) return false;
+  const isLocalDevOrTest = LOCAL_DEV_OR_TEST_ENV_FILENAME_RE.test(base);
   const lines = text.split(/\r?\n/);
-  let entryCount = 0;
+
+  const entries: Array<{ key: string; val: string }> = [];
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
     const eqIdx = line.indexOf('=');
     if (eqIdx <= 0) return false;
-    entryCount++;
     const key = line.slice(0, eqIdx).trim().replace(/^export\s+/, '');
-    const val = line.slice(eqIdx + 1).trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+    const val = parseEnvValueStripInlineComment(line.slice(eqIdx + 1));
     if (!key) return false;
-    // Reject any embedded secret pattern, DB URI with non-placeholder creds, or high-entropy literal
+    entries.push({ key, val });
+  }
+  if (entries.length === 0) return false;
+
+  const hasLoopbackSupabaseUrl = entries.some(
+    ({ key, val }) => /SUPABASE_URL$/i.test(key) && SAFE_TEST_ENV_LOCAL_URL_RE.test(val)
+  );
+  const hasLoopbackHostEntry = entries.some(
+    ({ key, val }) =>
+      /(?:HOST|URL|ENDPOINT|SERVER)$/i.test(key) &&
+      (/^(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])$/i.test(val) || SAFE_TEST_ENV_LOCAL_URL_RE.test(val))
+  );
+
+  for (const { key, val } of entries) {
+    const isSupabaseDemoJwt =
+      isLocalDevOrTest &&
+      hasLoopbackSupabaseUrl &&
+      /(?:SUPABASE_(?:ANON|SERVICE_ROLE)_KEY)$/i.test(key) &&
+      isVerifiedSupabaseLocalDemoJwt(val);
+    if (isSupabaseDemoJwt) continue;
+
+    // Reject any embedded secret pattern, DB URI with non-placeholder creds, HTTP URL creds/tokens, or high-entropy literal
     if (SECRET_PATTERNS.some((pat) => pat.regex.test(val))) return false;
-    if (isHighEntropySecretCandidate(val, { keyContext: key })) return false;
+    if (hasEmbeddedHttpUrlSecret(val, relPath)) return false;
     const dbMatch = new RegExp(DB_URI_REGEX.source, 'i').exec(val);
-    if (dbMatch && !isPlaceholderDbCredential(dbMatch[2] ?? '', dbMatch[3] ?? '', dbMatch[4] ?? '')) {
+    if (dbMatch && !isPlaceholderDbCredential(dbMatch[2] ?? '', dbMatch[3] ?? '', dbMatch[4] ?? '', relPath)) {
       return false;
     }
+
+    const isPublicClientKey = PUBLIC_CLIENT_ENV_KEY_RE.test(key);
+    if (isPublicClientKey) {
+      if (
+        val.length > 0 &&
+        SENSITIVE_PUBLIC_KEY_SUFFIX_RE.test(key) &&
+        !SAFE_PUBLIC_KEY_SUFFIX_RE.test(key) &&
+        !SAFE_TEST_ENV_PLACEHOLDER_RE.test(val)
+      ) {
+        return false;
+      }
+      if (val.length > 0 && !/\s/.test(val) && !/^https?:\/\//i.test(val) && isHighEntropySecretCandidate(val, { keyContext: key })) {
+        return false;
+      }
+      continue;
+    }
+
+    // Non-public server keys are ONLY allowed in .env.development / .env.test when strictly placeholder/local values
+    if (!isLocalDevOrTest) return false;
+    if (isHighEntropySecretCandidate(val, { keyContext: key })) return false;
     const isSelfRefPlaceholder = val.toUpperCase() === key.toUpperCase();
     const isLocalUrl = SAFE_TEST_ENV_LOCAL_URL_RE.test(val);
     const isPlaceholder = SAFE_TEST_ENV_PLACEHOLDER_RE.test(val);
     const isLocalDbPlaceholder = Boolean(dbMatch);
-    if (!isSelfRefPlaceholder && !isLocalUrl && !isPlaceholder && !isLocalDbPlaceholder) {
+    const isLocalMailCred =
+      hasLoopbackHostEntry &&
+      /(?:EMAIL|MAIL|SMTP)_(?:USER|USERNAME|PASS|PASSWORD)$/i.test(key) &&
+      SAFE_LOCAL_MAIL_CRED_RE.test(val);
+    const isTestEmail =
+      /(?:EMAIL|MAIL)_(?:SENDER|FROM|TO|ADDRESS)$/i.test(key) && SAFE_TEST_EMAIL_RE.test(val);
+    if (
+      !isSelfRefPlaceholder &&
+      !isLocalUrl &&
+      !isPlaceholder &&
+      !isLocalDbPlaceholder &&
+      !isLocalMailCred &&
+      !isTestEmail
+    ) {
       return false;
     }
   }
-  return entryCount > 0;
+  return true;
 }
 
-function isPlaceholderDbCredential(user: string, pass: string, host: string): boolean {
+const CI_OR_TEST_CONFIG_PATH_RE =
+  /(?:^|\/)\.github\/workflows\/|\.(?:test|spec)\.[a-z]+$|compose(?:\.test|\.ci|\.dev|\.local)?\.ya?ml$/i;
+const DISPOSABLE_CI_PASS_RE =
+  /^(?:disposable|ephemeral|local|mock|dummy|sample|ci|test)(?:[-_][a-z0-9]+)*[-_](?:pass(?:word|wd)?|secret|token|ci|test|db)$|^disposable[-_]/i;
+
+function isPlaceholderDbCredential(user: string, pass: string, host: string, relPath = ''): boolean {
   if (!pass || pass.trim() === '') return true;
   if (TEMPLATE_SYNTAX_RE.test(user) || TEMPLATE_SYNTAX_RE.test(pass) || TEMPLATE_SYNTAX_RE.test(host)) {
     return true;
@@ -872,10 +1045,387 @@ function isPlaceholderDbCredential(user: string, pass: string, host: string): bo
   if (GLOBAL_PLACEHOLDER_PASS_RE.test(pass)) {
     return true;
   }
-  const hostname = host.replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
-  if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '0.0.0.0' || hostname === '::1') {
-    if (LOCALHOST_PLACEHOLDER_PASSWORDS.has(pass.toLowerCase())) {
+  const hasPlaceholderPort = /:port$/i.test(host);
+  const hostname = host.replace(/:(?:\d+|port)$/i, '').replace(/^\[|\]$/g, '').toLowerCase();
+  const lowerPass = pass.toLowerCase();
+  if (hasPlaceholderPort || PLACEHOLDER_DB_HOST_RE.test(hostname)) {
+    if (
+      LOCALHOST_PLACEHOLDER_PASSWORDS.has(lowerPass) ||
+      PLACEHOLDER_PAYLOAD_RE.test(pass) ||
+      /^(?:pass(?:word)?|pwd|secret|token)$/i.test(lowerPass)
+    ) {
       return true;
+    }
+  }
+  if (DOC_MD_PATH_RE.test(relPath) && DOC_DEMO_DB_HOST_RE.test(hostname)) {
+    // Only exempt docs example hosts when password is an explicit placeholder (never real-looking passwords)
+    const hasProviderSecret = SECRET_PATTERNS.some((pat) => pat.regex.test(pass));
+    if (!hasProviderSecret && (LOCALHOST_PLACEHOLDER_PASSWORDS.has(lowerPass) || PLACEHOLDER_PAYLOAD_RE.test(pass))) {
+      return true;
+    }
+  }
+  if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '0.0.0.0' || hostname === '::1') {
+    if (LOCALHOST_PLACEHOLDER_PASSWORDS.has(lowerPass)) {
+      return true;
+    }
+    if (DISPOSABLE_CI_PASS_RE.test(lowerPass) && (CI_OR_TEST_CONFIG_PATH_RE.test(relPath.replace(/\\/g, '/')) || /^disposable[-_]/i.test(lowerPass))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function unwrapSecretWrapperExpr(ts: any, node: any): any {
+  let cur = node;
+  while (
+    cur &&
+    (ts.isNonNullExpression(cur) ||
+      ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isTypeAssertionExpression(cur) ||
+      (typeof ts.isSatisfiesExpression === 'function' && ts.isSatisfiesExpression(cur)))
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function canonicalSecretExprKey(ts: any, node: any): string | null {
+  if (!node) return null;
+  const cur = unwrapSecretWrapperExpr(ts, node);
+  if (!cur) return null;
+  if (ts.isIdentifier(cur)) {
+    return cur.text;
+  }
+  if (ts.isPropertyAccessExpression(cur)) {
+    const base = canonicalSecretExprKey(ts, cur.expression);
+    if (!base) return null;
+    return `${base}.${cur.name.text}`;
+  }
+  if (ts.isElementAccessExpression(cur)) {
+    const base = canonicalSecretExprKey(ts, cur.expression);
+    if (!base) return null;
+    const arg = unwrapSecretWrapperExpr(ts, cur.argumentExpression);
+    if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
+      if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(arg.text)) {
+        return `${base}.${arg.text}`;
+      }
+      return `${base}[${arg.text}]`;
+    }
+    if (ts.isNumericLiteral(arg)) {
+      return `${base}[${arg.text}]`;
+    }
+    return null;
+  }
+  return null;
+}
+
+function normalizeSecretExprKey(raw: string): string {
+  return raw
+    .replace(/\s+/g, '')
+    .replace(/\?\./g, '.')
+    .replace(/\[['"`]([A-Za-z_$][A-Za-z0-9_$]*)['"`]\]/g, '.$1')
+    .replace(/\[['"`]([^'"`]+)['"`]\]/g, '[$1]')
+    .replace(/!+$/, '');
+}
+
+function keyMatchesOrPrefixes(targetKey: string, mutatedKey: string): boolean {
+  if (mutatedKey === targetKey) return true;
+  if (targetKey.startsWith(`${mutatedKey}.`) || targetKey.startsWith(`${mutatedKey}?.`) || targetKey.startsWith(`${mutatedKey}[`)) {
+    return true;
+  }
+  return false;
+}
+
+function isFalsyLiteralNode(ts: any, node: any, strictOnly: boolean): boolean {
+  if (ts.isIdentifier(node) && node.text === 'undefined') return true;
+  if (node.kind === ts.SyntaxKind.NullKeyword) return true;
+  if (!strictOnly) return false;
+  if (node.kind === ts.SyntaxKind.FalseKeyword) return true;
+  if ((ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) && node.text === '') {
+    return true;
+  }
+  return false;
+}
+
+function isPureFalsySecretConditionAst(ts: any, cond: any, targetKey: string): boolean {
+  let node = cond;
+  while (ts.isParenthesizedExpression(node)) {
+    node = node.expression;
+  }
+  if (ts.isBinaryExpression(node)) {
+    const op = node.operatorToken.kind;
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+      return (
+        isPureFalsySecretConditionAst(ts, node.left, targetKey) ||
+        isPureFalsySecretConditionAst(ts, node.right, targetKey)
+      );
+    }
+    if (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken) {
+      const strictOnly = op === ts.SyntaxKind.EqualsEqualsEqualsToken;
+      let left = node.left;
+      let right = node.right;
+      while (ts.isParenthesizedExpression(left)) left = left.expression;
+      while (ts.isParenthesizedExpression(right)) right = right.expression;
+      const leftKey = canonicalSecretExprKey(ts, left);
+      const rightKey = canonicalSecretExprKey(ts, right);
+      if (leftKey === targetKey && isFalsyLiteralNode(ts, right, strictOnly)) return true;
+      if (rightKey === targetKey && isFalsyLiteralNode(ts, left, strictOnly)) return true;
+    }
+    return false;
+  }
+  if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) {
+    let operand = node.operand;
+    while (ts.isParenthesizedExpression(operand)) {
+      operand = operand.expression;
+    }
+    // Reject !!expr, !(!expr), !expr.method(), fn(!expr), etc.
+    const key = canonicalSecretExprKey(ts, operand);
+    return key === targetKey;
+  }
+  return false;
+}
+
+function isFunctionBoundaryNode(ts: any, node: any): boolean {
+  return (
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node) ||
+    ts.isConstructorDeclaration(node)
+  );
+}
+
+function isAssignmentOperatorKind(ts: any, kind: number): boolean {
+  return (
+    kind === ts.SyntaxKind.EqualsToken ||
+    kind === ts.SyntaxKind.PlusEqualsToken ||
+    kind === ts.SyntaxKind.MinusEqualsToken ||
+    kind === ts.SyntaxKind.AsteriskEqualsToken ||
+    kind === ts.SyntaxKind.SlashEqualsToken ||
+    kind === ts.SyntaxKind.PercentEqualsToken ||
+    kind === ts.SyntaxKind.QuestionQuestionEqualsToken ||
+    kind === ts.SyntaxKind.BarBarEqualsToken ||
+    kind === ts.SyntaxKind.AmpersandAmpersandEqualsToken
+  );
+}
+
+function bindingPatternDeclaresPrefix(ts: any, nameNode: any, targetKey: string): boolean {
+  if (!nameNode) return false;
+  const unwrapped = unwrapSecretWrapperExpr(ts, nameNode);
+  if (!unwrapped) return false;
+  if (ts.isSpreadElement(unwrapped)) {
+    return bindingPatternDeclaresPrefix(ts, unwrapped.expression, targetKey);
+  }
+  if (ts.isIdentifier(unwrapped)) {
+    return keyMatchesOrPrefixes(targetKey, unwrapped.text);
+  }
+  if (ts.isObjectBindingPattern(unwrapped) || ts.isArrayBindingPattern(unwrapped)) {
+    for (const el of unwrapped.elements) {
+      if (ts.isBindingElement(el) && bindingPatternDeclaresPrefix(ts, el.name, targetKey)) {
+        return true;
+      }
+    }
+  }
+  if (ts.isObjectLiteralExpression(unwrapped)) {
+    for (const prop of unwrapped.properties) {
+      if (ts.isPropertyAssignment(prop) && bindingPatternDeclaresPrefix(ts, prop.initializer, targetKey)) {
+        return true;
+      }
+      if (ts.isShorthandPropertyAssignment(prop) && keyMatchesOrPrefixes(targetKey, prop.name.text)) {
+        return true;
+      }
+      if (ts.isSpreadAssignment(prop) && bindingPatternDeclaresPrefix(ts, prop.expression, targetKey)) {
+        return true;
+      }
+    }
+  }
+  if (ts.isArrayLiteralExpression(unwrapped)) {
+    for (const el of unwrapped.elements) {
+      if (bindingPatternDeclaresPrefix(ts, el, targetKey)) return true;
+    }
+  }
+  if (ts.isElementAccessExpression(unwrapped)) {
+    const fullKey = canonicalSecretExprKey(ts, unwrapped);
+    if (fullKey !== null && keyMatchesOrPrefixes(targetKey, fullKey)) return true;
+    const arg = unwrapSecretWrapperExpr(ts, unwrapped.argumentExpression);
+    const isStatic =
+      arg && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg) || ts.isNumericLiteral(arg));
+    if (!isStatic) {
+      // Computed assignment `base[dyn] = ...` may mutate any property under `base`.
+      return bindingPatternDeclaresPrefix(ts, unwrapped.expression, targetKey);
+    }
+    return false;
+  }
+  const key = canonicalSecretExprKey(ts, unwrapped);
+  if (key !== null) {
+    return keyMatchesOrPrefixes(targetKey, key);
+  }
+  // Computed access nested inside a property chain (e.g. `serverConfig[k].webhookSecret = ...`)
+  if (ts.isPropertyAccessExpression(unwrapped) || ts.isElementAccessExpression(unwrapped)) {
+    let cur: any = unwrapped;
+    while (cur) {
+      cur = unwrapSecretWrapperExpr(ts, cur);
+      if (!cur) break;
+      if (ts.isElementAccessExpression(cur)) {
+        const arg = unwrapSecretWrapperExpr(ts, cur.argumentExpression);
+        const isStatic =
+          arg && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg) || ts.isNumericLiteral(arg));
+        if (!isStatic) {
+          return bindingPatternDeclaresPrefix(ts, cur.expression, targetKey);
+        }
+        cur = cur.expression;
+        continue;
+      }
+      if (ts.isPropertyAccessExpression(cur)) {
+        cur = cur.expression;
+        continue;
+      }
+      break;
+    }
+  }
+  return false;
+}
+
+function hasSecretMutationInNode(ts: any, root: any, targetKey: string, limitPos: number | null): boolean {
+  let mutated = false;
+  const visit = (node: any): void => {
+    if (mutated || !node || (limitPos !== null && node.pos >= limitPos)) return;
+    if (ts.isBinaryExpression(node) && isAssignmentOperatorKind(ts, node.operatorToken.kind)) {
+      if (bindingPatternDeclaresPrefix(ts, node.left, targetKey)) {
+        mutated = true;
+        return;
+      }
+    } else if (
+      (ts.isForOfStatement(node) || ts.isForInStatement(node)) &&
+      node.initializer &&
+      !ts.isVariableDeclarationList(node.initializer) &&
+      bindingPatternDeclaresPrefix(ts, node.initializer, targetKey)
+    ) {
+      mutated = true;
+      return;
+    } else if (
+      (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+      (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)
+    ) {
+      if (bindingPatternDeclaresPrefix(ts, node.operand, targetKey)) {
+        mutated = true;
+        return;
+      }
+    } else if (ts.isVariableDeclaration(node) && bindingPatternDeclaresPrefix(ts, node.name, targetKey)) {
+      mutated = true;
+      return;
+    } else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+      if (
+        ts.isIdentifier(node.expression.expression) &&
+        node.expression.expression.text === 'Object' &&
+        (node.expression.name.text === 'assign' || node.expression.name.text === 'defineProperty' || node.expression.name.text === 'defineProperties') &&
+        node.arguments.length >= 1
+      ) {
+        const firstArgKey = canonicalSecretExprKey(ts, node.arguments[0]);
+        if (firstArgKey && keyMatchesOrPrefixes(targetKey, firstArgKey)) {
+          mutated = true;
+          return;
+        }
+      } else if (
+        ts.isIdentifier(node.expression.expression) &&
+        node.expression.expression.text === 'Reflect' &&
+        node.expression.name.text === 'set' &&
+        node.arguments.length >= 2
+      ) {
+        const objKey = canonicalSecretExprKey(ts, node.arguments[0]);
+        const propArg = node.arguments[1];
+        if (objKey && (ts.isStringLiteral(propArg) || ts.isNoSubstitutionTemplateLiteral(propArg))) {
+          const propKey = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(propArg.text)
+            ? `${objKey}.${propArg.text}`
+            : `${objKey}[${propArg.text}]`;
+          if (keyMatchesOrPrefixes(targetKey, propKey)) {
+            mutated = true;
+            return;
+          }
+        } else if (objKey && keyMatchesOrPrefixes(targetKey, objKey)) {
+          mutated = true;
+          return;
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(root);
+  return mutated;
+}
+
+function isLoopStatementNode(ts: any, node: any): boolean {
+  return (
+    ts.isForStatement(node) ||
+    ts.isForInStatement(node) ||
+    ts.isForOfStatement(node) ||
+    ts.isWhileStatement(node) ||
+    ts.isDoStatement(node)
+  );
+}
+
+function isInsideFalsySecretGuardAst(
+  parsed: ParsedSourceFile | null,
+  callIndex: number,
+  matchedSecretExpr: string
+): boolean {
+  if (!parsed) return false;
+  const targetKey = normalizeSecretExprKey(matchedSecretExpr);
+  if (!targetKey) return false;
+  const { ts, sourceFile } = parsed;
+
+  // Build ancestor chain from sourceFile down to the node at callIndex.
+  const ancestors: any[] = [];
+  const locate = (node: any): boolean => {
+    const start = node.getStart(sourceFile);
+    const end = node.getEnd();
+    if (callIndex < start || callIndex >= end) return false;
+    ancestors.push(node);
+    let foundChild = false;
+    ts.forEachChild(node, (child: any) => {
+      if (!foundChild && locate(child)) {
+        foundChild = true;
+      }
+    });
+    return true;
+  };
+  if (!locate(sourceFile) || ancestors.length === 0) return false;
+
+  const callNode = ancestors[ancestors.length - 1]!;
+  for (let i = ancestors.length - 2; i >= 0; i--) {
+    const anc = ancestors[i]!;
+    if (isFunctionBoundaryNode(ts, anc)) {
+      return false;
+    }
+    if (ts.isIfStatement(anc)) {
+      const child = ancestors[i + 1]!;
+      // Must be strictly inside the `thenStatement`, never condition or `elseStatement`.
+      if (child === anc.thenStatement) {
+        let enclosingCallExpr: any = null;
+        for (let j = i + 1; j < ancestors.length; j++) {
+          if (ts.isCallExpression(ancestors[j]!)) {
+            enclosingCallExpr = ancestors[j]!;
+            break;
+          }
+        }
+        const mutationLimitPos = enclosingCallExpr
+          ? enclosingCallExpr.getEnd()
+          : callNode.getStart(sourceFile);
+        const hasLoopMutation = ancestors
+          .slice(i + 1, -1)
+          .some((node) => isLoopStatementNode(ts, node) && hasSecretMutationInNode(ts, node, targetKey, null));
+        if (
+          isPureFalsySecretConditionAst(ts, anc.expression, targetKey) &&
+          !hasSecretMutationInNode(ts, anc.expression, targetKey, anc.expression.end) &&
+          !hasSecretMutationInNode(ts, anc.thenStatement, targetKey, mutationLimitPos) &&
+          !hasLoopMutation
+        ) {
+          return true;
+        }
+      }
     }
   }
   return false;
@@ -889,45 +1439,298 @@ function toPosix(p: string): string {
   return p.replaceAll('\\', '/');
 }
 
-function defaultRunGitLog(repoRoot: string, maxCommits = DEFAULT_GIT_LOG_MAX_COMMITS): Promise<GitHistoryExecResult> {
-  if (Number.isFinite(maxCommits) && maxCommits <= 0) {
-    return Promise.resolve({ exitCode: 0, stdout: '', stderr: '' });
-  }
-  return new Promise((resolve) => {
-    execFile(
-      'git',
-      buildGitLogArgs(maxCommits),
-      {
+const GIT_LOG_RETAINED_PREFIXES = ['commit ', 'diff --git ', '@@ ', '+'] as const;
+
+function shouldRetainGitLogLine(line: string): boolean {
+  return (
+    line.startsWith('commit ') ||
+    line.startsWith('diff --git ') ||
+    line.startsWith('@@ ') ||
+    line.startsWith('+')
+  );
+}
+
+function couldMatchRetainedPrefix(partial: string): boolean {
+  if (partial.length === 0) return true;
+  return GIT_LOG_RETAINED_PREFIXES.some(
+    (prefix) => partial.startsWith(prefix) || prefix.startsWith(partial)
+  );
+}
+
+export interface GitLogStreamFilter {
+  readonly maxBufferBytes: number;
+  readonly overflowed: boolean;
+  push(chunk: string): boolean;
+  finish(): string;
+}
+
+function pendingBytesWithoutTrailingCr(text: string, rawBytes: number): number {
+  return text.endsWith('\r') ? rawBytes - 1 : rawBytes;
+}
+
+export function createGitLogStreamFilter(maxBufferBytes = GIT_LOG_MAX_BUFFER): GitLogStreamFilter {
+  const effectiveMaxBuffer =
+    Number.isFinite(maxBufferBytes) && maxBufferBytes > 0
+      ? Math.floor(maxBufferBytes)
+      : GIT_LOG_MAX_BUFFER;
+
+  const retainedLines: string[] = [];
+  let retainedBytes = 0;
+  let carry = '';
+  let carryBytes = 0;
+  let droppingLine = false;
+  let overflowed = false;
+
+  const markOverflow = (): void => {
+    overflowed = true;
+    carry = '';
+    carryBytes = 0;
+    retainedLines.length = 0;
+  };
+
+  const retainLine = (line: string): void => {
+    if (overflowed) return;
+    // scanGitHistoryDiff depends on `commit <sha>`, `diff --git `, `@@ `, `+++ b/<file>`, and `+<added line>`.
+    if (!shouldRetainGitLogLine(line)) return;
+    const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
+    if (retainedBytes + lineBytes > effectiveMaxBuffer) {
+      markOverflow();
+      return;
+    }
+    retainedBytes += lineBytes;
+    retainedLines.push(line);
+  };
+
+  return {
+    get maxBufferBytes() {
+      return effectiveMaxBuffer;
+    },
+    get overflowed() {
+      return overflowed;
+    },
+    push(chunk: string): boolean {
+      if (overflowed) return false;
+      if (!chunk) return true;
+      let start = 0;
+      let idx = chunk.indexOf('\n');
+
+      if (idx === -1) {
+        if (droppingLine) return true;
+        const chunkBytes = Buffer.byteLength(chunk, 'utf8');
+        if (carry.length === 0) {
+          if (!couldMatchRetainedPrefix(chunk)) {
+            droppingLine = true;
+            return true;
+          }
+          if (retainedBytes + pendingBytesWithoutTrailingCr(chunk, chunkBytes) + 1 > effectiveMaxBuffer) {
+            markOverflow();
+            return false;
+          }
+          carry = chunk;
+          carryBytes = chunkBytes;
+          return true;
+        }
+        const prefixProbe =
+          carry.length >= 11 ? carry : carry + chunk.slice(0, Math.max(0, 11 - carry.length));
+        if (!couldMatchRetainedPrefix(prefixProbe)) {
+          droppingLine = true;
+          carry = '';
+          carryBytes = 0;
+          return true;
+        }
+        const combinedBytes = carryBytes + chunkBytes;
+        const effectiveCombinedBytes = pendingBytesWithoutTrailingCr(chunk, combinedBytes);
+        if (retainedBytes + effectiveCombinedBytes + 1 > effectiveMaxBuffer) {
+          markOverflow();
+          return false;
+        }
+        carry += chunk;
+        carryBytes = combinedBytes;
+        return true;
+      }
+
+      if (droppingLine) {
+        droppingLine = false;
+        start = idx + 1;
+        idx = chunk.indexOf('\n', start);
+      } else if (carry.length > 0) {
+        const headPart = chunk.slice(0, idx);
+        const headBytes = Buffer.byteLength(headPart, 'utf8');
+        const prefixProbe =
+          carry.length >= 11 ? carry : carry + headPart.slice(0, Math.max(0, 11 - carry.length));
+        if (shouldRetainGitLogLine(prefixProbe)) {
+          const hasTrailingCr = headPart.length > 0 ? headPart.endsWith('\r') : carry.endsWith('\r');
+          const effectiveLineBytes = carryBytes + headBytes - (hasTrailingCr ? 1 : 0);
+          if (retainedBytes + effectiveLineBytes + 1 > effectiveMaxBuffer) {
+            markOverflow();
+            return false;
+          }
+          retainLine((carry + headPart).replace(/\r$/, ''));
+        }
+        carry = '';
+        carryBytes = 0;
+        if (overflowed) return false;
+        start = idx + 1;
+        idx = chunk.indexOf('\n', start);
+      }
+
+      while (idx !== -1) {
+        const line = chunk.slice(start, idx).replace(/\r$/, '');
+        retainLine(line);
+        if (overflowed) return false;
+        start = idx + 1;
+        idx = chunk.indexOf('\n', start);
+      }
+
+      if (start < chunk.length) {
+        const tail = chunk.slice(start);
+        if (!couldMatchRetainedPrefix(tail)) {
+          droppingLine = true;
+          carry = '';
+          carryBytes = 0;
+        } else {
+          const tailBytes = Buffer.byteLength(tail, 'utf8');
+          if (retainedBytes + pendingBytesWithoutTrailingCr(tail, tailBytes) + 1 > effectiveMaxBuffer) {
+            markOverflow();
+            return false;
+          }
+          carry = tail;
+          carryBytes = tailBytes;
+        }
+      }
+      return !overflowed;
+    },
+    finish(): string {
+      if (!droppingLine && carry && !overflowed) {
+        retainLine(carry.replace(/\r$/, ''));
+      }
+      carry = '';
+      carryBytes = 0;
+      return overflowed ? '' : retainedLines.join('\n');
+    }
+  };
+}
+
+export function createDefaultGitLogRunner(maxBufferBytes = GIT_LOG_MAX_BUFFER): GitHistoryRunner {
+  const effectiveMaxBuffer =
+    Number.isFinite(maxBufferBytes) && maxBufferBytes > 0
+      ? Math.floor(maxBufferBytes)
+      : GIT_LOG_MAX_BUFFER;
+
+  return function runGitLogStreaming(
+    repoRoot: string,
+    maxCommits = DEFAULT_GIT_LOG_MAX_COMMITS
+  ): Promise<GitHistoryExecResult> {
+    if (Number.isFinite(maxCommits) && maxCommits <= 0) {
+      return Promise.resolve({ exitCode: 0, stdout: '', stderr: '' });
+    }
+    return new Promise((resolve) => {
+      const child = spawn('git', buildGitLogArgs(maxCommits), {
         cwd: repoRoot,
-        timeout: GIT_LOG_TIMEOUT_MS,
-        maxBuffer: GIT_LOG_MAX_BUFFER,
-        windowsHide: true
-      },
-      (err, stdout, stderr) => {
-        const execErr = err as (NodeJS.ErrnoException & { killed?: boolean; code?: string | number }) | null;
-        const exitCode = execErr
-          ? typeof execErr.code === 'number'
-            ? execErr.code
-            : null
-          : 0;
-        resolve({
-          exitCode,
-          stdout: typeof stdout === 'string' ? stdout : String(stdout ?? ''),
-          stderr: typeof stderr === 'string' ? stderr : String(stderr ?? ''),
-          ...(execErr
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+
+      const filter = createGitLogStreamFilter(effectiveMaxBuffer);
+      let stderr = '';
+      let settled = false;
+      let killedReason: { message: string; code?: string } | null = null;
+
+      const finish = (result: GitHistoryExecResult): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      };
+
+      const abortOverflow = (): void => {
+        killedReason = {
+          message: `git log retained diff exceeded ${effectiveMaxBuffer} byte safety limit`,
+          code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+        };
+        try {
+          child.kill();
+        } catch {
+          // Ignore kill error on already-exited process
+        }
+      };
+
+      const timer = setTimeout(() => {
+        killedReason = { message: `git log timed out after ${GIT_LOG_TIMEOUT_MS}ms` };
+        try {
+          child.kill();
+        } catch {
+          // Ignore kill error on already-exited process
+        }
+      }, GIT_LOG_TIMEOUT_MS);
+
+      child.stdout?.setEncoding('utf8');
+      child.stdout?.on('data', (chunk: string) => {
+        if (killedReason || !chunk) return;
+        if (!filter.push(chunk)) {
+          abortOverflow();
+        }
+      });
+
+      child.stderr?.setEncoding('utf8');
+      child.stderr?.on('data', (chunk: string) => {
+        if (stderr.length < 4096) {
+          stderr += chunk.slice(0, 4096 - stderr.length);
+        }
+      });
+
+      child.on('error', (err: NodeJS.ErrnoException) => {
+        finish({
+          exitCode: null,
+          stdout: '',
+          stderr,
+          error: {
+            message: err.message,
+            ...(err.code !== undefined ? { code: err.code } : {})
+          }
+        });
+      });
+
+      child.on('close', (code) => {
+        const stdout = killedReason ? '' : filter.finish();
+        if (!killedReason && filter.overflowed) {
+          killedReason = {
+            message: `git log retained diff exceeded ${effectiveMaxBuffer} byte safety limit`,
+            code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+          };
+        }
+        if (killedReason) {
+          finish({
+            exitCode: code,
+            stdout: '',
+            stderr,
+            error: {
+              message: killedReason.message,
+              ...(killedReason.code !== undefined ? { code: killedReason.code } : {}),
+              killed: true
+            }
+          });
+          return;
+        }
+        finish({
+          exitCode: code,
+          stdout,
+          stderr,
+          ...(code !== 0
             ? {
                 error: {
-                  message: execErr.message,
-                  ...(execErr.code !== undefined ? { code: execErr.code } : {}),
-                  ...(execErr.killed !== undefined ? { killed: execErr.killed } : {})
+                  message: stderr.trim() || `git log exited with code ${String(code)}`,
+                  ...(code !== null ? { code } : {})
                 }
               }
             : {})
         });
-      }
-    );
-  });
+      });
+    });
+  };
 }
+
+const defaultRunGitLog: GitHistoryRunner = createDefaultGitLogRunner();
 
 function findLineNumber(content: string, index: number): number {
   let line = 1;
@@ -1144,7 +1947,7 @@ function scanGitHistoryDiff(
     }
 
     if (skipCurrentFile || !currentFile) continue;
-    if (!line.startsWith('+') || line.startsWith('+++')) continue;
+    if (!line.startsWith('+') || (!inHunk && line.startsWith('+++'))) continue;
 
     const addedLine = line.slice(1);
     if (!addedLine.trim()) continue;
@@ -1200,7 +2003,7 @@ function scanGitHistoryDiff(
       const [, scheme, user, pass, host] = match;
       if (!scheme || pass === undefined || !host) continue;
       if (
-        isPlaceholderDbCredential(user ?? '', pass, host) ||
+        isPlaceholderDbCredential(user ?? '', pass, host, currentFile) ||
         (DOC_MD_PATH_RE.test(currentFile) && LOCALHOST_DB_HOST_RE.test(host)) ||
         PLACEHOLDER_PAYLOAD_RE.test(pass) ||
         REPEATED_CHAR_RUN_RE.test(pass)
@@ -1437,6 +2240,7 @@ export function createSecretsAuditor(deps?: {
                 ? `File "${file.relPath}" exists in non-Git directory and is not ignored by .gitignore`
                 : `File "${file.relPath}" exists in repository`,
               filePath: file.relPath,
+              line: findFirstNonCommentLine(envText),
               recommendation: isNonGitWithGitignore
                 ? 'Add ".env*" (except .env.example) to .gitignore before initializing Git or sharing this directory.'
                 : 'Delete the file from git history, rotate contained secrets, add ".env*" (except .env.example) to .gitignore.'
@@ -1545,7 +2349,7 @@ export function createSecretsAuditor(deps?: {
           for (const match of text.matchAll(DB_URI_REGEX)) {
             const [, scheme, user, pass, host] = match;
             if (!scheme || pass === undefined || !host) continue;
-            if (isPlaceholderDbCredential(user ?? '', pass, host)) continue;
+            if (isPlaceholderDbCredential(user ?? '', pass, host, file.relPath)) continue;
             const index = match.index ?? 0;
             const line = findLineNumber(text, index);
             const redactedUri = redactDbUri(scheme, user ?? '', host);
@@ -1605,7 +2409,61 @@ export function createSecretsAuditor(deps?: {
           !isExampleOrTemplateFile(file.relPath) &&
           !isScriptOrDocHelper(file.relPath)
         ) {
+          const arcV2 = ctx.appContext as Partial<ArcContextGraphV2> | undefined;
+          const normRel = file.relPath.replace(/\\/g, '/').replace(/^\.\//, '');
+          const identityStubKeys = new Set<string>();
+          const localIdentityStubNames = new Set<string>();
+          for (const stub of arcV2?.securityTheaterStubs ?? []) {
+            if (stub.stubKind !== 'identity-sanitizer') continue;
+            const stubFile = stub.filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+            identityStubKeys.add(`${stubFile}::${stub.fnName.toLowerCase()}`);
+            if (stubFile === normRel) {
+              localIdentityStubNames.add(stub.fnName);
+            }
+          }
+          // Strictly recognize secret-redaction/masking/hashing helpers — NEVER HTML/URL/XSS sanitizers
+          // like escapeHtml or sanitizeHtml which leave plaintext secrets intact in logs.
+          const SECRET_REDACTOR_NAME_RE =
+            /(?:redact|mask|scrub|obfuscate|hash|fingerprint|anonymize|censor|sanitize(?:Secret|Token|Log|Logs|Header|Headers|Key|Credential|Credentials|Env|Payload|Error|Metadata))/i;
+          const safeImportedRedactors = new Set<string>();
+          for (const se of arcV2?.symbolEdges ?? []) {
+            if (se.fromFile.replace(/\\/g, '/').replace(/^\.\//, '') !== normRel) continue;
+            const targetFile = se.targetFile?.replace(/\\/g, '/').replace(/^\.\//, '');
+            const isTargetStub =
+              Boolean(targetFile) &&
+              identityStubKeys.has(`${targetFile}::${se.importedName.toLowerCase()}`);
+            if (isTargetStub) {
+              // Track the caller's LOCAL alias so `import { fakeMask as redactToken }` is rejected
+              // before LOG_SAFE_REDACT_RE can match the alias name.
+              localIdentityStubNames.add(se.localName);
+              continue;
+            }
+            if (
+              se.isCalled &&
+              (SECRET_REDACTOR_NAME_RE.test(se.localName) || SECRET_REDACTOR_NAME_RE.test(se.importedName))
+            ) {
+              safeImportedRedactors.add(se.localName);
+            }
+          }
+          const identityStubRe =
+            localIdentityStubNames.size > 0
+              ? new RegExp(
+                  `\\b(?:${[...localIdentityStubNames]
+                    .map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+                    .join('|')})\\s*\\(`
+                )
+              : null;
+          const importedRedactorRe =
+            safeImportedRedactors.size > 0
+              ? new RegExp(
+                  `\\b(?:${[...safeImportedRedactors]
+                    .map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+                    .join('|')})\\s*\\(`
+                )
+              : null;
+
           const stripped = getStrippedCode(file);
+          let parsedAst: ParsedSourceFile | null | undefined;
           LOG_CALL_RE.lastIndex = 0;
           let lm: RegExpExecArray | null;
           while ((lm = LOG_CALL_RE.exec(stripped)) !== null) {
@@ -1625,7 +2483,31 @@ export function createSecretsAuditor(deps?: {
               const nextComma = trimmedArgs.indexOf(',', mEnd);
               const segEnd = nextComma === -1 ? trimmedArgs.length : nextComma;
               const localExpr = trimmedArgs.slice(segStart, segEnd);
-              if (LOG_SAFE_REDACT_RE.test(localExpr) || LOG_SAFE_TERNARY_PRESENCE_RE.test(localExpr.trim())) continue;
+              if (identityStubRe && identityStubRe.test(localExpr)) {
+                foundUnsafe = true;
+                break;
+              }
+              if (
+                LOG_SAFE_REDACT_RE.test(localExpr) ||
+                LOG_SAFE_TERNARY_PRESENCE_RE.test(localExpr.trim()) ||
+                (importedRedactorRe && importedRedactorRe.test(localExpr))
+              ) {
+                continue;
+              }
+              // Expand left/right inside trimmedArgs to capture full member access (e.g. `serverConfig.Stripe.webhookSecret`)
+              let exprStart = mStart;
+              while (exprStart > segStart && /[A-Za-z0-9_$.?]/.test(trimmedArgs[exprStart - 1]!)) {
+                exprStart--;
+              }
+              let exprEnd = mEnd;
+              while (exprEnd < segEnd && /[A-Za-z0-9_$.?]/.test(trimmedArgs[exprEnd]!)) {
+                exprEnd++;
+              }
+              const fullSecretExpr = trimmedArgs.slice(exprStart, exprEnd).trim();
+              if (parsedAst === undefined) {
+                parsedAst = parseSourceFile(file.relPath, text);
+              }
+              if (isInsideFalsySecretGuardAst(parsedAst, lm.index, fullSecretExpr || trimmedSecretMatch[0])) continue;
               foundUnsafe = true;
               break;
             }

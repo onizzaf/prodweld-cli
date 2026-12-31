@@ -12,7 +12,13 @@ import {
   type EdgeFingerprintReport,
   type RuntimeStackSignal
 } from '../analysis/edgeFingerprint.js';
+import {
+  COLLECT_WAF_INTERSTITIAL_DOM_SCRIPT,
+  detectWafInterstitialSignal,
+  type WafInterstitialDomProbe
+} from '../analysis/wafInterstitialDetector.js';
 import { classifyScopeCoverage } from '../analysis/scopeCoverage.js';
+import { evaluateSelfDiagnostics } from '../analysis/selfDiagnostics.js';
 import {
   deriveSurfaceProfile,
   type DomSurfaceSignals,
@@ -38,6 +44,10 @@ import { correlateContractDriftChains } from './contractDriftCorrelator.js';
 import { rankKeystoneFixesWithTelemetry } from './keystoneFixRanker.js';
 import { evaluateRuntimeMitigation } from './runtimeMitigationEvaluator.js';
 import { buildAndTraverseSecurityGraphV4 } from './securityGraphV4.js';
+import {
+  buildSymbolProofIndex,
+  matchSymbolProofForFinding
+} from './symbolReachability.js';
 import { correlateTaintLiteChains } from './taintLiteCorrelator.js';
 import {
   attachLiveProofToChains,
@@ -56,7 +66,7 @@ import {
 import { clampMaxPages, discoverCrawlRoutes } from './routeCrawler.js';
 import { runStackRadar } from '../exchange/stackRadar.js';
 import { sanitizeTextForWeldShield } from '../report/sanitization.js';
-import { computeScoreSummary } from '../report/scoring.js';
+import { computeScoreSummary, isMaliciousAdvisoryFinding } from '../report/scoring.js';
 import { startStaticPreviewServer } from '../server/staticPreviewServer.js';
 import {
   tierIncludes,
@@ -86,6 +96,56 @@ import {
 } from '../types.js';
 
 export type { RunAuditOptions } from '../types.js';
+
+export type NavigationFailureKind = 'tls-error' | 'network-error';
+
+export interface ClassifiedNavigationError {
+  kind: NavigationFailureKind;
+  code: string;
+  auditorId: 'domain-email-auth' | 'runtime-errors';
+  bugClass: 'expiring-tls-cert' | 'failed-network-request';
+  title: string;
+  detail: string;
+  recommendation: string;
+}
+
+const TLS_NAV_ERROR_RE =
+  /(ERR_CERT_[A-Z0-9_]+|ERR_SSL_[A-Z0-9_]+|ERR_TLS_[A-Z0-9_]+|CERT_HAS_EXPIRED|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_VERIFY_LEAF_SIGNATURE|SEC_ERROR_[A-Z0-9_]+|SSL_ERROR_[A-Z0-9_]+|MOZILLA_PKIX_ERROR_[A-Z0-9_]+|The certificate for this server is invalid)/i;
+const NETWORK_NAV_ERROR_RE =
+  /(ERR_CONNECTION_TIMED_OUT|ERR_TIMED_OUT|ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_ADDRESS_UNREACHABLE|ERR_INTERNET_DISCONNECTED|ERR_EMPTY_RESPONSE|ERR_NETWORK_[A-Z0-9_]+)/i;
+
+export function classifyNavigationError(err: unknown, targetUrl: string): ClassifiedNavigationError {
+  const message = err instanceof Error ? err.message : String(err);
+  const tlsMatch = TLS_NAV_ERROR_RE.exec(message);
+  if (tlsMatch?.[1]) {
+    const code = tlsMatch[1].toUpperCase();
+    return {
+      kind: 'tls-error',
+      code,
+      auditorId: 'domain-email-auth',
+      bugClass: 'expiring-tls-cert',
+      title: `TLS certificate verification failed for ${targetUrl} (${code})`,
+      detail:
+        'Chromium rejected the target server TLS certificate during navigation (expired, self-signed, hostname mismatch, or untrusted chain). Visitors see a blocking browser security warning.',
+      recommendation:
+        'Renew or reissue a valid publicly trusted TLS certificate matching the exact hostname and verify the full intermediate certificate chain.'
+    };
+  }
+  const netMatch = NETWORK_NAV_ERROR_RE.exec(message);
+  const timeoutMatch = /Timeout\s+(\d+ms)\s+exceeded/i.exec(message);
+  const code = netMatch?.[1]?.toUpperCase() ?? (timeoutMatch ? 'NAVIGATION_TIMEOUT' : 'NAVIGATION_FAILED');
+  return {
+    kind: 'network-error',
+    code,
+    auditorId: 'runtime-errors',
+    bugClass: 'failed-network-request',
+    title: `Target URL unreachable or navigation failed for ${targetUrl} (${code})`,
+    detail:
+      'Headless navigation could not load the target URL due to a timeout, DNS failure, refused connection, or transport error. DOM checks were skipped honestly rather than emitting a false pass.',
+    recommendation:
+      'Confirm the server is online, DNS resolves cleanly, firewall rules permit inbound traffic, and the page responds within 30 seconds.'
+  };
+}
 
 export class AuditCancelledError extends Error {
   constructor(message = 'Audit run was cancelled.') {
@@ -279,6 +339,7 @@ export function collectRepoFiles(
           relPath,
           absPath,
           sizeBytes: stat.size,
+          mtimeMs: stat.mtimeMs,
           readText: () => {
             if (cachedText !== undefined) return cachedText;
             const ext = path.extname(entry.name).toLowerCase();
@@ -1209,14 +1270,14 @@ export function resolveChangedFilesScope(
   return scope;
 }
 
-const AST_VERIFIED_AUDITOR_IDS = new Set([
+export const AST_VERIFIED_AUDITOR_IDS = new Set([
   'injection-and-upload',
   'api-framework-security',
   'supabase-firebase-rules',
   'vibe-code-structural',
   'auth-crypto',
   'false-green',
-  'ai-agent-security',
+  'llm-agent-security',
   'desktop-companion-security',
   'hygiene',
   'websocket-security',
@@ -1226,11 +1287,11 @@ const AST_VERIFIED_AUDITOR_IDS = new Set([
   'api-abuse-cors'
 ]);
 
-const USER_IMPACT_P1_AUDITOR_IDS = new Set([
+export const USER_IMPACT_P1_AUDITOR_IDS = new Set([
   'runtime-errors',
   'responsive',
   'a11y',
-  'interaction-and-resilience',
+  'interaction-resilience',
   'auth-flows',
   'secrets',
   'injection-and-upload',
@@ -1238,7 +1299,7 @@ const USER_IMPACT_P1_AUDITOR_IDS = new Set([
   'supabase-firebase-rules',
   'api-framework-security',
   'auth-crypto',
-  'ai-agent-security',
+  'llm-agent-security',
   'payment-readiness',
   'invariant-fuzzer'
 ]);
@@ -1573,7 +1634,9 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
       total: totalAuditors
     });
     await runWithAstCache(async () => {
-      const warm = loadOrRefreshWarmContext(repoRoot, { ignoreDirs, ignoreFiles });
+      const warm =
+        options.warmContext ??
+        loadOrRefreshWarmContext(repoRoot, { ignoreDirs, ignoreFiles });
       const files = warm.files;
       const productionFiles = warm.productionFiles;
       scannedFilesList = files;
@@ -1699,6 +1762,16 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
     });
   }
 
+  let activeResults = results;
+  let finalFindings = allFindings;
+  let suppressedFindings: AuditReport['suppressedFindings'] | undefined;
+  let overturnedFindings: AuditReport['overturnedFindings'] | undefined;
+  let adaptiveCalibration: AuditReport['adaptiveCalibration'] | undefined;
+  let reportWafBlocked: AuditReport['wafBlocked'] | undefined;
+  let ephemeralServer: Awaited<ReturnType<typeof startStaticPreviewServer>> | undefined;
+  let ephemeralUrlOutDir: string | undefined;
+
+  try {
   // --- URL / LIVE BROWSER AUDITS (PARALLEL MULTI-ROUTE) ---
   if (urlAuditors.length > 0 && (effectiveLiveUrl || options.staticDir)) {
     throwIfAborted(options.signal, options.onProgress);
@@ -1707,8 +1780,6 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
         ? validateStorageStateFile(options.storageStatePath)
         : undefined;
 
-    let ephemeralServer: Awaited<ReturnType<typeof startStaticPreviewServer>> | undefined;
-    let ephemeralUrlOutDir: string | undefined;
     const activeBrowsers: Browser[] = [];
     const onAbort = (): void => {
       for (const b of activeBrowsers) {
@@ -1767,6 +1838,7 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
         setCookieHeaders?: string[];
         networkUrls?: string[];
         domSurface?: DomSurfaceSignals & { generatorMeta?: string; htmlHead?: string };
+        wafBlocked?: AuditReport['wafBlocked'];
       }
 
       const allOutcomes: RouteRunOutcome[] = [];
@@ -1803,8 +1875,13 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
       for (let bIdx = 0; bIdx < browserEngines.length; bIdx++) {
         const browserName = browserEngines[bIdx]!;
         const isPrimaryBrowser = bIdx === 0;
-        const browser = await launchBrowserSafe(browserName);
-        activeBrowsers.push(browser);
+        const callerOwnedBrowser = browserName === 'chromium' && Boolean(options.browser);
+        const browser = callerOwnedBrowser
+          ? (options.browser as unknown as Browser)
+          : await launchBrowserSafe(browserName);
+        if (!callerOwnedBrowser) {
+          activeBrowsers.push(browser);
+        }
         throwIfAborted(options.signal, options.onProgress);
 
         const outcomes: RouteRunOutcome[] = new Array(routeList.length);
@@ -2040,7 +2117,287 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
           await page.addInitScript(CWV_INIT_SCRIPT);
 
           const navStart = Date.now();
-          const mainResponse = await page.goto(targetUrl, { waitUntil: 'load', timeout: 30000 });
+          let mainResponse: Awaited<ReturnType<typeof page.goto>>;
+          try {
+            mainResponse = await page.goto(targetUrl, { waitUntil: 'load', timeout: 30000 });
+          } catch (navErr) {
+            if (navErr instanceof AuditCancelledError) throw navErr;
+            if (options.signal?.aborted) {
+              emitProgress(options.onProgress, {
+                type: 'audit:cancelled',
+                message: 'Audit cancelled by caller.',
+                route
+              });
+              throw new AuditCancelledError();
+            }
+            const rawNavMsg = navErr instanceof Error ? navErr.message : String(navErr);
+            const cleanNavMsg = rawNavMsg
+              .replace(/\x1b\[[0-9;]*m/g, '')
+              .split(/\r?\nCall log:/i)[0]!
+              .replace(/\s+/g, ' ')
+              .trim();
+            const classified = classifyNavigationError(navErr, targetUrl);
+            const skipReason = `Navigation failed (${classified.code}); DOM checks skipped.`;
+            const findingIdPrefix = `${multiBrowser ? `${browserName}--` : ''}${routeList.length > 1 ? `${slug}--` : ''}`;
+            const navRouteAuditors = [
+              ...urlAuditors.filter((a) => a.id !== 'auth-flows' && a.id !== 'interaction-resilience'),
+              ...urlAuditors.filter((a) => a.id === 'interaction-resilience'),
+              ...urlAuditors.filter((a) => a.id === 'auth-flows' && isPrimaryRoot)
+            ];
+            const hasClassifiedAuditor = navRouteAuditors.some((a) => a.id === classified.auditorId);
+            const attachAuditorId = hasClassifiedAuditor
+              ? classified.auditorId
+              : (navRouteAuditors[0]?.id ?? classified.auditorId);
+            const navFinding: AuditFinding = {
+              id: `${findingIdPrefix}nav-${classified.kind}-${slug}`,
+              auditorId: attachAuditorId,
+              bugClass: classified.bugClass,
+              severity: 'P0',
+              title: classified.title,
+              detail: classified.detail,
+              evidence: cleanNavMsg.slice(0, 260),
+              url: targetUrl,
+              recommendation: classified.recommendation
+            };
+            if (navRouteAuditors.length === 0) {
+              routeResults.push({
+                auditorId: classified.auditorId,
+                displayName: classified.auditorId,
+                scope: 'url',
+                tier: 'fast',
+                status: 'FAIL',
+                checksEvaluated: 1,
+                bugClassesDeclared: [classified.bugClass],
+                findings: [navFinding],
+                durationMs: Date.now() - navStart
+              });
+            } else {
+              for (const auditor of navRouteAuditors) {
+                if (auditor.id === attachAuditorId) {
+                  routeResults.push({
+                    auditorId: auditor.id,
+                    displayName: auditor.displayName,
+                    scope: auditor.scope,
+                    tier: auditor.tier,
+                    status: 'FAIL',
+                    checksEvaluated: 1,
+                    bugClassesDeclared: auditor.bugClasses,
+                    findings: [navFinding],
+                    durationMs: Date.now() - navStart
+                  });
+                } else {
+                  routeResults.push({
+                    auditorId: auditor.id,
+                    displayName: auditor.displayName,
+                    scope: auditor.scope,
+                    tier: auditor.tier,
+                    status: 'SKIP_WITH_REASON',
+                    checksEvaluated: 0,
+                    skipReason,
+                    bugClassesDeclared: auditor.bugClasses,
+                    findings: [],
+                    durationMs: 0
+                  });
+                }
+                if (isPrimaryRoot) {
+                  completedAuditors += 1;
+                }
+              }
+            }
+            emitProgress(options.onProgress, {
+              type: 'route:complete',
+              message: `Navigation failed on route ${route} (${classified.code})`,
+              route,
+              completed: completedAuditors,
+              total: totalAuditors
+            });
+            return {
+              route,
+              routeIndex,
+              browserName,
+              results: routeResults,
+              screenshots: routeShots,
+              domSnapshots: routeDomSnapshots
+            };
+          }
+
+          const mainHttpStatus = mainResponse ? mainResponse.status() : 0;
+          const orderedRouteAuditorsEarly = [
+            ...urlAuditors.filter((a) => a.id !== 'auth-flows' && a.id !== 'interaction-resilience'),
+            ...urlAuditors.filter((a) => a.id === 'interaction-resilience'),
+            ...urlAuditors.filter((a) => a.id === 'auth-flows' && isPrimaryRoot)
+          ];
+
+          const runWafShortCircuit = (
+            wafRes: ReturnType<typeof detectWafInterstitialSignal>,
+            statusCode: number
+          ): RouteRunOutcome => {
+            const finalDocUrl = page.url() || targetUrl;
+            const wafSkipReason = `WAF_BLOCKED: ${wafRes.indicator}`;
+            for (const auditor of orderedRouteAuditorsEarly) {
+              routeResults.push({
+                auditorId: auditor.id,
+                displayName: auditor.displayName,
+                scope: auditor.scope,
+                tier: auditor.tier,
+                status: 'SKIP_WITH_REASON',
+                checksEvaluated: 0,
+                skipReason: wafSkipReason,
+                skippedBugClasses: [...auditor.bugClasses],
+                bugClassesDeclared: auditor.bugClasses,
+                findings: [],
+                durationMs: 0
+              });
+              if (isPrimaryRoot) {
+                completedAuditors += 1;
+              }
+            }
+            emitProgress(options.onProgress, {
+              type: 'route:complete',
+              message: `WAF/anti-bot interstitial detected on route ${route} (${wafRes.indicator})`,
+              route,
+              completed: completedAuditors,
+              total: totalAuditors
+            });
+            return {
+              route,
+              routeIndex,
+              browserName,
+              results: routeResults,
+              screenshots: routeShots,
+              domSnapshots: routeDomSnapshots,
+              wafBlocked: {
+                blocked: true,
+                ...(wafRes.vendor ? { vendor: wafRes.vendor } : {}),
+                indicator: wafRes.indicator,
+                url: finalDocUrl,
+                statusCode
+              }
+            };
+          };
+
+          // Hoist WAF/anti-bot interstitial detection before HTTP 4xx/5xx fatal errors so
+          // Cloudflare/DataDome/AWS WAF/Fastly/PerimeterX challenge screens are reported as WAF_BLOCKED
+          // instead of being graded as broken app pages.
+          if (mainHttpStatus === 403 || mainHttpStatus === 429 || mainHttpStatus === 503) {
+            const challengeHeaders = mainResponse
+              ? stripPreviewSecretsFromHeaders(
+                  await mainResponse.allHeaders(),
+                  resolvedPreviewBypassHeaders
+                )
+              : {};
+            let domProbe: Partial<WafInterstitialDomProbe> | undefined;
+            try {
+              domProbe = await page.evaluate<WafInterstitialDomProbe>(COLLECT_WAF_INTERSTITIAL_DOM_SCRIPT);
+            } catch {
+              domProbe = undefined;
+            }
+            const wafSignal = detectWafInterstitialSignal({
+              mainHeaders: challengeHeaders,
+              mainStatus: mainHttpStatus,
+              setCookieHeaders,
+              isInterstitialDom: domProbe?.isInterstitialDom,
+              hasAntiBotScript: domProbe?.hasAntiBotScript,
+              pageTitle: domProbe?.title,
+              htmlSnippet: domProbe?.htmlSnippet,
+              bodyTextLength: domProbe?.bodyTextLength,
+              hasCaptchaContainer: domProbe?.hasCaptchaContainer
+            });
+            if (wafSignal.fullInterstitial) {
+              return runWafShortCircuit(wafSignal, mainHttpStatus);
+            }
+          }
+
+          // Treat remaining HTTP 4xx/5xx main-document responses as fatal navigation failures (abort cleanly at 0/F
+          // rather than running DOM/a11y/header auditors against an error page).
+          if (mainHttpStatus >= 400) {
+            const respWithText = mainResponse as { statusText?: () => string } | null;
+            const statusText = typeof respWithText?.statusText === 'function' ? respWithText.statusText().trim() : '';
+            const finalDocUrl = page.url() || targetUrl;
+            const skipReason = `Main document returned HTTP ${mainHttpStatus}; DOM checks skipped.`;
+            const findingIdPrefix = `${multiBrowser ? `${browserName}--` : ''}${routeList.length > 1 ? `${slug}--` : ''}`;
+            const navRouteAuditors = [
+              ...urlAuditors.filter((a) => a.id !== 'auth-flows' && a.id !== 'interaction-resilience'),
+              ...urlAuditors.filter((a) => a.id === 'interaction-resilience'),
+              ...urlAuditors.filter((a) => a.id === 'auth-flows' && isPrimaryRoot)
+            ];
+            const attachAuditorId = navRouteAuditors.some((a) => a.id === 'runtime-errors')
+              ? 'runtime-errors'
+              : (navRouteAuditors[0]?.id ?? 'runtime-errors');
+            const httpNavFinding: AuditFinding = {
+              id: `${findingIdPrefix}nav-http-error-${slug}`,
+              auditorId: attachAuditorId,
+              bugClass: 'failed-network-request',
+              severity: 'P0',
+              title: `Main document returned HTTP ${mainHttpStatus}${statusText ? ` ${statusText}` : ''} (${targetUrl})`,
+              detail: `The target URL responded with HTTP ${mainHttpStatus} on the primary document navigation. Auditing an error page produces misleading results, so downstream DOM, accessibility, and header auditors were aborted cleanly.`,
+              evidence: `HTTP ${mainHttpStatus}${statusText ? ` ${statusText}` : ''} on ${finalDocUrl}`,
+              url: finalDocUrl,
+              recommendation:
+                'Resolve the broken deployment, routing rule, or upstream server error so the target URL serves HTTP 200 OK before auditing or releasing.'
+            };
+            if (navRouteAuditors.length === 0) {
+              routeResults.push({
+                auditorId: attachAuditorId,
+                displayName: attachAuditorId,
+                scope: 'url',
+                tier: 'fast',
+                status: 'FAIL',
+                checksEvaluated: 1,
+                bugClassesDeclared: ['failed-network-request'],
+                findings: [httpNavFinding],
+                durationMs: Date.now() - navStart
+              });
+            } else {
+              for (const auditor of navRouteAuditors) {
+                if (auditor.id === attachAuditorId) {
+                  routeResults.push({
+                    auditorId: auditor.id,
+                    displayName: auditor.displayName,
+                    scope: auditor.scope,
+                    tier: auditor.tier,
+                    status: 'FAIL',
+                    checksEvaluated: 1,
+                    bugClassesDeclared: auditor.bugClasses,
+                    findings: [httpNavFinding],
+                    durationMs: Date.now() - navStart
+                  });
+                } else {
+                  routeResults.push({
+                    auditorId: auditor.id,
+                    displayName: auditor.displayName,
+                    scope: auditor.scope,
+                    tier: auditor.tier,
+                    status: 'SKIP_WITH_REASON',
+                    checksEvaluated: 0,
+                    skipReason,
+                    bugClassesDeclared: auditor.bugClasses,
+                    findings: [],
+                    durationMs: 0
+                  });
+                }
+                if (isPrimaryRoot) {
+                  completedAuditors += 1;
+                }
+              }
+            }
+            emitProgress(options.onProgress, {
+              type: 'route:complete',
+              message: `Main document returned HTTP ${mainHttpStatus} on route ${route}`,
+              route,
+              completed: completedAuditors,
+              total: totalAuditors
+            });
+            return {
+              route,
+              routeIndex,
+              browserName,
+              results: routeResults,
+              screenshots: routeShots,
+              domSnapshots: routeDomSnapshots
+            };
+          }
+
           await page.waitForTimeout(300);
           await Promise.allSettled(pendingResponses);
           const loadMs = Date.now() - navStart;
@@ -2071,6 +2428,28 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
           const routeRuntimeMitigation = evaluateRuntimeMitigation(mainHeaders, setCookieHeaders);
           if (isPrimaryRoot) {
             runtimeMitigation = routeRuntimeMitigation;
+          }
+
+          // Hoist WAF/anti-bot interstitial detection on HTTP 200 challenge pages before running auditors
+          let okDomWafProbe: Partial<WafInterstitialDomProbe> | undefined;
+          try {
+            okDomWafProbe = await page.evaluate<WafInterstitialDomProbe>(COLLECT_WAF_INTERSTITIAL_DOM_SCRIPT);
+          } catch {
+            okDomWafProbe = undefined;
+          }
+          const okWafSignal = detectWafInterstitialSignal({
+            mainHeaders,
+            mainStatus: mainHttpStatus,
+            setCookieHeaders,
+            isInterstitialDom: okDomWafProbe?.isInterstitialDom,
+            hasAntiBotScript: okDomWafProbe?.hasAntiBotScript,
+            pageTitle: okDomWafProbe?.title,
+            htmlSnippet: okDomWafProbe?.htmlSnippet,
+            bodyTextLength: okDomWafProbe?.bodyTextLength,
+            hasCaptchaContainer: okDomWafProbe?.hasCaptchaContainer
+          });
+          if (okWafSignal.fullInterstitial) {
+            return runWafShortCircuit(okWafSignal, mainHttpStatus);
           }
           const telemetry: UrlTelemetry = {
             initialUrl: targetUrl,
@@ -2109,12 +2488,13 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
             ...(effectiveCapabilities ? { capabilities: effectiveCapabilities } : {}),
             ...(effectivePerfBudget ? { perfBudget: routeIndex === 0 } : {}),
             ...(effectiveCheckPrint ? { checkPrint: true } : {}),
-            ...(options.fuzz ? { fuzz: true } : {}),
-            ...(options.fuzzSeed ? { fuzzSeed: options.fuzzSeed } : {}),
+            ...(options.passiveOnly ? { passiveOnly: true } : {}),
+            ...(options.fuzz && !options.passiveOnly ? { fuzz: true } : {}),
+            ...(options.fuzzSeed && !options.passiveOnly ? { fuzzSeed: options.fuzzSeed } : {}),
             ...(options.storageStatePath ? { storageStatePath: options.storageStatePath } : {}),
-            ...(options.tenantAToken ? { tenantAToken: options.tenantAToken } : {}),
-            ...(options.tenantBToken ? { tenantBToken: options.tenantBToken } : {}),
-            ...(options.bola ? { bola: true } : {}),
+            ...(options.tenantAToken && !options.passiveOnly ? { tenantAToken: options.tenantAToken } : {}),
+            ...(options.tenantBToken && !options.passiveOnly ? { tenantBToken: options.tenantBToken } : {}),
+            ...(options.bola && !options.passiveOnly ? { bola: true } : {}),
             runtimeMitigation: routeRuntimeMitigation,
             originProbeCache,
             ...(isPrimaryRoot && options.smokeFlows !== undefined ? { smokeFlows: options.smokeFlows } : {}),
@@ -2142,7 +2522,28 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
             const start = Date.now();
             let routeAuditorResult: AuditorResult;
             try {
-              const out = await auditor.run(urlCtx as never);
+              const timeoutMs =
+                typeof options.perAuditorTimeoutMs === 'number' && options.perAuditorTimeoutMs > 0
+                  ? Math.floor(options.perAuditorTimeoutMs)
+                  : 0;
+              let out: Awaited<ReturnType<typeof auditor.run>>;
+              if (timeoutMs > 0) {
+                let timer: ReturnType<typeof setTimeout> | undefined;
+                try {
+                  out = await Promise.race([
+                    Promise.resolve(auditor.run(urlCtx as never)),
+                    new Promise<never>((_, reject) => {
+                      timer = setTimeout(() => {
+                        reject(new Error(`URL auditor "${auditor.id}" timed out after ${timeoutMs}ms`));
+                      }, timeoutMs);
+                    })
+                  ]);
+                } finally {
+                  if (timer !== undefined) clearTimeout(timer);
+                }
+              } else {
+                out = await auditor.run(urlCtx as never);
+              }
               if (out.artifacts) {
                 const nextDesktopPath = explicitOutDir
                   ? (out.artifacts.desktopScreenshotPath ?? routeShots?.desktopPath)
@@ -2165,14 +2566,22 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
               }
               const scopedFindings =
                 routeList.length > 1 || multiBrowser
-                  ? out.findings.map((f) => ({
-                      ...f,
-                      id: `${multiBrowser ? `${browserName}--` : ''}${routeList.length > 1 ? `${slug}--` : ''}${f.id}`,
-                      url: f.url ?? targetUrl,
-                      ...(multiBrowser && !isPrimaryBrowser
-                        ? { viewport: f.viewport ? `${f.viewport} [${browserName}]` : browserName }
-                        : {})
-                    }))
+                  ? out.findings.map((f) => {
+                      if (f.findingScope === 'origin') {
+                        return {
+                          ...f,
+                          url: f.url ?? targetUrl
+                        };
+                      }
+                      return {
+                        ...f,
+                        id: `${multiBrowser ? `${browserName}--` : ''}${routeList.length > 1 ? `${slug}--` : ''}${f.id}`,
+                        url: f.url ?? targetUrl,
+                        ...(multiBrowser && !isPrimaryBrowser
+                          ? { viewport: f.viewport ? `${f.viewport} [${browserName}]` : browserName }
+                          : {})
+                      };
+                    })
                   : out.findings;
               routeAuditorResult = enforceAntiFalseGreen(
                 auditor,
@@ -2275,7 +2684,9 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
       });
       await Promise.all(workers);
       allOutcomes.push(...outcomes);
-      await browser.close().catch(() => {});
+      if (!callerOwnedBrowser) {
+        await browser.close().catch(() => {});
+      }
       }
 
       // Keep primary route (index 0, primary browser) screenshots as the headline evidence
@@ -2291,18 +2702,44 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
       primaryDomSurface = allOutcomes[0]?.domSurface;
       primaryAiCrawlerMatrix =
         allOutcomes[0]?.aiCrawlerMatrix ?? allOutcomes.find((o) => o?.aiCrawlerMatrix)?.aiCrawlerMatrix;
+      const primaryWafBlocked =
+        allOutcomes[0]?.wafBlocked ?? allOutcomes.find((o) => o?.wafBlocked)?.wafBlocked;
 
-      // Aggregate per-auditor results cleanly across all routes & browsers
+      // Hold onto primary WAF block metadata on the outer scope
+      if (primaryWafBlocked) {
+        reportWafBlocked = primaryWafBlocked;
+      }
+      // Aggregate per-auditor results cleanly across all routes & browsers,
+      // deduplicating origin-scoped findings once per origin while preserving per-route findings.
       if (allOutcomes.length === 1) {
         const single = allOutcomes[0]!.results;
         results.push(...single);
         for (const r of single) allFindings.push(...r.findings);
       } else {
+        const originOfUrl = (rawUrl?: string): string => {
+          if (!rawUrl) return '';
+          try {
+            return new URL(rawUrl).origin.toLowerCase();
+          } catch {
+            return rawUrl;
+          }
+        };
         for (const auditor of urlAuditors) {
           const perRoute = allOutcomes
             .map((o) => o.results.find((r) => r.auditorId === auditor.id))
             .filter((r): r is AuditorResult => Boolean(r));
-          const mergedFindings = perRoute.flatMap((r) => r.findings);
+          const seenOriginFindings = new Set<string>();
+          const mergedFindings: AuditFinding[] = [];
+          for (const r of perRoute) {
+            for (const f of r.findings) {
+              if (f.findingScope === 'origin') {
+                const originKey = `${f.auditorId}::${f.bugClass}::${originOfUrl(f.url)}::${f.id}`;
+                if (seenOriginFindings.has(originKey)) continue;
+                seenOriginFindings.add(originKey);
+              }
+              mergedFindings.push(f);
+            }
+          }
           const mergedChecks = perRoute.reduce((sum, r) => sum + r.checksEvaluated, 0);
           const mergedDuration = perRoute.reduce((sum, r) => sum + r.durationMs, 0);
           const mergedStatus = combineStatuses(perRoute.map((r) => r.status));
@@ -2334,28 +2771,10 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
           allFindings.push(...mergedFindings);
         }
       }
-      // Active Static -> Live Proof Fusion while target/ephemeral server is still alive
-      if (options.repoPath && effectiveLiveUrl) {
-        const probeCandidates = extractLiveProbeCandidates(appContext, allFindings, effectiveLiveUrl, 8);
-        if (probeCandidates.length > 0) {
-          liveProbeObservations = await runStaticLiveProbes(probeCandidates, {
-            baseUrl: effectiveLiveUrl,
-            ...(resolvedPreviewBypassHeaders.length > 0
-              ? { sameOriginBypassHeaders: resolvedPreviewBypassHeaders }
-              : {})
-          });
-        }
-      }
     } finally {
       options.signal?.removeEventListener('abort', onAbort);
       for (const b of activeBrowsers) {
         await b.close().catch(() => {});
-      }
-      if (ephemeralServer) {
-        await ephemeralServer.close().catch(() => {});
-      }
-      if (ephemeralUrlOutDir) {
-        fs.rmSync(ephemeralUrlOutDir, { recursive: true, force: true });
       }
     }
   } else if (urlAuditors.length > 0 && options.tier === 'release' && !options.onlyAuditorIds) {
@@ -2375,10 +2794,8 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
     }
   }
 
-  let activeResults = results;
-  let finalFindings = allFindings;
-  let suppressedFindings: AuditReport['suppressedFindings'] | undefined;
-  let overturnedFindings: AuditReport['overturnedFindings'] | undefined;
+  activeResults = results;
+  finalFindings = allFindings;
 
   if (options.repoPath) {
     const loadedSup = loadSuppressionsFile(options.repoPath);
@@ -2436,6 +2853,16 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
     );
     if (localFps.length > 0) {
       const calibrated = applyRepoLocalAdaptiveCalibration(finalFindings, localFps);
+      if (calibrated.actions.length > 0) {
+        adaptiveCalibration = {
+          actions: calibrated.actions,
+          suppressedFindings: calibrated.suppressedFindings,
+          p0RailBlockedCount: calibrated.p0RailBlockedCount,
+          downgradedP1Count: calibrated.downgradedP1Count,
+          suppressedP2Count: calibrated.suppressedP2Count,
+          loadedFpCount: calibrated.loadedFpCount
+        };
+      }
       if (calibrated.suppressedFindings.length > 0 || calibrated.downgradedP1Count > 0) {
         const suppressedIds = new Set(calibrated.suppressedFindings.map((f) => f.id));
         const tunedById = new Map(calibrated.findings.map((f) => [f.id, f]));
@@ -2455,6 +2882,30 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
     }
   }
 
+  // Active Static -> Live Proof Fusion runs strictly AFTER suppressions, WeldArbiter, and adaptiveCalibration
+  // while the target or ephemeral static preview server is still alive.
+  if (willRunUrl && options.repoPath && effectiveLiveUrl) {
+    const probeCandidates = extractLiveProbeCandidates(appContext, finalFindings, effectiveLiveUrl, 8, {
+      hasBolaTokens: Boolean(options.tenantAToken && options.tenantBToken)
+    });
+    if (probeCandidates.length > 0) {
+      liveProbeObservations = await runStaticLiveProbes(probeCandidates, {
+        baseUrl: effectiveLiveUrl,
+        ...(resolvedPreviewBypassHeaders.length > 0
+          ? { sameOriginBypassHeaders: resolvedPreviewBypassHeaders }
+          : {})
+      });
+    }
+  }
+  } finally {
+    if (ephemeralServer) {
+      await ephemeralServer.close().catch(() => {});
+    }
+    if (ephemeralUrlOutDir) {
+      fs.rmSync(ephemeralUrlOutDir, { recursive: true, force: true });
+    }
+  }
+
   // Consistently populate proofTier (PROVEN | AST_VERIFIED | HEURISTIC) & signalTier (user-impact | defense-in-depth | hygiene)
   finalFindings = finalFindings.map(enrichFindingProofAndSignalMetadata);
   const enrichedById = new Map(finalFindings.map((f) => [f.id, f]));
@@ -2462,6 +2913,26 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
     ...r,
     findings: r.findings.map((f) => enrichedById.get(f.id) ?? enrichFindingProofAndSignalMetadata(f))
   }));
+
+  // Derive SurfaceProfile strictly from FULL unfiltered ArcContext + repo files + live telemetry
+  // (never filtered by --base-ref / --changed-files so PR slices never falsely flip PCI/GDPR to N/A).
+  const surfaceSource: SurfaceProfile['source'] =
+    options.repoPath && (options.url || options.staticDir)
+      ? 'hybrid'
+      : options.repoPath
+        ? 'repo'
+        : 'url';
+  const surfaceProfile = deriveSurfaceProfile({
+    source: surfaceSource,
+    appContext,
+    repoFiles: scannedFilesList,
+    domSignals: primaryDomSurface,
+    headers: primaryMainHeaders,
+    setCookieHeaders: primarySetCookieHeaders,
+    networkUrls: primaryNetworkUrls,
+    capabilities: buildEffectiveCapabilities(),
+    hasTenantTokens: Boolean(options.tenantAToken || options.tenantBToken)
+  });
 
   // Cross-auditor WeldChain v4 compound exploit chain, ArcContext attack graph, Taint-Lite, Contract-Drift, Agentic (ForgeOverlord v2), edge calibration & live proof fusion
   const arcV2 =
@@ -2471,7 +2942,12 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
   const taintChains = arcV2 ? correlateTaintLiteChains(arcV2, finalFindings) : [];
   const contractDriftChains = arcV2 ? correlateContractDriftChains(arcV2, finalFindings) : [];
   const agenticChains = arcV2 ? correlateAgenticFlowChains(arcV2, finalFindings) : [];
-  const { compoundChains: rawChains, featureImpacts, securityGraph } = correlateCompoundChains(
+  const {
+    compoundChains: rawChains,
+    featureImpacts,
+    securityGraph,
+    symbolProofs
+  } = correlateCompoundChains(
     finalFindings,
     {
       liveUrl: effectiveLiveUrl,
@@ -2483,6 +2959,71 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
       agenticChains
     }
   );
+
+  // Propagate ForgeSupply symbolReachability onto known-dependency-cve findings.
+  // UNREACHABLE_SYMBOL_PROVEN downgrades to P2 advisory (lifting <=74 cap) in non-strict mode,
+  // while keeping MAL-* active malware, CISA KEV actively-exploited CVEs, and --strict-cve 100% hard-blocking.
+  if (symbolProofs && symbolProofs.length > 0) {
+    const symbolProofIndex = buildSymbolProofIndex(symbolProofs);
+    const updatedCveById = new Map<string, AuditFinding>();
+    finalFindings = finalFindings.map((f) => {
+      if (f.bugClass !== 'known-dependency-cve') return f;
+      const proof = matchSymbolProofForFinding(f, symbolProofIndex);
+      if (!proof) return f;
+
+      const isHardBlocking =
+        isMaliciousAdvisoryFinding({ ...f, symbolReachability: proof }) ||
+        Boolean(f.activelyExploited) ||
+        Boolean(options.strictCve);
+      const shouldDowngrade =
+        proof.verdict === 'UNREACHABLE_SYMBOL_PROVEN' &&
+        !isHardBlocking &&
+        f.severity !== 'P2';
+
+      const next: AuditFinding = {
+        ...f,
+        symbolReachability: proof,
+        ...(shouldDowngrade
+          ? {
+              originalSeverity: f.originalSeverity ?? f.severity,
+              severity: 'P2' as const,
+              signalTier: 'hygiene' as const,
+              proofTier: 'AST_VERIFIED' as const,
+              proofBasis: proof.rationale,
+              detail: `${f.detail} [Reachability-aware advisory: downgraded ${f.severity}->P2 because vulnerable symbol is proven unreachable (${proof.rationale})]`
+            }
+          : {})
+      };
+      updatedCveById.set(f.id, next);
+      return next;
+    });
+
+    if (updatedCveById.size > 0) {
+      activeResults = activeResults.map((r) => {
+        let changed = false;
+        const nextFindings = r.findings.map((f) => {
+          const updated = updatedCveById.get(f.id);
+          if (updated) {
+            changed = true;
+            return updated;
+          }
+          return f;
+        });
+        if (!changed) return r;
+        const hasFail = nextFindings.some((f) => f.severity === 'P0' || f.severity === 'P1');
+        return {
+          ...r,
+          status:
+            r.status === 'ERROR' || r.status === 'SKIP_WITH_REASON'
+              ? r.status
+              : hasFail
+                ? 'FAIL'
+                : 'PASS',
+          findings: nextFindings
+        };
+      });
+    }
+  }
   const urlFindingsForFusion = finalFindings.filter((f) => Boolean(f.url));
   const compoundChains = attachLiveProofToChains(
     rawChains,
@@ -2567,6 +3108,12 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
   const summary = computeScoreSummary(activeResults, finalFindings, compoundChains, {
     strictCve: options.strictCve
   });
+  if (reportWafBlocked?.blocked && summary.totalChecksEvaluated === 0 && !options.repoPath) {
+    summary.status = 'FAIL';
+    summary.score = 0;
+    summary.grade = 'F';
+    summary.unverifiedSurface = true;
+  }
   if (hasBlockingInvariantViolation) {
     summary.status = 'FAIL';
   }
@@ -2649,24 +3196,10 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
     }
   }
 
-  // Derive SurfaceProfile strictly from FULL unfiltered ArcContext + repo files + live telemetry
-  // (never filtered by --base-ref / --changed-files so PR slices never falsely flip PCI/GDPR to N/A).
-  const surfaceSource: SurfaceProfile['source'] =
-    options.repoPath && (options.url || options.staticDir)
-      ? 'hybrid'
-      : options.repoPath
-        ? 'repo'
-        : 'url';
-  const surfaceProfile = deriveSurfaceProfile({
-    source: surfaceSource,
-    appContext,
-    repoFiles: scannedFilesList,
-    domSignals: primaryDomSurface,
-    headers: primaryMainHeaders,
-    setCookieHeaders: primarySetCookieHeaders,
-    networkUrls: primaryNetworkUrls,
-    capabilities: buildEffectiveCapabilities(),
-    hasTenantTokens: Boolean(options.tenantAToken || options.tenantBToken)
+  const diagnosticWarnings = evaluateSelfDiagnostics({
+    findings: finalFindings,
+    compoundChains,
+    surfaceProfile
   });
 
   // Derive Edge/WAF + STRICT_SEMVER_RE Stack Fingerprint
@@ -2735,6 +3268,7 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
     findings: finalFindings,
     ...(overturnedFindings && overturnedFindings.length > 0 ? { overturnedFindings } : {}),
     ...(suppressedFindings && suppressedFindings.length > 0 ? { suppressedFindings } : {}),
+    ...(adaptiveCalibration ? { adaptiveCalibration } : {}),
     ...(compoundChains.length > 0 ? { compoundChains } : {}),
     ...(featureImpacts.length > 0 ? { featureImpacts } : {}),
     ...(keystoneFixes.length > 0 ? { keystoneFixes } : {}),
@@ -2742,11 +3276,13 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
     ...(runtimeMitigation ? { runtimeMitigation } : {}),
     ...(coverageGaps && coverageGaps.length > 0 ? { coverageGaps } : {}),
     ...(coverageWarnings ? { coverageWarnings } : {}),
+    ...(diagnosticWarnings.length > 0 ? { diagnosticWarnings } : {}),
     ...(primaryAiCrawlerMatrix ? { aiCrawlerMatrix: primaryAiCrawlerMatrix } : {}),
     ...(edgeFingerprint ? { edgeFingerprint } : {}),
     surfaceProfile,
     scopeCoverage,
     ...(previewProvenance ? { previewProvenance } : {}),
+    ...(reportWafBlocked ? { wafBlocked: reportWafBlocked } : {}),
     telemetrySummary: {
       scannedFiles: scannedFilesCount,
       routesProbed: routesProbedCount,

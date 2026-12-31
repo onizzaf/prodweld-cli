@@ -322,6 +322,78 @@ export function createDomainEmailAuthAuditor(deps?: {
               'Update the asset URL to https:// (or a relative/same-origin HTTPS path) and enforce Content-Security-Policy: upgrade-insecure-requests.'
           });
         }
+
+        // Also detect browser-blocked active mixed-content elements present in DOM (never emit completed response events)
+        if (typeof ctx.page?.evaluate === 'function') {
+          try {
+            const domActiveMixed = await ctx.page.evaluate<Array<{ tag: string; url: string }>>(`(() => {
+              const out = [];
+              const pushAttr = (selector, attr, tag) => {
+                for (const el of document.querySelectorAll(selector)) {
+                  const raw = (el.getAttribute(attr) || '').trim();
+                  if (!/^http:\\/\\//i.test(raw)) continue;
+                  out.push({ tag, url: raw });
+                }
+              };
+              pushAttr('script[src]', 'src', 'script');
+              pushAttr('link[rel~="stylesheet"][href]', 'href', 'stylesheet');
+              pushAttr('iframe[src]', 'src', 'iframe');
+              pushAttr('object[data]', 'data', 'object');
+              pushAttr('embed[src]', 'src', 'embed');
+              return out;
+            })()`);
+            if (Array.isArray(domActiveMixed)) {
+              for (const item of domActiveMixed) {
+                if (!item?.url || !/^http:\/\//i.test(item.url)) continue;
+                if (seenMixedUrls.has(item.url)) continue;
+                seenMixedUrls.add(item.url);
+                const idx = seenMixedUrls.size - 1;
+                findings.push({
+                  id: `domain-mixed-active-dom-${idx}`,
+                  auditorId: 'domain-email-auth',
+                  bugClass: 'mixed-content-asset',
+                  severity: 'P1',
+                  title: `Mixed active content: insecure http:// ${item.tag} referenced on HTTPS page`,
+                  detail:
+                    'Active subresources (scripts, stylesheets, iframes, objects, embeds) referenced over plaintext http:// from an https:// page are blocked by modern browsers and expose users to man-in-the-middle code injection.',
+                  evidence: `<${item.tag}> | ${item.url} (page=${effectiveUrl})`,
+                  url: item.url,
+                  recommendation:
+                    'Change the resource URL to https:// (or a same-origin HTTPS path) and enforce Content-Security-Policy: upgrade-insecure-requests.'
+                });
+              }
+            }
+          } catch {
+            // Non-fatal in minimal mock page environments
+          }
+        }
+
+        // Also catch Chromium console warnings for blocked active mixed-content requests
+        const mixedConsoleRe =
+          /Mixed Content:.*(?:requested an insecure\s+(script|stylesheet|frame|iframe|object|embed|XMLHttpRequest|fetch|endpoint|resource)\s+'(http:\/\/[^']+)'|attempted to connect to the insecure\s+(WebSocket endpoint)\s+'(ws:\/\/[^']+)')/i;
+        for (const msg of ctx.telemetry.consoleErrors ?? []) {
+          const m = mixedConsoleRe.exec(msg);
+          const kind = (m?.[1] ?? m?.[3])?.toLowerCase();
+          const blockedUrl = m?.[2] ?? m?.[4];
+          if (!kind || !blockedUrl) continue;
+          if (seenMixedUrls.has(blockedUrl)) continue;
+          seenMixedUrls.add(blockedUrl);
+          const idx = seenMixedUrls.size - 1;
+          const schemeLabel = /^ws:\/\//i.test(blockedUrl) ? 'ws://' : 'http://';
+          findings.push({
+            id: `domain-mixed-active-console-${idx}`,
+            auditorId: 'domain-email-auth',
+            bugClass: 'mixed-content-asset',
+            severity: 'P1',
+            title: `Mixed active content blocked: insecure ${schemeLabel} ${kind} on HTTPS page`,
+            detail:
+              `Browser blocked an insecure active ${schemeLabel} resource requested from an https:// page. Fix the URL so functionality works securely across all browsers.`,
+            evidence: msg.slice(0, 220),
+            url: blockedUrl,
+            recommendation:
+              'Update the requested resource URL to https:// (or wss:// for WebSockets) and enforce Content-Security-Policy: upgrade-insecure-requests.'
+          });
+        }
       }
 
       // 2. DNS SPF & DMARC email authentication + outbound alignment & optional DKIM selectors (online public non-IP HTTPS hostnames only)
@@ -351,6 +423,7 @@ export function createDomainEmailAuthAuditor(deps?: {
             auditorId: 'domain-email-auth',
             bugClass: 'missing-email-auth',
             severity: 'P2',
+            findingScope: 'origin',
             title: `Missing email authentication DNS record(s): ${missingRecords.join(' & ')}`,
             detail:
               'Without SPF and DMARC TXT records, attackers can spoof outbound emails from your domain and legitimate transactional messages risk spam filtering.',
@@ -367,6 +440,7 @@ export function createDomainEmailAuthAuditor(deps?: {
             auditorId: 'domain-email-auth',
             bugClass: 'unaligned-outbound-email-auth',
             severity: 'P1',
+            findingScope: 'origin',
             title: 'Strict DMARC paired with inbound-only SPF breaks outbound email deliverability',
             detail:
               'Strict DMARC alignment (aspf=s / adkim=s) with an inbound-only SPF record (e.g. _spf.mx.cloudflare.net without an outbound mail sender include:) causes outbound replies and transactional emails to fail DMARC.',
@@ -397,6 +471,7 @@ export function createDomainEmailAuthAuditor(deps?: {
               auditorId: 'domain-email-auth',
               bugClass: 'unaligned-outbound-email-auth',
               severity: 'P1',
+              findingScope: 'origin',
               title: `Missing or invalid DKIM selector TXT record: ${selector}._domainkey.${apex}`,
               detail:
                 'Configured DKIM selector did not resolve to a valid DKIM public key TXT record, risking outbound email rejection under strict DMARC.',
@@ -433,6 +508,7 @@ export function createDomainEmailAuthAuditor(deps?: {
                 auditorId: 'domain-email-auth',
                 bugClass: 'expiring-tls-cert',
                 severity: 'P0',
+                findingScope: 'origin',
                 title: 'TLS certificate has expired',
                 detail:
                   'An expired TLS certificate causes browsers to block access with full-page security warnings and breaks API/webhook integrations.',
@@ -448,6 +524,7 @@ export function createDomainEmailAuthAuditor(deps?: {
                 auditorId: 'domain-email-auth',
                 bugClass: 'expiring-tls-cert',
                 severity: 'P1',
+                findingScope: 'origin',
                 title: `TLS certificate expires in ${wholeDays} day${wholeDays === 1 ? '' : 's'}`,
                 detail:
                   'TLS certificates with fewer than 14 days remaining risk an imminent production outage if automated renewal is failing.',

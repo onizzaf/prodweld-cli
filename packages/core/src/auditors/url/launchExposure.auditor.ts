@@ -98,7 +98,11 @@ export function createLaunchExposureAuditor(deps?: {
       let checksEvaluated = 0;
       const origin = new URL(ctx.url).origin;
       const isLocalDesktop = ctx.capabilities?.isLocalDesktopApp === true;
+      const passiveOnly = ctx.passiveOnly === true;
 
+      if (passiveOnly) {
+        skippedBugClasses.push('exposed-env-or-git', 'exposed-source-map');
+      } else {
       // 1. /.env exposure (signature-verified non-HTML; origin-wide cached)
       checksEvaluated++;
       const envProbe = await getOrRunOriginProbe(
@@ -112,6 +116,7 @@ export function createLaunchExposureAuditor(deps?: {
           auditorId: 'launch-exposure',
           bugClass: 'exposed-env-or-git',
           severity: 'P0',
+          findingScope: 'origin',
           title: 'Live /.env file publicly readable',
           detail: 'A non-HTML /.env file containing key=value entries is publicly served by the web server.',
           evidence: `HTTP ${envProbe.status} ${origin}/.env`,
@@ -133,6 +138,7 @@ export function createLaunchExposureAuditor(deps?: {
           auditorId: 'launch-exposure',
           bugClass: 'exposed-env-or-git',
           severity: 'P0',
+          findingScope: 'origin',
           title: 'Live /.git/HEAD metadata publicly readable',
           detail: 'Exposed .git directories let attackers reconstruct source code and commit history.',
           evidence: `HTTP ${gitProbe.status} ${origin}/.git/HEAD`,
@@ -162,6 +168,7 @@ export function createLaunchExposureAuditor(deps?: {
             auditorId: 'launch-exposure',
             bugClass: 'exposed-source-map',
             severity: 'P1',
+            findingScope: 'origin',
             title: `Public JavaScript source map exposed`,
             detail: 'Production .js.map files reveal original unminified source code, comments, and internal route structures.',
             evidence: `HTTP ${mapProbe.status} ${mapUrl}`,
@@ -169,6 +176,7 @@ export function createLaunchExposureAuditor(deps?: {
             recommendation: 'Disable public sourcemap emission in Vite/Next production builds or restrict .map files to private error trackers.'
           });
         }
+      }
       }
 
       // 4. Open Graph social share meta
@@ -186,6 +194,7 @@ export function createLaunchExposureAuditor(deps?: {
             auditorId: 'launch-exposure',
             bugClass: 'missing-social-og',
             severity: 'P2',
+            findingScope: 'route',
             title: 'Missing Open Graph social preview tags (og:title / og:description)',
             detail: 'Links shared on Slack, X, LinkedIn, and Discord look blank or broken without Open Graph metadata.',
             evidence: `og:title=${og.hasOgTitle ? 'present' : 'missing'}, og:description=${og.hasOgDesc ? 'present' : 'missing'}`,
@@ -209,7 +218,13 @@ export function createLaunchExposureAuditor(deps?: {
             `${origin}::launch-llms-txt`,
             () => safeProbe(`${origin}/llms.txt`, fetchFn, false, 32_768)
           );
-      const rootHtmlProbe = isLocalDesktop ? undefined : await safeProbe(ctx.url, fetchFn);
+      const rootHtmlProbe = isLocalDesktop
+        ? undefined
+        : await getOrRunOriginProbe(
+            ctx.originProbeCache,
+            `${origin}::launch-route-html::${ctx.url}`,
+            () => safeProbe(ctx.url, fetchFn)
+          );
 
       const aiCrawlerMatrix = analyzeAiCrawlerAccess({
         robotsStatus: robotsProbe.status,
@@ -231,6 +246,7 @@ export function createLaunchExposureAuditor(deps?: {
           auditorId: 'launch-exposure',
           bugClass: 'robots-blocks-indexing',
           severity: 'P1',
+          findingScope: 'origin',
           title: 'robots.txt blocks all search engines from indexing the site',
           detail: 'A blanket "User-agent: * / Disallow: /" left over from staging prevents Google and AI search from discovering the product.',
           evidence: `HTTP ${robotsProbe.status} ${origin}/robots.txt enforces blanket Disallow: /`,
@@ -250,6 +266,7 @@ export function createLaunchExposureAuditor(deps?: {
             auditorId: 'launch-exposure',
             bugClass: 'missing-llms-txt',
             severity: 'P2',
+            findingScope: 'origin',
             title: 'Missing /llms.txt for AI agent & search readiness',
             detail: 'Adding a concise markdown /llms.txt helps LLM search engines and coding agents accurately summarize your product.',
             evidence: `HTTP ${llmsProbe?.status ?? 0} ${origin}/llms.txt`,
@@ -262,6 +279,7 @@ export function createLaunchExposureAuditor(deps?: {
             auditorId: 'launch-exposure',
             bugClass: 'llms-txt-robots-contradiction',
             severity: 'P2',
+            findingScope: 'origin',
             title: `/llms.txt published but live AI search crawler(s) blocked in robots.txt (${aiCrawlerMatrix.llmsTxtContradictedBots.join(', ')})`,
             detail:
               'Your site publishes /llms.txt to welcome AI assistants, yet robots.txt blocks one or more live AI Search/Citation crawlers (training-bot opt-outs like GPTBot/ClaudeBot are never flagged).',
@@ -274,6 +292,9 @@ export function createLaunchExposureAuditor(deps?: {
       }
 
       // 7. Nested 2-segment 404 asset integrity check (/prodweld-probe/nested-404; origin-wide cached)
+      if (passiveOnly) {
+        skippedBugClasses.push('broken-nested-404-assets');
+      } else {
       checksEvaluated++;
       const nested404Url = `${origin}/prodweld-probe/nested-404`;
       const nestedOutcome = await getOrRunOriginProbe(
@@ -321,6 +342,7 @@ export function createLaunchExposureAuditor(deps?: {
           auditorId: 'launch-exposure',
           bugClass: 'broken-nested-404-assets',
           severity: 'P1',
+          findingScope: 'origin',
           title: 'Custom 404.html breaks on nested routes due to relative or failing CSS/JS assets',
           detail:
             'When served on a nested 2-segment missing path (/prodweld-probe/nested-404), relative ./ asset paths resolve under the nonexistent directory and fail to load.',
@@ -329,6 +351,7 @@ export function createLaunchExposureAuditor(deps?: {
           recommendation:
             'Use root-absolute asset paths (e.g., href="/404.css", src="/app.js") in 404.html and verify every referenced stylesheet/script returns HTTP 200.'
         });
+      }
       }
 
       // 8. Empty pre-JS SPA crawl shell advisory
@@ -356,6 +379,7 @@ export function createLaunchExposureAuditor(deps?: {
                 auditorId: 'launch-exposure',
                 bugClass: 'empty-spa-crawl-shell',
                 severity: 'P2',
+                findingScope: 'route',
                 title: 'Unhydrated HTML serves an empty SPA mount shell to crawlers',
                 detail:
                   'Search engines and AI agents that do not execute JavaScript see an empty #root/#app/#__next container with fewer than 20 readable words.',

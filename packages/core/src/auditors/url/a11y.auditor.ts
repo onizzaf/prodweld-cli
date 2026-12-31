@@ -118,8 +118,20 @@ export const auditor: ProdWeldUrlAuditor = {
       const unlabeledControls: string[] = [];
       for (const btn of document.querySelectorAll('button, [role="button"]')) {
         const text = (btn.textContent ?? '').trim();
-        const aria = btn.getAttribute('aria-label') ?? btn.getAttribute('aria-labelledby') ?? '';
-        if (!text && !aria.trim()) {
+        const aria =
+          (btn.getAttribute('aria-label') ?? '').trim() ||
+          (btn.getAttribute('aria-labelledby') ?? '').trim();
+        const title = (btn.getAttribute('title') ?? '').trim();
+        const hasNestedAlt = [...btn.querySelectorAll('img[alt], input[type="image"][alt]')].some(
+          (el) => (el.getAttribute('alt') ?? '').trim().length > 0
+        );
+        const hasNestedSvgTitle = [...btn.querySelectorAll('svg title')].some(
+          (el) => (el.textContent ?? '').trim().length > 0
+        );
+        const hasNestedAriaLabel = [...btn.querySelectorAll('[aria-label]')].some(
+          (el) => (el.getAttribute('aria-label') ?? '').trim().length > 0
+        );
+        if (!text && !aria && !title && !hasNestedAlt && !hasNestedSvgTitle && !hasNestedAriaLabel) {
           unlabeledControls.push(`button:${btn.outerHTML.slice(0, 60)}`);
         }
       }
@@ -127,8 +139,11 @@ export const auditor: ProdWeldUrlAuditor = {
         const id = input.getAttribute('id');
         const hasForLabel = id ? Boolean(document.querySelector(`label[for="${CSS.escape(id)}"]`)) : false;
         const wrappedInLabel = Boolean(input.closest('label'));
-        const aria = input.getAttribute('aria-label') ?? input.getAttribute('aria-labelledby') ?? '';
-        if (!hasForLabel && !wrappedInLabel && !aria.trim()) {
+        const aria =
+          (input.getAttribute('aria-label') ?? '').trim() ||
+          (input.getAttribute('aria-labelledby') ?? '').trim();
+        const title = (input.getAttribute('title') ?? '').trim();
+        if (!hasForLabel && !wrappedInLabel && !aria && !title) {
           unlabeledControls.push(`${input.tagName.toLowerCase()}[name="${input.getAttribute('name') ?? ''}"]`);
         }
       }

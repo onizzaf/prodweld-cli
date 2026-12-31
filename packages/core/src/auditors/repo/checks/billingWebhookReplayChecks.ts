@@ -90,20 +90,21 @@ const REPLAY_TIMESTAMP_GUARD_RE =
 
 // 2. Async payment status check on checkout fulfillment
 const CHECKOUT_FULFILL_EVENT_RE =
-  /\bcheckout\.session\.completed\b|\bstripe\.checkout\.sessions\.retrieve\s*\(/g;
-const DB_WRITE_RE =
-  /(?<!\bstripe\.(?:checkout\.sessions|billingPortal\.sessions|subscriptions|customers|prices|products|paymentIntents|refunds|charges|invoices|coupons|promotionCodes))\.(?:create|update|insert|increment|upsert)\s*\(|\bINSERT\s+INTO\b|\bUPDATE\s+[a-zA-Z0-9_."]+\s+SET\b/i;
+  /(['"`])checkout\.session\.completed\1|\bstripe\.checkout\.sessions\.retrieve\s*\(/g;
+const DB_METHOD_WRITE_RE =
+  /(?<!\bstripe\.(?:checkout\.sessions|billingPortal\.sessions|subscriptions|customers|prices|products|paymentIntents|refunds|charges|invoices|coupons|promotionCodes))\.(?:create|update|insert|increment|upsert)\s*\(/i;
+const SQL_WRITE_RE = /\bINSERT\s+INTO\b|\bUPDATE\s+[a-zA-Z0-9_."]+\s+SET\b/i;
 const FULFILL_CALL_RE =
-  /\b(?:grantAccess|activateSubscription|activatePlan|upgradeUser|creditAccount|fulfillOrder|fulfillCheckout\w*|handleCheckout\w*|processCheckout\w*|applyCompletedCheckout\w*|provisionLicense|manageSubscription\w*|syncSubscription\w*|saveSubscription\w*|updateSubscription\w*|upsert\w*Record)\s*\(/i;
+  /\b(?:grantAccess|activateSubscription|activatePlan|upgradeUser|creditAccount|fulfillOrder|fulfillCheckout\w*|handleCheckout\w*|processCheckout\w*|applyCompletedCheckout\w*|provisionLicense|createSubscription\w*|manageSubscription\w*|syncSubscription\w*|saveSubscription\w*|updateSubscription\w*|upsert\w*Record)\s*\(/i;
 const PAYMENT_STATUS_CHECK_RE = /\bpayment_status\b/i;
 
 // 3. Subscription lifecycle gap (grants without cancellation / failure handling)
 const SUB_GRANT_EVENT_RE =
-  /\b(?:checkout\.session\.completed|customer\.subscription\.created|invoice\.paid|invoice\.payment_succeeded|charge\.succeeded)\b/g;
+  /(['"`])(?:checkout\.session\.completed|customer\.subscription\.created|invoice\.paid|invoice\.payment_succeeded|charge\.succeeded)\1/g;
 const SUB_STATE_MUTATION_RE =
   /\b(?:subscription|stripeSubscriptionId|stripe_subscription_id|updateSubscription\w*|manageSubscription\w*|plan|tier|isPro|isSubscribed|entitlement|credits|seats)\b/i;
 const SUB_REVOCATION_EVENT_RE =
-  /\b(?:customer\.subscription\.deleted|customer\.subscription\.updated|customer\.subscription\.paused|invoice\.payment_failed|charge\.refunded|charge\.dispute\.created)\b/;
+  /(['"`])(?:customer\.subscription\.deleted|customer\.subscription\.updated|customer\.subscription\.paused|invoice\.payment_failed|charge\.refunded|charge\.dispute\.created)\1/;
 
 // 4. Billing portal / subscription cancel / refund IDOR
 const BILLING_ACCOUNT_MUTATION_RE =
@@ -481,6 +482,230 @@ function collectDestructuredPaymentStatusAliases(ts: any, rootNode: any, aliases
   });
 }
 
+function isSubscriptionsRetrieveCall(ts: any, expr: any): boolean {
+  const unwrapped = unwrapExpr(ts, expr);
+  if (!unwrapped) return false;
+  if (ts.isAwaitExpression(unwrapped)) {
+    return isSubscriptionsRetrieveCall(ts, unwrapped.expression);
+  }
+  if (!ts.isCallExpression(unwrapped)) return false;
+  const callee = unwrapExpr(ts, unwrapped.expression);
+  if (!callee || !ts.isPropertyAccessExpression(callee) || callee.name.text !== 'retrieve') {
+    return false;
+  }
+  const obj = unwrapExpr(ts, callee.expression);
+  return Boolean(obj && ts.isPropertyAccessExpression(obj) && obj.name.text === 'subscriptions');
+}
+
+const LOGGING_CALLEE_OBJ_RE = /^(?:console|logger|log|pino|winston|bunyan|sentry|datadog)$/i;
+const LOGGING_CALLEE_FN_RE = /^(?:log|info|warn|error|debug|trace|fatal|captureMessage|captureException)$/i;
+
+function isInsideLoggingCall(ts: any, node: any, stopRoot: any): boolean {
+  let cur = node?.parent;
+  while (cur && cur !== stopRoot) {
+    if (ts.isCallExpression(cur)) {
+      const callee = unwrapExpr(ts, cur.expression);
+      if (callee && ts.isPropertyAccessExpression(callee)) {
+        const obj = unwrapExpr(ts, callee.expression);
+        if (obj && ts.isIdentifier(obj) && LOGGING_CALLEE_OBJ_RE.test(obj.text)) {
+          return true;
+        }
+        if (LOGGING_CALLEE_FN_RE.test(callee.name.text) && obj && ts.isPropertyAccessExpression(obj)) {
+          const rootObj = unwrapExpr(ts, obj.expression);
+          if (rootObj && ts.isIdentifier(rootObj) && LOGGING_CALLEE_OBJ_RE.test(rootObj.text)) {
+            return true;
+          }
+        }
+      } else if (callee && ts.isIdentifier(callee) && LOGGING_CALLEE_FN_RE.test(callee.text)) {
+        return true;
+      }
+    }
+    if (ts.isBlock(cur) || ts.isFunctionLike?.(cur)) break;
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function classifyStatusReadUsage(
+  ts: any,
+  node: any,
+  stopRoot: any
+): 'none' | 'persisted' | 'gated' {
+  if (isInsideLoggingCall(ts, node, stopRoot)) return 'none';
+  let cur = node?.parent;
+  let sawPersisted = false;
+  while (cur && cur !== stopRoot) {
+    if (
+      ts.isBinaryExpression(cur) &&
+      (cur.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken ||
+        cur.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+        cur.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken ||
+        cur.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken)
+    ) {
+      return 'gated';
+    }
+    if (ts.isIfStatement(cur) && cur.expression === node) return 'gated';
+    if (ts.isConditionalExpression(cur) && cur.condition === node) return 'gated';
+    if (ts.isSwitchStatement(cur)) return 'gated';
+    if (ts.isCallExpression(cur)) {
+      const callee = unwrapExpr(ts, cur.expression);
+      if (
+        callee &&
+        ts.isPropertyAccessExpression(callee) &&
+        (callee.name.text === 'includes' || callee.name.text === 'has' || callee.name.text === 'test')
+      ) {
+        return 'gated';
+      }
+      sawPersisted = true;
+    }
+    if (
+      ts.isPropertyAssignment(cur) ||
+      ts.isShorthandPropertyAssignment(cur) ||
+      ts.isReturnStatement(cur) ||
+      (ts.isBinaryExpression(cur) && cur.operatorToken.kind === ts.SyntaxKind.EqualsToken)
+    ) {
+      sawPersisted = true;
+    }
+    if (ts.isIfStatement(cur) && cur.expression && cur.expression.pos <= node.pos && node.end <= cur.expression.end) {
+      return 'gated';
+    }
+    if (ts.isConditionalExpression(cur) && cur.condition && cur.condition.pos <= node.pos && node.end <= cur.condition.end) {
+      return 'gated';
+    }
+    if (ts.isBlock(cur)) break;
+    cur = cur.parent;
+  }
+  return sawPersisted ? 'persisted' : 'none';
+}
+
+/**
+ * Recognizes Stripe's canonical subscription-sync pattern where a checkout webhook handler
+ * fetches the authoritative live subscription via `stripe.subscriptions.retrieve(...)` and
+ * persists or gates on the live `subscription.status` (e.g. `status: subscription.status` or
+ * `['active', 'trialing'].includes(subscription.status)`) without hardcoding a paid/active grant.
+ * Mere debug logging (`console.log(sub.status)`) does NOT qualify.
+ */
+function analyzeRetrievedSubscriptionStatusUsage(
+  ts: any,
+  bodyRoot: any
+): { verified: boolean; gated: boolean; retrievedSubVars: Set<string>; retrievedStatusVars: Set<string> } {
+  const retrievedSubVars = new Set<string>();
+  const retrievedStatusVars = new Set<string>();
+
+  walkAst(ts, bodyRoot, (node) => {
+    if (!node || isTypeOnlyAstNode(ts, node)) return false;
+    if (ts.isVariableDeclaration(node) && node.initializer && isSubscriptionsRetrieveCall(ts, node.initializer)) {
+      if (ts.isIdentifier(node.name)) {
+        retrievedSubVars.add(node.name.text);
+      } else if (ts.isObjectBindingPattern(node.name)) {
+        for (const el of node.name.elements) {
+          const propName =
+            el.propertyName && (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName))
+              ? el.propertyName.text
+              : ts.isIdentifier(el.name)
+                ? el.name.text
+                : '';
+          if (propName === 'status' && ts.isIdentifier(el.name)) {
+            retrievedStatusVars.add(el.name.text);
+          }
+        }
+      }
+    }
+  });
+
+  if (retrievedSubVars.size === 0 && retrievedStatusVars.size === 0) {
+    return { verified: false, gated: false, retrievedSubVars, retrievedStatusVars };
+  }
+
+  // Track aliases copied from `sub.status` (e.g. `const subStatus = sub.status`)
+  walkAst(ts, bodyRoot, (node) => {
+    if (!node || isTypeOnlyAstNode(ts, node)) return false;
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      const init = unwrapExpr(ts, node.initializer);
+      if (init && ts.isPropertyAccessExpression(init) && init.name.text === 'status') {
+        const target = unwrapExpr(ts, init.expression);
+        if (target && ts.isIdentifier(target) && retrievedSubVars.has(target.text)) {
+          retrievedStatusVars.add(node.name.text);
+        }
+      }
+    }
+  });
+
+  let persistedRetrievedStatus = false;
+  let gatedOnRetrievedStatus = false;
+  let hasHardcodedEntitlementGrant = false;
+
+  const recordUsage = (node: any): void => {
+    const kind = classifyStatusReadUsage(ts, node, bodyRoot);
+    if (kind === 'gated') {
+      gatedOnRetrievedStatus = true;
+      persistedRetrievedStatus = true;
+    } else if (kind === 'persisted') {
+      persistedRetrievedStatus = true;
+    }
+  };
+
+  walkAst(ts, bodyRoot, (node) => {
+    if (!node || isTypeOnlyAstNode(ts, node)) return false;
+    if (ts.isPropertyAccessExpression(node) && node.name.text === 'status') {
+      const target = unwrapExpr(ts, node.expression);
+      if (target && ts.isIdentifier(target) && retrievedSubVars.has(target.text)) {
+        recordUsage(node);
+      }
+    } else if (
+      ts.isElementAccessExpression(node) &&
+      node.argumentExpression &&
+      (ts.isStringLiteral(node.argumentExpression) || ts.isNoSubstitutionTemplateLiteral(node.argumentExpression)) &&
+      node.argumentExpression.text === 'status'
+    ) {
+      const target = unwrapExpr(ts, node.expression);
+      if (target && ts.isIdentifier(target) && retrievedSubVars.has(target.text)) {
+        recordUsage(node);
+      }
+    } else if (ts.isIdentifier(node) && retrievedStatusVars.has(node.text) && isIdentifierValueRead(ts, node)) {
+      recordUsage(node);
+    }
+
+    if (ts.isPropertyAssignment(node)) {
+      const propName =
+        ts.isIdentifier(node.name) || ts.isStringLiteral(node.name) ? node.name.text.toLowerCase() : '';
+      const val = unwrapExpr(ts, node.initializer);
+      if (
+        (propName === 'status' ||
+          propName === 'subscription_status' ||
+          propName === 'subscriptionstatus' ||
+          propName === 'plan' ||
+          propName === 'tier' ||
+          propName === 'entitlement') &&
+        val &&
+        (ts.isStringLiteral(val) || ts.isNoSubstitutionTemplateLiteral(val)) &&
+        /^(?:active|paid|trialing|pro|premium|enterprise|plus)$/i.test(val.text.trim())
+      ) {
+        hasHardcodedEntitlementGrant = true;
+      } else if (
+        /^(?:ispro|is_pro|issubscribed|is_subscribed|hasaccess|has_access|paid|ispaid|is_paid|active|isactive|is_active|entitled|isentitled)$/.test(
+          propName
+        ) &&
+        val &&
+        val.kind === ts.SyntaxKind.TrueKeyword
+      ) {
+        hasHardcodedEntitlementGrant = true;
+      }
+    }
+  });
+
+  return {
+    verified: (persistedRetrievedStatus || gatedOnRetrievedStatus) && !hasHardcodedEntitlementGrant,
+    gated: gatedOnRetrievedStatus && !hasHardcodedEntitlementGrant,
+    retrievedSubVars,
+    retrievedStatusVars
+  };
+}
+
+function astNodePersistsRetrievedSubscriptionStatus(ts: any, bodyRoot: any): boolean {
+  return analyzeRetrievedSubscriptionStatusUsage(ts, bodyRoot).verified;
+}
+
 function astNodeChecksPaymentStatus(ts: any, fnOrBodyNode: any): boolean {
   const bodyRoot = fnOrBodyNode?.body ?? fnOrBodyNode;
   const aliases = new Set<string>(['payment_status']);
@@ -513,7 +738,8 @@ function astNodeChecksPaymentStatus(ts: any, fnOrBodyNode: any): boolean {
       return 'stop';
     }
   });
-  return found;
+  if (found) return true;
+  return astNodePersistsRetrievedSubscriptionStatus(ts, bodyRoot);
 }
 
 function resolveLocalFunctionNode(bindings: ModuleBindings, startName: string): { resolvedName: string; fnNode: any } | null {
@@ -830,7 +1056,23 @@ function collectCheckoutFulfillmentScopes(ts: any, sourceFile: any): any[] {
         }
         cur = cur.parent;
       }
-      if (!matched) addScope(sourceFile);
+      if (!matched) {
+        // Skip allowlist/config arrays or Sets (e.g. `new Set(['checkout.session.completed'])`)
+        // so unrelated switch cases in the same file are not dragged into checkoutScopes.
+        let p = node.parent;
+        let inCollectionLiteral = false;
+        while (p && p !== sourceFile) {
+          if (ts.isArrayLiteralExpression(p)) {
+            inCollectionLiteral = true;
+            break;
+          }
+          if (ts.isBlock(p) || ts.isSwitchStatement(p) || ts.isIfStatement(p)) break;
+          p = p.parent;
+        }
+        if (!inCollectionLiteral) {
+          addScope(sourceFile);
+        }
+      }
     } else if (
       ts.isCallExpression(node) &&
       ts.isPropertyAccessExpression(node.expression) &&
@@ -867,6 +1109,21 @@ function analyzeCheckoutFulfillmentDelegation(
   const { ts, sourceFile } = callerBindings;
   const bindingsCache = new Map<string, ModuleBindings | null>();
   const checkoutScopes = collectCheckoutFulfillmentScopes(ts, sourceFile);
+  if (
+    checkoutScopes.length > 0 &&
+    checkoutScopes.every((scopeNode) => {
+      const subUsage = analyzeRetrievedSubscriptionStatusUsage(ts, scopeNode);
+      if (subUsage.gated) return true;
+      if (subUsage.verified) {
+        // Only short-circuit when there are no separate unverified fulfillment helper calls in the same scope
+        const scopeText = scopeNode.getText(sourceFile);
+        return !FULFILL_CALL_RE.test(scopeText);
+      }
+      return astNodeChecksPaymentStatus(ts, scopeNode);
+    })
+  ) {
+    return { allDelegatedCallsVerified: true, hasCheckoutScopeDirectDbWrite: false };
+  }
   const hasCheckoutScopeDirectDbWrite = checkoutScopes.some((scopeNode) =>
     hasRealDbWrite(scopeNode.getText(sourceFile))
   );
@@ -968,13 +1225,22 @@ function analyzeCheckoutFulfillmentDelegation(
   };
 }
 
+function maskStringLiteralsForCodeScan(code: string): string {
+  return code.replace(
+    /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`/g,
+    (m) => m.replace(/[^\r\n]/g, ' ')
+  );
+}
+
 function hasRealDbWrite(code: string): boolean {
-  // Ignore Stripe SDK API calls (e.g. stripe.checkout.sessions.create, stripe.customers.update)
-  const withoutStripeApiCalls = code.replace(
+  if (SQL_WRITE_RE.test(code)) return true;
+  // Ignore prose inside string literals (e.g. docs/UI copy mentioning `profiles.update(body)`)
+  // and ignore Stripe SDK API calls (e.g. stripe.checkout.sessions.create, stripe.customers.update)
+  const withoutStringsAndStripeApiCalls = maskStringLiteralsForCodeScan(code).replace(
     /\bstripe\.[a-zA-Z0-9_.]+\.(?:create|update|del|cancel|retrieve|list)\s*\(/gi,
     ' '
   );
-  return DB_WRITE_RE.test(withoutStripeApiCalls);
+  return DB_METHOD_WRITE_RE.test(withoutStringsAndStripeApiCalls);
 }
 const BILLING_AUTH_CHECK_RE =
   /\b(?:getUser|getSession|getServerSession|currentUser|requireAuth|requireSession|verifySession|verifyJwt|verifyToken|auth\.protect|auth\.api\.getSession|authenticateRequest|constructEvent(?:Async)?)\s*\(|\b(?:req|request)\.headers\.get\s*\(\s*['"]authorization['"]|\breq\.user\b|\bctx\.session\b|\bctx\.user\b/i;
@@ -1209,9 +1475,14 @@ export const billingWebhookReplayChecks: ProdWeldRepoAuditor = {
         });
       }
 
+      const isFrontendUiComponent =
+        /\.(?:tsx|jsx)$/i.test(normPath) &&
+        !WEBHOOK_PATH_RE.test(normPath) &&
+        !HTTP_ROUTE_CTX_RE.test(code);
+
       // 2. Stripe checkout fulfillment without payment_status check
       CHECKOUT_FULFILL_EVENT_RE.lastIndex = 0;
-      const checkoutMatch = CHECKOUT_FULFILL_EVENT_RE.exec(code);
+      const checkoutMatch = !isFrontendUiComponent ? CHECKOUT_FULFILL_EVENT_RE.exec(code) : null;
       if (checkoutMatch) {
         const isPureRetrieveHelper =
           checkoutMatch[0].includes('retrieve') &&
@@ -1219,7 +1490,7 @@ export const billingWebhookReplayChecks: ProdWeldRepoAuditor = {
           !FULFILL_CALL_RE.test(extractEnclosingScope(code, checkoutMatch.index, 220, 260));
         const directDbWrite = hasRealDbWrite(code);
         const delegation =
-          FULFILL_CALL_RE.test(code)
+          directDbWrite || FULFILL_CALL_RE.test(code)
             ? analyzeCheckoutFulfillmentDelegation(normPath, code, codeByKey, normPathByKey)
             : { allDelegatedCallsVerified: false, hasCheckoutScopeDirectDbWrite: directDbWrite };
         const delegatesToVerifiedFulfillHelper =
@@ -1249,7 +1520,7 @@ export const billingWebhookReplayChecks: ProdWeldRepoAuditor = {
 
       // 3. Stripe subscription grant webhook missing cancellation/failure revocation sync (repo-wide check)
       SUB_GRANT_EVENT_RE.lastIndex = 0;
-      const subGrantMatch = SUB_GRANT_EVENT_RE.exec(code);
+      const subGrantMatch = !isFrontendUiComponent ? SUB_GRANT_EVENT_RE.exec(code) : null;
       if (
         subGrantMatch &&
         SUB_STATE_MUTATION_RE.test(code) &&

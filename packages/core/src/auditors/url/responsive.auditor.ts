@@ -6,8 +6,8 @@ import { SEMANTIC_DOM_SNAPSHOT_SCRIPT } from '../../report/semanticDomDiff.js';
 
 const VIEWPORTS = [
   { name: 'desktop', width: 1440, height: 900, checkTapTargets: false },
-  { name: 'split-screen', width: 1024, height: 768, checkTapTargets: true },
-  { name: 'tablet', width: 768, height: 1024, checkTapTargets: true },
+  { name: 'split-screen', width: 1024, height: 768, checkTapTargets: false },
+  { name: 'tablet', width: 768, height: 1024, checkTapTargets: false },
   { name: 'mobile', width: 390, height: 844, checkTapTargets: true }
 ] as const;
 
@@ -60,8 +60,8 @@ interface SecondaryTabTouchIssue {
   isSvg: boolean;
 }
 
-function buildViewportProbeScript(checkTapTargets: boolean, vpName: string): string {
-  return `((checkTapTargets, vpName) => {
+function buildViewportProbeScript(checkTapTargets: boolean, vpName: string, minTapPx = 23.5): string {
+  return `((checkTapTargets, vpName, minTapPx) => {
   const scrollWidth = document.documentElement.scrollWidth;
   const innerWidth = window.innerWidth;
   const tinyTargets = [];
@@ -79,44 +79,89 @@ function buildViewportProbeScript(checkTapTargets: boolean, vpName: string): str
   };
 
   if (checkTapTargets) {
-    const PROSE_PARENTS = new Set(['P', 'LI', 'TD', 'TH', 'DD', 'DT', 'BLOCKQUOTE', 'FIGCAPTION']);
     const selectors = 'button, a[href], input:not([type="hidden"]), select, textarea, [role="button"]';
     const els = [...document.querySelectorAll(selectors)];
     for (const el of els) {
       const style = window.getComputedStyle(el);
       const rect = el.getBoundingClientRect();
       if (!isVisible(el, style, rect)) continue;
-      const parentEl = el.parentElement;
-      const parentTag = parentEl ? parentEl.tagName : '';
-      const hasProseText =
-        parentEl &&
-        [...parentEl.childNodes].some(
-          (n) => n.nodeType === 3 && (n.textContent || '').replace(/[·•|,\\s]/g, '').length > 0
-        );
-      const isInlineProseLink =
-        el.tagName === 'A' &&
-        style.display === 'inline' &&
-        !el.closest('nav') &&
-        (parentTag === 'P' || (PROSE_PARENTS.has(parentTag) && Boolean(hasProseText)));
-      if (isInlineProseLink) continue;
 
-      if (rect.height < 43.5 || rect.width < 43.5) {
-        const label =
-          (el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 40) ||
-          el.getAttribute('aria-label') ||
-          el.tagName.toLowerCase();
-        const isSvgRoleBtn = Boolean(el.closest('svg')) && el.getAttribute('role') === 'button';
-        if (isSvgRoleBtn) {
+      const isSvgRoleBtn = Boolean(el.closest('svg')) && el.getAttribute('role') === 'button';
+      if (isSvgRoleBtn) {
+        if (rect.height < 43.5 || rect.width < 43.5) {
+          const label =
+            (el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 40) ||
+            el.getAttribute('aria-label') ||
+            el.tagName.toLowerCase();
           if (svgTinyTargets.length < 10) {
             svgTinyTargets.push({ label, w: Math.round(rect.width), h: Math.round(rect.height) });
           }
-        } else {
+        }
+        if (tinyTargets.length >= 10 && svgTinyTargets.length >= 10) break;
+        continue;
+      }
+
+      // WCAG 2.2 AA SC 2.5.8 Inline exception: exempt inline text links constrained by line-height
+      // (including plain unstyled text-only <a> links inside flex/block wrappers with no button styling or icon children)
+      const linkText = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+      const hasTransparentBgOf = (s) =>
+        !s.backgroundColor ||
+        s.backgroundColor === 'transparent' ||
+        s.backgroundColor === 'rgba(0, 0, 0, 0)';
+      const hasNoBorderOf = (s) =>
+        parseFloat(s.borderTopWidth || '0') === 0 &&
+        parseFloat(s.borderBottomWidth || '0') === 0 &&
+        parseFloat(s.borderLeftWidth || '0') === 0 &&
+        parseFloat(s.borderRightWidth || '0') === 0;
+      const hasOnlyPlainTextChildren = () => {
+        if (el.children.length === 0) return true;
+        if (el.querySelector('img, svg, canvas, video, picture, iframe')) return false;
+        for (const child of el.querySelectorAll('*')) {
+          const cst = window.getComputedStyle(child);
+          if (!hasTransparentBgOf(cst) || !hasNoBorderOf(cst)) return false;
+        }
+        return true;
+      };
+      const isPlainTextOnlyAnchor =
+        el.tagName === 'A' &&
+        linkText.length >= 2 &&
+        hasTransparentBgOf(style) &&
+        hasNoBorderOf(style) &&
+        rect.width >= 44 &&
+        hasOnlyPlainTextChildren();
+      const isInlineTextLink =
+        el.tagName === 'A' &&
+        linkText.length >= 2 &&
+        (style.display === 'inline' || isPlainTextOnlyAnchor);
+      if (isInlineTextLink) continue;
+
+      // WCAG 2.2 AA SC 2.5.8 minimum target size: 24x24 CSS px on mobile touch viewports
+      if (rect.height < minTapPx || rect.width < minTapPx) {
+        const label =
+          linkText.slice(0, 40) ||
+          el.getAttribute('aria-label') ||
+          el.getAttribute('title') ||
+          el.tagName.toLowerCase();
+        if (tinyTargets.length < 10) {
           tinyTargets.push({ label, w: Math.round(rect.width), h: Math.round(rect.height) });
         }
         if (tinyTargets.length >= 10 && svgTinyTargets.length >= 10) break;
       }
     }
   }
+
+  const SR_ONLY_CLASS_RE = /(?:^|\\s)(?:sr-only|visually-hidden|govuk-visually-hidden|screen-reader-text|screen-reader-only|u-visually-hidden|a11y-hidden)(?:\\s|$)/i;
+  const isVisuallyHiddenEl = (node, nodeStyle) => {
+    if (!node || !nodeStyle) return false;
+    const cls = typeof node.className === 'string' ? node.className : '';
+    if (cls && SR_ONLY_CLASS_RE.test(cls)) return true;
+    if (nodeStyle.clip === 'rect(0px, 0px, 0px, 0px)' || nodeStyle.clipPath === 'inset(50%)') return true;
+    const w = parseFloat(nodeStyle.width || '99');
+    const h = parseFloat(nodeStyle.height || '99');
+    if (w <= 1.5 && h <= 1.5 && (nodeStyle.overflow === 'hidden' || nodeStyle.overflowX === 'hidden')) return true;
+    if (Math.abs(parseFloat(nodeStyle.textIndent || '0')) >= 100) return true;
+    return false;
+  };
 
   // 1. Clipped non-scrolling containers (overflow-x: hidden|clip with scrollWidth > clientWidth + 2)
   const clipCandidates = document.querySelectorAll('div, section, article, aside, p, h1, h2, h3, h4, h5, h6, span, li, td, th, button, a, label');
@@ -126,12 +171,56 @@ function buildViewportProbeScript(checkTapTargets: boolean, vpName: string): str
     if (st.overflowX !== 'hidden' && st.overflowX !== 'clip') continue;
     if (st.textOverflow === 'ellipsis') continue;
     if (el.clientWidth <= 4 || el.scrollWidth <= el.clientWidth + 2) continue;
+    if (isVisuallyHiddenEl(el, st)) continue;
     const r = el.getBoundingClientRect();
     if (!isVisible(el, st, r)) continue;
     const txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
     if (!txt) continue;
     // Skip root wrappers whose overflow is already reported by documentElement scrollWidth
     if (el === document.body || el === document.documentElement) continue;
+    // Exempt containers whose overflow comes solely from sr-only / visually-hidden descendants (e.g., icon buttons with hidden screen-reader text)
+    let hasHiddenDescendant = false;
+    let visibleContentOverflows = false;
+    const hiddenAncestors = new Set();
+    for (const desc of el.querySelectorAll('*')) {
+      let insideHidden = false;
+      let anc = desc.parentElement;
+      while (anc && anc !== el) {
+        if (hiddenAncestors.has(anc)) {
+          insideHidden = true;
+          break;
+        }
+        anc = anc.parentElement;
+      }
+      if (insideHidden) continue;
+      const dst = window.getComputedStyle(desc);
+      if (isVisuallyHiddenEl(desc, dst)) {
+        hasHiddenDescendant = true;
+        hiddenAncestors.add(desc);
+      } else {
+        const dr = desc.getBoundingClientRect();
+        if (dr.width > 1 && dr.height > 1 && (dr.right > r.right + 2 || dr.left < r.left - 2)) {
+          visibleContentOverflows = true;
+        }
+      }
+    }
+    if (hasHiddenDescendant && !visibleContentOverflows) {
+      let directTextOverflows = false;
+      for (const cn of el.childNodes) {
+        if (cn.nodeType === 3 && (cn.textContent || '').trim().length > 0) {
+          try {
+            const range = document.createRange();
+            range.selectNodeContents(cn);
+            const tr = range.getBoundingClientRect();
+            if (tr.right > r.right + 2 || tr.left < r.left - 2) {
+              directTextOverflows = true;
+              break;
+            }
+          } catch {}
+        }
+      }
+      if (!directTextOverflows) continue;
+    }
     // Skip if a child itself is also clipped (report deepest clipped node)
     let childClipped = false;
     for (const child of el.children) {
@@ -596,7 +685,7 @@ function buildViewportProbeScript(checkTapTargets: boolean, vpName: string): str
   }
 
   return { scrollWidth, innerWidth, innerHeight, tinyTargets, svgTinyTargets, collisions, stickyChromeHeight, initialScrollY, hasUrlHash, statefulControls, workspaceFoldStarvation, desktopInteractionHints };
-})(${checkTapTargets ? 'true' : 'false'}, ${JSON.stringify(vpName)})`;
+})(${checkTapTargets ? 'true' : 'false'}, ${JSON.stringify(vpName)}, ${minTapPx})`;
 }
 
 const SECONDARY_TAB_TOUCH_PROBE_SCRIPT = `(async () => {
@@ -857,19 +946,24 @@ export const auditor: ProdWeldUrlAuditor = {
 
       if (vp.checkTapTargets) {
         checksEvaluated++;
+        const MAX_TAP_TARGETS_PER_VIEWPORT = 5;
         const tinyTargets = Array.isArray(probe.tinyTargets) ? probe.tinyTargets : [];
-        for (const [idx, target] of tinyTargets.entries()) {
+        const visibleTargets = tinyTargets.slice(0, MAX_TAP_TARGETS_PER_VIEWPORT);
+        const remainingCount = Math.max(0, tinyTargets.length - visibleTargets.length);
+        for (const [idx, target] of visibleTargets.entries()) {
+          const isLastWithMore = remainingCount > 0 && idx === visibleTargets.length - 1;
+          const moreSuffix = isLastWithMore ? ` (+ ${remainingCount} more)` : '';
           findings.push({
             id: `responsive-tap-${vp.name}-${idx}`,
             auditorId: 'responsive',
             bugClass: 'undersized-tap-target',
-            severity: 'P1',
-            title: `Undersized ${vp.name} tap target: "${target.label}" (${target.w}×${target.h}px)`,
-            detail: `Interactive controls on ${vp.name} (${vp.width}×${vp.height}) should meet the 44×44px minimum touch target for usability and WCAG compliance.`,
-            evidence: `${target.w}px × ${target.h}px on ${vp.width}×${vp.height} viewport`,
+            severity: 'P2',
+            title: `Undersized ${vp.name} tap target: "${target.label}" (${target.w}×${target.h}px)${moreSuffix}`,
+            detail: `Interactive controls on ${vp.name} (${vp.width}×${vp.height}) should meet the WCAG 2.2 AA 24×24px minimum touch target size for mobile usability.${isLastWithMore ? ` ${remainingCount} additional undersized tap target(s) on this viewport were rolled into this summary to keep the scorecard readable.` : ''}`,
+            evidence: `${target.w}px × ${target.h}px on ${vp.width}×${vp.height} viewport${moreSuffix}`,
             url: ctx.url,
             viewport: `${vp.width}x${vp.height}`,
-            recommendation: 'Increase min-height and min-width (or padding) to at least 44px across mobile, tablet, and split-screen viewports.'
+            recommendation: 'Increase min-height and min-width (or padding) to at least 24×24px (44×44px recommended for primary CTAs) on mobile touch viewports.'
           });
         }
       }
@@ -1026,7 +1120,7 @@ export const auditor: ProdWeldUrlAuditor = {
                 await ctx.page.goto(qTab.url, { waitUntil: 'load', timeout: 10000 });
                 await ctx.page.waitForTimeout(80);
                 const qProbe = await ctx.page.evaluate<ViewportProbePayload>(
-                  buildViewportProbeScript(true, 'mobile')
+                  buildViewportProbeScript(true, 'mobile', 43.5)
                 );
                 for (const t of qProbe.tinyTargets ?? []) {
                   secondaryIssues.push({

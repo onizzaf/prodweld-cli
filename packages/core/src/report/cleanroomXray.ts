@@ -21,6 +21,30 @@ export interface CleanroomXrayResult {
 }
 
 const INTERNAL_TOOL_LEAKS_RE = /\b(?:antigravity|playwright|axe-core|semgrep|vitest|chromium)\b/i;
+const PRIVATE_PATH_OR_CONFIG_LEAKS: ReadonlyArray<{ label: string; re: RegExp }> = [
+  { label: 'Windows user path', re: new RegExp('[A-Za-z]:(?:\\\\\\\\|[\\\\/])[Uu]sers(?:\\\\\\\\|[\\\\/])[^\\\\/\\s"]+') },
+  { label: 'POSIX home path', re: new RegExp('/(?:Users|home)/[^/\\s"]+') },
+  { label: 'cloud-drive path', re: new RegExp('\\bOne' + 'Drive\\b', 'i') },
+  {
+    label: 'hidden agent config dir',
+    re: new RegExp(
+      '(?:^|[\\\\/\\s"\'\\x60(\\[])\\.(?:' +
+        'gem' +
+        'ini|' +
+        'clau' +
+        'de|' +
+        'co' +
+        'dex|' +
+        'cur' +
+        'sor)(?=$|[\\\\/\\s"\'\\x60),:;\\]])',
+      'i'
+    )
+  },
+  {
+    label: 'agent scratch UUID path',
+    re: new RegExp('\\bbr' + 'ain(?:\\\\\\\\|[\\\\/])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\b', 'i')
+  }
+];
 const PLACEHOLDER_LEAK_RE = /\b(?:TODO|TBD)\s*:|\{\{[A-Z0-9_]{3,}\}\}/;
 const RELATIVE_LINK_RE = /(?:href|src)=["'](\.\/[^"'#?]+|[^"'#?:/]+\.(?:html|pdf|svg|png|json|md))["']/gi;
 
@@ -126,6 +150,16 @@ export function verifyCleanroomPack(options: CleanroomXrayOptions): CleanroomXra
         if (options.publicMode && INTERNAL_TOOL_LEAKS_RE.test(text)) {
           const hit = INTERNAL_TOOL_LEAKS_RE.exec(text)?.[0];
           errors.push(`Internal tool-name leak ("${hit}") found in public pack file ${rel}.`);
+        }
+        if (options.publicMode) {
+          for (const check of PRIVATE_PATH_OR_CONFIG_LEAKS) {
+            const hit = check.re.exec(text)?.[0];
+            if (hit) {
+              errors.push(
+                `Private path/config leak (${check.label}: "${hit.trim()}") found in public pack file ${rel}.`
+              );
+            }
+          }
         }
         if (ext === '.html') {
           RELATIVE_LINK_RE.lastIndex = 0;

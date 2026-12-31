@@ -5,18 +5,24 @@ on:
     - cron: '0 13 * * 1' # Mondays 8:00 AM ET
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   watch:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
         with:
           node-version: '22'
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - name: Restore previous watch-state.json baseline
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .prodweld/
           key: prodweld-watch-${{ github.ref }}-${{ github.run_id }}
@@ -45,12 +51,11 @@ jobs:
           elif node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts.prodweld ? 0 : 1)"; then
             npm run prodweld -- "${WATCH_ARGS[@]}"
           else
-            echo "::error::ProdWeld CLI not found. Vendor .prodweld/prodweld.mjs (or dist/prodweld.mjs) or configure package.json scripts.prodweld." >&2
-            exit 1
+            npx -y prodweld "${WATCH_ARGS[@]}"
           fi
       - name: Upload Drift Alert Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: prodweld-drift-report
           path: out/watch/

@@ -163,6 +163,23 @@ export function parseCspDirectives(policy: string): Map<string, string[]> {
   return directives;
 }
 
+/**
+ * Case-preserving variant of `parseCspDirectives` (lowercases directive names only,
+ * preserving exact base64 case sensitivity for `'nonce-...'` and `'sha256/384/512-...'` tokens).
+ */
+export function parseCspDirectivesRaw(policy: string): Map<string, string[]> {
+  const directives = new Map<string, string[]>();
+  for (const rawDirective of policy.split(';')) {
+    const trimmed = rawDirective.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(/\s+/).filter(Boolean);
+    const name = parts[0]?.toLowerCase();
+    if (!name || directives.has(name)) continue;
+    directives.set(name, parts.slice(1));
+  }
+  return directives;
+}
+
 function hasHttpFrameAncestorsOrXfo(httpHeaders?: Record<string, string>): boolean {
   const xfo = getHeaderCI(httpHeaders, 'x-frame-options');
   if (xfo && xfo.trim().length > 0) return true;

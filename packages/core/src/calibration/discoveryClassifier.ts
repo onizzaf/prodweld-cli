@@ -3,6 +3,7 @@
  * Safe to import from Node CLI, Vite browser bundles, and Cloudflare Pages Functions.
  */
 import { BUG_CLASS_FAMILY_MAP } from '../exchange/bugClassFamilyMap.js';
+import { classifyGapLane } from '../exchange/gapLaneRouter.js';
 import type { ExchangeGapStatus, ExchangeSeverity } from '../exchange/schema.js';
 import {
   AUDITOR_PROPRIETARY_REGISTRY,
@@ -39,6 +40,8 @@ export interface DiscoveryCandidateInput {
   status?: ExchangeGapStatus;
   discoveredAt?: string;
   ecosystem?: string;
+  whyMissed?: string;
+  generalizable?: boolean;
 }
 
 export interface DiscoveryClassifierContext {
@@ -105,7 +108,7 @@ const DEFAULT_CWE_TOKENS: Readonly<Record<string, readonly string[]>> = {
   'CWE-116': ['xss-sink', 'csv-formula-injection', 'mv3-content-script-unsafe-dom', 'unsafe-template-compiler-sink'],
   'CWE-200': ['secret', 'env', 'leak', 'token'],
   'CWE-287': ['jwt', 'oauth', 'auth'],
-  'CWE-290': ['host-header-dns-rebinding', 'dns-rebinding-unguarded-local-server', 'local-server-missing-host-or-token-guard'],
+  'CWE-290': ['host-header-dns-rebinding', 'dns-rebinding-unguarded-local-server', 'local-server-missing-host-or-token-guard', 'spoofable-ip-header-trust'],
   'CWE-295': ['tls-verification-disabled', 'expiring-tls-cert', 'mixed-content-asset'],
   'CWE-306': ['missing-auth', 'unauthenticated'],
   'CWE-311': ['tls-verification-disabled', 'db-backup-and-connection-safety-gap', 'missing-hsts'],
@@ -117,7 +120,8 @@ const DEFAULT_CWE_TOKENS: Readonly<Record<string, readonly string[]>> = {
   'CWE-352': ['csrf', 'origin'],
   'CWE-367': ['path-prefix-traversal', 'webhook-missing-idempotency'],
   'CWE-384': ['session-fixation'],
-  'CWE-400': ['rate-limit', 'unbounded', 'redos'],
+  'CWE-400': ['rate-limit', 'unbounded', 'redos', 'unbounded-response-stream-and-callback-ordering'],
+  'CWE-436': ['spoofable-ip-header-trust', 'host-header-dns-rebinding', 'untrusted-host-header-url'],
   'CWE-407': ['redos-catastrophic-regex', 'redos'],
   'CWE-434': ['unsafe-file-upload'],
   'CWE-494': ['missing-or-invalid-sri', 'github-actions-unpinned-sha', 'unpinned-git-or-url-dependency', 'mcp-tool-rug-pull-unpinned'],
@@ -146,8 +150,14 @@ const DEFAULT_CWE_TOKENS: Readonly<Record<string, readonly string[]>> = {
   'CWE-1336': ['js-template-sandbox-escape', 'unsafe-template-compiler-sink', 'xss-sink', 'code-injection']
 };
 
+const OUT_OF_SCOPE_APPLIANCE_RE =
+  /\b(?:cisco|fortinet|fortios|fortigate|fortimanager|fortianalyzer|palo\s*alto|pan-os|ivanti|pulse[- ]secure|sonicwall|sma\s*\d{3,4}|citrix|netscaler|juniper|mikrotik|f5\s+big-ip|big-ip|check\s+point\s+(?:security|vpn|firewall|gateway|quantum|gaia)|watchguard|barracuda|sophos|zyxel|d-link|tp-?link|netgear|ubiquiti|qnap|synology|hikvision|dahua|vmware|esxi|vcenter|mitel|micollab|papercut|print\s+management|ssl\s+vpn|(?:vpn|network|security|hardware)\s+appliance|solarwinds|moveit|screenconnect|connectwise|wordpress|drupal|joomla|magento|sharepoint|microsoft\s+exchange|zimbra|confluence|jira|coldfusion|weblogic|sap\s+netweaver|oracle\s+e-business|(?<!\.)php)\b/i;
+
+const OUT_OF_SCOPE_NATIVE_CODEC_RE =
+  /\b(?:pillow|ujson|imagemagick|libpng|libtiff|libjpeg|libwebp|freetype|ffmpeg\s+codec)\b/i;
+
 const OUT_OF_SCOPE_NATIVE_RE =
-  /\b(?:btrfs|ext4|xfs|linux\s+kernel|netfilter|ioctl|use[- ]after[- ]free|double[- ]free|heap[- ]buffer[- ]overflow|stack[- ]buffer[- ]overflow|out[- ]of[- ]bounds\s+(?:read|write)|null\s+pointer\s+dereference|pillow|imagemagick|libpng|libtiff|libjpeg|libwebp|freetype|ffmpeg\s+codec|firmware|bios|uefi|kernel\s+driver|hardware\s+trap|integer\s+(?:overflow|underflow)\s+in\s+c|gpu\s+driver|memory\s+corruption)\b/i;
+  /\b(?:btrfs|ext4|xfs|linux\s+kernel|netfilter|ioctl|use[- ]after[- ]free|double[- ]free|heap[- ]buffer[- ]overflow|stack[- ]buffer[- ]overflow|out[- ]of[- ]bounds\s+(?:read|write)|null\s+pointer\s+dereference|firmware|bios|uefi|kernel\s+driver|hardware\s+trap|integer\s+(?:overflow|underflow)\s+in\s+c|gpu\s+driver|memory\s+corruption)\b/i;
 
 const WEB_AI_RELEVANCE_HIGH_RE =
   /\b(?:javascript|typescript|node\.?js|next\.?js|react|vite|express|fastify|hono|cloudflare|worker|graphql|trpc|oauth|jwt|webhook|stripe|mcp|llm|rag|prompt|template|sandbox|vm2|dns\s+rebind|host\s+header|ssrf|idor|csrf|cors|websocket|postmessage|python|fastapi|django|flask|api|http|browser|cookie|session|secret|token)\b/i;
@@ -280,6 +290,8 @@ const BUG_CLASS_TO_AUDITOR_HINT: Readonly<Record<string, string>> = {
   'unsafe-template-compiler-sink': 'injection-and-upload',
   'untrusted-host-header-url': 'api-abuse-cors',
   'dns-rebinding-unguarded-local-server': 'api-abuse-cors',
+  'spoofable-ip-header-trust': 'api-abuse-cors',
+  'unbounded-response-stream-and-callback-ordering': 'edge-cache-and-resilience',
   'secret-exposure': 'secrets',
   'committed-env': 'secrets',
   'log-secret-leakage': 'secrets',
@@ -467,9 +479,56 @@ export function classifyDiscoveryCandidate(
   if (input.sourceKind === 'weldlab-recall-gap' && !evidenceBadges.includes('WeldLab')) evidenceBadges.push('WeldLab');
   if (input.sourceKind === 'weldrelay-gap-proposal' && !evidenceBadges.includes('WeldRelay')) evidenceBadges.push('WeldRelay');
 
-  // 1. Filter native C/kernel/hardware noise
+  // 0. Honor explicit operator out-of-scope dismissal
+  if (input.status === 'wont-fix') {
+    return {
+      id: input.id,
+      sourceKind: input.sourceKind,
+      sourceId: input.sourceId,
+      title: cleanPublicSummary(input.title),
+      bucket: 'OUT_OF_SCOPE_NOISE',
+      signalScore: 0,
+      severity: input.severity,
+      count: Math.max(1, input.count),
+      ...(cweUpper ? { cweId: cweUpper } : {}),
+      ruleFamily,
+      reason: 'Dismissed as out of scope by operator triage.',
+      evidenceBadges: evidenceBadges.slice(0, 6),
+      sanitizedSummary,
+      status: 'wont-fix',
+      discoveredAt
+    };
+  }
+
+  // 1a. Unconditionally filter enterprise appliances, legacy CMS, and PHP/out-of-lane server advisories
+  // even when CVE text mentions generic web/API keywords (e.g., "REST API", "JSON:API", "web"),
+  // while never demoting already-implemented rules.
+  if (input.status !== 'implemented' && OUT_OF_SCOPE_APPLIANCE_RE.test(haystack)) {
+    return {
+      id: input.id,
+      sourceKind: input.sourceKind,
+      sourceId: input.sourceId,
+      title: cleanPublicSummary(input.title),
+      bucket: 'OUT_OF_SCOPE_NOISE',
+      signalScore: clampScore(Math.min(15, severityPoints(input.severity) * 0.25 + countPoints(input.count) * 0.2)),
+      severity: input.severity,
+      count: Math.max(1, input.count),
+      ...(cweUpper ? { cweId: cweUpper } : {}),
+      ruleFamily,
+      reason: 'Enterprise appliance, legacy CMS, or out-of-lane server advisory outside modern JS/TS/Python web and AI-app scope.',
+      evidenceBadges: evidenceBadges.slice(0, 6),
+      sanitizedSummary,
+      ...(input.status ? { status: input.status } : {}),
+      discoveredAt
+    };
+  }
+
+  // 1b. Filter native C/kernel/hardware and C-extension codec noise
   const hasWebAiRelevance = WEB_AI_RELEVANCE_HIGH_RE.test(haystack);
-  const isNativeNoise = OUT_OF_SCOPE_NATIVE_RE.test(haystack) && !hasWebAiRelevance;
+  const isNativeNoise =
+    input.status !== 'implemented' &&
+    (OUT_OF_SCOPE_NATIVE_CODEC_RE.test(haystack) ||
+      (OUT_OF_SCOPE_NATIVE_RE.test(haystack) && !hasWebAiRelevance));
   if (isNativeNoise) {
     return {
       id: input.id,
@@ -552,8 +611,36 @@ export function classifyDiscoveryCandidate(
     };
   }
 
-  // 3. Check if the gap extends an existing auditor's domain
-  const domainUpgrade = EXISTING_AUDITOR_DOMAIN_RULES.find((rule) => rule.pattern.test(haystack));
+  // 3. Delegate lane & target routing to gapLaneRouter.ts (single source of truth)
+  const lane = classifyGapLane(
+    {
+      schemaVersion: 'audit-exchange/v1',
+      gapId: input.sourceId || input.id,
+      sourceTool: input.sourceKind,
+      discoveredAt,
+      severity: input.severity,
+      ruleFamily,
+      suggestedRuleId: input.suggestedRuleId ?? ruleFamily,
+      title: input.title,
+      genericPattern: input.summary,
+      whyMissed: input.whyMissed ?? '',
+      sanitizedExample: '',
+      generalizable: input.generalizable ?? true,
+      status: input.status ?? 'proposed',
+      seenCount: Math.max(1, input.count)
+    },
+    (ctx.catalogRuleIds ?? []).map((entry) => ({
+      ruleId: entry.ruleId,
+      ruleFamily: entry.ruleFamily,
+      tier: 'push',
+      description:
+        entry.auditorId && Object.hasOwn(AUDITOR_PROPRIETARY_REGISTRY, entry.auditorId)
+          ? `${AUDITOR_PROPRIETARY_REGISTRY[entry.auditorId]!.name} — ${entry.ruleFamily}`
+          : entry.ruleFamily,
+      aliases: []
+    }))
+  );
+
   const forgeChains = inferForgeChainsForText(haystack);
   const fusionBonus = forgeChains.length >= 2 ? 15 : forgeChains.length === 1 ? 10 : 0;
   const score = clampScore(
@@ -563,10 +650,33 @@ export function classifyDiscoveryCandidate(
       fusionBonus
   );
 
-  if (domainUpgrade) {
-    const targetProprietaryName = mapAuditorIdToProprietaryName(domainUpgrade.auditorId);
-    const mergedChains = [...new Set([...domainUpgrade.forgeChains, ...forgeChains])];
-    const proposedBugClass = toKebabSlug(input.suggestedRuleId ?? ruleFamily);
+  if (lane.laneVerdict === 'out-of-lane-niche') {
+    return {
+      id: input.id,
+      sourceKind: input.sourceKind,
+      sourceId: input.sourceId,
+      title: cleanPublicSummary(input.title),
+      bucket: 'OUT_OF_SCOPE_NOISE',
+      signalScore: clampScore(Math.min(20, score)),
+      severity: input.severity,
+      count: Math.max(1, input.count),
+      ...(cweUpper ? { cweId: cweUpper } : {}),
+      ruleFamily,
+      reason: lane.rationale,
+      evidenceBadges: evidenceBadges.slice(0, 6),
+      sanitizedSummary,
+      ...(input.status ? { status: input.status } : {}),
+      discoveredAt
+    };
+  }
+
+  if (lane.laneVerdict === 'in-lane-upgrade' && lane.recommendedTargetAuditorId) {
+    const targetAuditorId = lane.recommendedTargetAuditorId;
+    const domainUpgrade = EXISTING_AUDITOR_DOMAIN_RULES.find((rule) => rule.auditorId === targetAuditorId);
+    const targetProprietaryName =
+      lane.recommendedTargetProprietaryName ?? mapAuditorIdToProprietaryName(targetAuditorId);
+    const mergedChains = [...new Set([...(domainUpgrade?.forgeChains ?? []), ...forgeChains])];
+    const proposedBugClass = toKebabSlug(input.suggestedRuleId ?? lane.suggestedBugClass ?? ruleFamily);
     return {
       id: input.id,
       sourceKind: input.sourceKind,
@@ -578,10 +688,10 @@ export function classifyDiscoveryCandidate(
       count: Math.max(1, input.count),
       ...(cweUpper ? { cweId: cweUpper } : {}),
       ruleFamily,
-      reason: domainUpgrade.rationale,
-      targetAuditorId: domainUpgrade.auditorId,
+      reason: lane.rationale,
+      targetAuditorId,
       targetProprietaryName,
-      suggestedScope: AUDITOR_PROPRIETARY_REGISTRY[domainUpgrade.auditorId]?.scope ?? 'repo',
+      suggestedScope: AUDITOR_PROPRIETARY_REGISTRY[targetAuditorId]?.scope ?? 'repo',
       suggestedTier: input.severity === 'P0' ? 'fast' : 'push',
       suggestedBugClasses: [proposedBugClass],
       strengthensForgeChains: mergedChains,
@@ -620,7 +730,7 @@ export function classifyDiscoveryCandidate(
     count: Math.max(1, input.count),
     ...(cweUpper ? { cweId: cweUpper } : {}),
     ruleFamily,
-    reason: `No existing auditor owns "${ruleFamily}". Propose standalone ${suggestedProprietaryName} (${suggestedScope}/${suggestedTier}) to close this blind spot.`,
+    reason: lane.rationale,
     suggestedAuditorId,
     suggestedProprietaryName,
     suggestedScope,

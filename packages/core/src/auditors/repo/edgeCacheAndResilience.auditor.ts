@@ -6,6 +6,7 @@ import {
 } from '../../analysis/astHelper.js';
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
 import { crlfHashDriftChecks } from './checks/crlfHashDriftChecks.js';
+import { streamAndCallbackOrderChecks } from './checks/streamAndCallbackOrderChecks.js';
 import { findLineNumber, getStrippedCode } from './lexingHelpers.js';
 import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
 import { getProductionFiles, isEphemeralVerificationScriptPath } from '../../runner/posixPathUtils.js';
@@ -95,6 +96,59 @@ function extractEnclosingHandlerSnippet(
   return enclosing[0]!.node.getText(sourceFile);
 }
 
+function extractInnermostEnclosingScope(
+  stripped: string,
+  normPath: string,
+  matchIndex: number
+): string {
+  const parsed = parseSourceFile(normPath, stripped);
+  if (parsed) {
+    const { ts, sourceFile } = parsed;
+    let best: { span: number; text: string } | null = null;
+    walkAst(ts, sourceFile, (node) => {
+      if (
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node)
+      ) {
+        const start = node.getStart(sourceFile);
+        const end = node.getEnd();
+        if (matchIndex >= start && matchIndex <= end) {
+          const span = end - start;
+          if (!best || span < best.span) {
+            best = { span, text: node.getText(sourceFile) };
+          }
+        }
+      }
+    });
+    if (best) return (best as { span: number; text: string }).text;
+  }
+  const winStart = Math.max(0, matchIndex - 600);
+  const winEnd = Math.min(stripped.length, matchIndex + 600);
+  return stripped.slice(winStart, winEnd);
+}
+
+const MIME_LOOKUP_ENTRY_RE =
+  /['"`]\.?csv['"`]\s*:\s*['"`]text\/csv['"`]|case\s+['"`]\.?csv['"`]\s*:|['"`]\.?csv['"`]\s*,\s*['"`]text\/csv['"`]/i;
+const CSV_HTTP_CONTEXT_RE = /\b(?:content-type|setHeader|headers|Blob|Response)\b/i;
+
+function isLocalImportMetaAssetUrl(firstArg: string, stripped: string): boolean {
+  if (/^new\s+URL\s*\([\s\S]*\bimport\.meta\.url\b[\s\S]*\)$/.test(firstArg)) {
+    return true;
+  }
+  if (/^[A-Za-z_$][\w$]*$/.test(firstArg)) {
+    const declRe = new RegExp(
+      `\\b(?:const|let|var)\\s+${firstArg}\\s*=\\s*new\\s+URL\\s*\\([^;\\n]*\\bimport\\.meta\\.url\\b`
+    );
+    return declRe.test(stripped);
+  }
+  return false;
+}
+
+const REACT_UI_IMPORT_RE = /(?:from\s+|require\s*\(\s*)['"](?:react|preact\/compat|solid-js)['"]/;
+const JSX_COMPONENT_OR_SUSPENSE_RE = /<[A-Z][\w.]*|\bSuspense\b/;
+
 const SERVER_EDGE_PATH_RE =
   /(?:^|\/)(?:functions|api|server|routes?|controllers?|middleware|services?|workers?|edge)\//i;
 const SERVER_EDGE_SKIP_RE =
@@ -124,10 +178,322 @@ const INVALID_SIGNAL_RE = /\bsignal\s*:\s*(?:undefined|null|void\s+0)\b/;
 // Wave F0 additions in ArcBuffer:
 const NO_STORE_SET_RE = /['"`]cache-control['"`]\s*[,:]\s*['"`][^'"`]*no-store[^'"`]*['"`]/i;
 const GLOBAL_NO_STORE_MW_RE =
-  /(?:app|router)\.use\s*\(\s*(?:['"`][^'"`]*['"`]\s*,\s*)?(?:async\s*)?\(\s*_?req[^)]*res[^)]*next[^)]*\)\s*(?:=>|\{)[\s\S]{0,260}no-store[\s\S]{0,160}next\s*\(\s*\)/i;
+  /[A-Za-z_$][\w$]*\.use\s*\(\s*(?:['"`][^'"`]*['"`]\s*,\s*)?(?:async\s*)?\(\s*(?:_?req[^)]*res[^)]*next|c(?:tx)?\s*(?::[^,)]+)?,\s*next)[^)]*\)\s*(?:=>|\{)(?:[\s\S]{0,360}no-store[\s\S]{0,240}next\s*\(\s*\)|[\s\S]{0,240}next\s*\(\s*\)[\s\S]{0,360}no-store)/i;
 const SHARED_NO_STORE_HELPER_RE = /\b(?:setNoStore|sendNoStoreJson|jsonError|cloudJson|errorResponse)\s*\(/;
-const API_ERROR_STATUS_BRANCH_RE =
-  /(?:res\.status\s*\(\s*(4\d\d|5\d\d)\s*\)|new\s+Response\s*\([\s\S]{0,160}\bstatus\s*:\s*(4\d\d|5\d\d)\b|\(\s*(?:err|error)\s*(?::[^,)]+)?,\s*(?:_?req|request)\s*(?::[^,)]+)?,\s*(?:res|response)\s*(?::[^,)]+)?,\s*(?:_?next)\s*(?::[^,)]+)?\s*\)\s*(?:=>|\{))/g;
+const HANDLER_TOP_NO_STORE_STMT_RE =
+  /(?:\.(?:header|setHeader|set)\s*\(\s*['"`]cache-control['"`]\s*,\s*['"`][^'"`]*no-store[^'"`]*['"`]\s*\)|\bsetNoStore\s*\()/i;
+
+function isHttpErrorStatusLiteral(ts: any, rawNode: any): number | null {
+  const node = unwrapTsExpr(ts, rawNode);
+  if (!node || !ts.isNumericLiteral(node)) return null;
+  const code = Number.parseInt(node.text, 10);
+  return code >= 400 && code <= 599 ? code : null;
+}
+
+function getObjectStatusErrorCode(ts: any, rawNode: any): number | null {
+  const node = unwrapTsExpr(ts, rawNode);
+  if (!node || !ts.isObjectLiteralExpression(node)) return null;
+  for (const prop of node.properties) {
+    if (ts.isPropertyAssignment(prop)) {
+      const name = ts.isIdentifier(prop.name)
+        ? prop.name.text
+        : ts.isStringLiteral(prop.name)
+          ? prop.name.text
+          : '';
+      if (name === 'status') {
+        const code = isHttpErrorStatusLiteral(ts, prop.initializer);
+        if (code !== null) return code;
+      }
+    }
+  }
+  return null;
+}
+
+function hasNoStoreInTextOrConsts(text: string, noStoreConsts: ReadonlySet<string>): boolean {
+  if (/no-store/i.test(text) || NO_STORE_SET_RE.test(text) || SHARED_NO_STORE_HELPER_RE.test(text)) {
+    return true;
+  }
+  for (const name of noStoreConsts) {
+    const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`(?:\\.\\.\\.${esc}\\b|headers\\s*:\\s*${esc}\\b|\\b${esc}\\b)`).test(text)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isUnconditionalHeaderNoStoreStmt(ts: any, stmt: any, sourceFile: any): boolean {
+  if (!ts.isExpressionStatement(stmt)) return false;
+  const text = stmt.getText(sourceFile);
+  if (/\bawait\b/.test(text)) return false;
+  return HANDLER_TOP_NO_STORE_STMT_RE.test(text);
+}
+
+function hasEnclosingHandlerTopNoStore(ts: any, node: any, sourceFile: any): boolean {
+  const blocks: any[] = [];
+  let cur = node?.parent;
+  while (cur) {
+    if (ts.isBlock(cur)) {
+      blocks.push(cur);
+    }
+    if (
+      ts.isFunctionDeclaration(cur) ||
+      ts.isFunctionExpression(cur) ||
+      ts.isArrowFunction(cur) ||
+      ts.isMethodDeclaration(cur)
+    ) {
+      break;
+    }
+    cur = cur.parent;
+  }
+  if (blocks.length === 0) return false;
+
+  const nodePos = node.getStart(sourceFile);
+  for (const block of blocks) {
+    for (const stmt of block.statements) {
+      const stmtStart = stmt.getStart(sourceFile);
+      const stmtEnd = stmt.getEnd();
+      if (nodePos >= stmtStart && nodePos <= stmtEnd) {
+        // Inside catch: only leading unconditional header-setting statements at the very top of tryBlock
+        // before any potentially throwing statement/await are guaranteed to execute before catch.
+        if (ts.isTryStatement(stmt) && stmt.catchClause && nodePos >= stmt.catchClause.getStart(sourceFile)) {
+          for (const tryStmt of stmt.tryBlock.statements) {
+            if (isUnconditionalHeaderNoStoreStmt(ts, tryStmt, sourceFile)) {
+              return true;
+            }
+            if (
+              !ts.isExpressionStatement(tryStmt) ||
+              !/\.(?:header|setHeader|set)\s*\(/.test(tryStmt.getText(sourceFile))
+            ) {
+              break;
+            }
+          }
+        }
+        break;
+      }
+      if (stmtEnd <= nodePos && isUnconditionalHeaderNoStoreStmt(ts, stmt, sourceFile)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasSubsequentVarNoStoreSet(ts: any, callNode: any, sourceFile: any): boolean {
+  let cur = callNode?.parent;
+  let varName: string | null = null;
+  let declStmt: any = null;
+  while (cur) {
+    if (ts.isVariableDeclaration(cur) && ts.isIdentifier(cur.name)) {
+      varName = cur.name.text;
+      declStmt = cur.parent?.parent;
+      break;
+    }
+    if (ts.isReturnStatement(cur) || ts.isExpressionStatement(cur) || ts.isBlock(cur)) break;
+    cur = cur.parent;
+  }
+  if (!varName || !declStmt || !declStmt.parent || !Array.isArray(declStmt.parent.statements)) {
+    return false;
+  }
+  const stmts: any[] = declStmt.parent.statements;
+  const idx = stmts.indexOf(declStmt);
+  if (idx < 0) return false;
+  const esc = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const setRe = new RegExp(`\\b${esc}\\.headers\\.set\\s*\\(\\s*['"\`]cache-control['"\`]\\s*,\\s*['"\`][^'"\`]*no-store`, 'i');
+  for (let i = idx + 1; i < stmts.length; i++) {
+    if (setRe.test(stmts[i].getText(sourceFile))) return true;
+  }
+  return false;
+}
+
+function hasEnclosingParamName(ts: any, node: any, name: string): boolean {
+  let cur = node?.parent;
+  while (cur) {
+    if (ts.isFunctionLike(cur) && Array.isArray(cur.parameters)) {
+      for (const p of cur.parameters) {
+        if (ts.isIdentifier(p.name) && p.name.text === name) return true;
+      }
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function detectApiErrorMissingNoStoreAst(
+  raw: string,
+  normPath: string
+): { line: number; evidence: string } | null {
+  const parsed = parseSourceFile(normPath, raw);
+  if (!parsed) return null;
+  const { ts, sourceFile } = parsed;
+
+  const noStoreConsts = new Set<string>();
+  walkAst(ts, sourceFile, (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      const initText = node.initializer.getText(sourceFile);
+      if (/cache-control['"]?\s*[:=]\s*['"`][^'"`]*no-store/i.test(initText)) {
+        noStoreConsts.add(node.name.text);
+      }
+    }
+  });
+
+  let hit: { line: number; evidence: string } | null = null;
+  const lineOf = (n: any): number =>
+    sourceFile.getLineAndCharacterOfPosition(n.getStart(sourceFile)).line + 1;
+
+  walkAst(ts, sourceFile, (node) => {
+    if (hit) return 'stop';
+
+    // A) NextResponse.json(body, { status: 4xx/5xx }) or Response.json(body, { status: 4xx/5xx })
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === 'json' &&
+      ts.isIdentifier(node.expression.expression) &&
+      (node.expression.expression.text === 'NextResponse' ||
+        node.expression.expression.text === 'Response') &&
+      node.arguments.length >= 2
+    ) {
+      const initArg = node.arguments[1];
+      const statusCode = getObjectStatusErrorCode(ts, initArg);
+      if (statusCode !== null) {
+        const initText = initArg.getText(sourceFile);
+        if (
+          !hasNoStoreInTextOrConsts(initText, noStoreConsts) &&
+          !hasSubsequentVarNoStoreSet(ts, node, sourceFile) &&
+          !hasEnclosingHandlerTopNoStore(ts, node, sourceFile)
+        ) {
+          hit = {
+            line: lineOf(node),
+            evidence: `${node.expression.expression.text}.json(..., { status: ${statusCode} })`
+          };
+          return 'stop';
+        }
+      }
+    }
+
+    // B) new Response(body, { status: 4xx/5xx }) — arbitrary body length, no 160-char regex cap
+    if (
+      ts.isNewExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === 'Response' &&
+      node.arguments &&
+      node.arguments.length >= 2
+    ) {
+      const initArg = node.arguments[1];
+      const statusCode = getObjectStatusErrorCode(ts, initArg);
+      if (statusCode !== null) {
+        const initText = initArg.getText(sourceFile);
+        if (
+          !hasNoStoreInTextOrConsts(initText, noStoreConsts) &&
+          !hasSubsequentVarNoStoreSet(ts, node, sourceFile) &&
+          !hasEnclosingHandlerTopNoStore(ts, node, sourceFile)
+        ) {
+          hit = {
+            line: lineOf(node),
+            evidence: `new Response(..., { status: ${statusCode} })`
+          };
+          return 'stop';
+        }
+      }
+    }
+
+    // C) Hono c.json(body, 4xx/5xx, headers?) / c.json(body, { status: 4xx/5xx }) / c.text(body, 4xx/5xx)
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      (node.expression.name.text === 'json' || node.expression.name.text === 'text') &&
+      ts.isIdentifier(node.expression.expression) &&
+      (node.expression.expression.text === 'c' || node.expression.expression.text === 'ctx') &&
+      node.arguments.length >= 2 &&
+      hasEnclosingParamName(ts, node, node.expression.expression.text)
+    ) {
+      const arg1 = node.arguments[1];
+      const statusCode =
+        isHttpErrorStatusLiteral(ts, arg1) ?? getObjectStatusErrorCode(ts, arg1);
+      if (statusCode !== null) {
+        const hdrScopeText = [
+          arg1.getText(sourceFile),
+          node.arguments[2] ? node.arguments[2].getText(sourceFile) : ''
+        ].join(' ');
+        if (
+          !hasNoStoreInTextOrConsts(hdrScopeText, noStoreConsts) &&
+          !hasEnclosingHandlerTopNoStore(ts, node, sourceFile)
+        ) {
+          hit = {
+            line: lineOf(node),
+            evidence: `${node.expression.expression.text}.${node.expression.name.text}(..., ${statusCode})`
+          };
+          return 'stop';
+        }
+      }
+    }
+
+    // D) Express res.status(4xx/5xx)
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === 'status' &&
+      node.arguments.length === 1
+    ) {
+      const statusCode = isHttpErrorStatusLiteral(ts, node.arguments[0]);
+      if (statusCode !== null) {
+        // Inspect only the enclosing statement (e.g. res.status(400).set('Cache-Control', 'no-store').json(...))
+        // plus preceding no-store statements in enclosing blocks (never subsequent statements in the handler).
+        let stmtNode = node.parent;
+        while (
+          stmtNode &&
+          !ts.isExpressionStatement(stmtNode) &&
+          !ts.isReturnStatement(stmtNode) &&
+          !ts.isBlock(stmtNode) &&
+          !ts.isFunctionLike(stmtNode)
+        ) {
+          stmtNode = stmtNode.parent;
+        }
+        const localText =
+          stmtNode && (ts.isExpressionStatement(stmtNode) || ts.isReturnStatement(stmtNode))
+            ? stmtNode.getText(sourceFile)
+            : node.getText(sourceFile);
+        if (
+          !hasNoStoreInTextOrConsts(localText, noStoreConsts) &&
+          !hasEnclosingHandlerTopNoStore(ts, node, sourceFile)
+        ) {
+          hit = {
+            line: lineOf(node),
+            evidence: node.getText(sourceFile).replace(/\s+/g, ' ').slice(0, 120)
+          };
+          return 'stop';
+        }
+      }
+    }
+
+    // E) Express 4-arg error middleware (err, req, res, next) => { ... }
+    if (
+      (ts.isArrowFunction(node) || ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) &&
+      node.parameters.length === 4 &&
+      node.body
+    ) {
+      const pNames = node.parameters.map((p: any) => (ts.isIdentifier(p.name) ? p.name.text : ''));
+      if (
+        /^_?(?:err|error)$/i.test(pNames[0]) &&
+        /^_?(?:req|request)$/i.test(pNames[1]) &&
+        /^_?(?:res|response)$/i.test(pNames[2]) &&
+        /^_?next$/i.test(pNames[3])
+      ) {
+        const bodyText = node.body.getText(sourceFile);
+        if (!hasNoStoreInTextOrConsts(bodyText, noStoreConsts)) {
+          hit = {
+            line: lineOf(node),
+            evidence: node.getText(sourceFile).replace(/\s+/g, ' ').slice(0, 120)
+          };
+          return 'stop';
+        }
+      }
+    }
+  });
+
+  return hit;
+}
 
 const DOWNLOAD_UI_SIGNAL_RE =
   /\b(?:downloadPdf|downloadFile|exportPdf|downloadWorksheet|downloadReport|createObjectURL)\b|\.blob\s*\(\s*\)/;
@@ -161,14 +527,22 @@ function buildResponseGuardRe(varName: string): RegExp {
   );
 }
 
+const EMPTY_CTYPE_FAIL_OPEN_AND_RE =
+  /\bif\s*\(\s*(?:[A-Za-z_$][\w$]*(?:\.trim\s*\(\s*\))?(?:\s*(?:!==|!=)\s*['"`]['"`]|\s*\.length\s*>\s*0)?|[A-Za-z_$][\w$]*\.headers\.(?:get|has)\s*\(\s*['"`]content-type['"`]\s*\))\s*&&\s*!\s*(?:[A-Za-z_$][\w$.?()]*\.(?:includes|startsWith)\s*\(\s*['"`][^'"`]*json[^'"`]*['"`]\s*\)|\/[^/\n]*json[^/\n]*\/[a-z]*\.test\s*\()/i;
+const EMPTY_CTYPE_FAIL_OPEN_NESTED_RE =
+  /\bif\s*\(\s*(?:[A-Za-z_$][\w$]*(?:\.trim\s*\(\s*\))?(?:\s*(?:!==|!=)\s*['"`]['"`]|\s*\.length\s*>\s*0)?|[A-Za-z_$][\w$]*\.headers\.(?:get|has)\s*\(\s*['"`]content-type['"`]\s*\))\s*\)\s*\{\s*if\s*\(\s*!\s*(?:[A-Za-z_$][\w$.?()]*\.(?:includes|startsWith)\s*\(\s*['"`][^'"`]*json[^'"`]*['"`]\s*\)|\/[^/\n]*json[^/\n]*\/[a-z]*\.test\s*\()/i;
+const RUNTIME_JSON_SHAPE_GUARD_RE =
+  /\b(?:safeParse|parseAsync|zod|valibot|yup|ajv|typebox|Array\.isArray|typeof\b|instanceof\b|Object\.keys|hasOwn|in\s+[A-Za-z_$][\w$]*|(?:validate|assert|isValid|parse|check|guard|normalize)[A-Z][A-Za-z0-9_]*)\b/;
+const SAFE_UNKNOWN_CAST_TYPE_RE = /^(?:unknown|any|Record\s*<\s*string\s*,\s*(?:unknown|any)\s*>|JsonValue|null|undefined)$/;
+
 function detectUncheckedFetchJsonAst(
   raw: string,
   normPath: string
-): { line: number; title: string; detail: string; evidence: string; recommendation: string } | null {
+): { line: number; severity?: 'P1' | 'P2'; title: string; detail: string; evidence: string; recommendation: string } | null {
   const parsed = parseSourceFile(normPath, raw);
   if (!parsed) return null;
   const { ts, sourceFile } = parsed;
-  let hit: { line: number; title: string; detail: string; evidence: string; recommendation: string } | null = null;
+  let hit: { line: number; severity?: 'P1' | 'P2'; title: string; detail: string; evidence: string; recommendation: string } | null = null;
 
   const lineOf = (node: any): number =>
     sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
@@ -316,6 +690,96 @@ function detectUncheckedFetchJsonAst(
                 };
                 return 'stop';
               }
+
+              // Signal 72 (gap-seed-fetch-json-shape-and-empty-ctype):
+              // 1) Fail-open empty Content-Type guard: `if (ct && !ct.includes('application/json'))` accepts empty/missing Content-Type!
+              const failOpenCtMatch =
+                EMPTY_CTYPE_FAIL_OPEN_AND_RE.exec(beforeJson) ??
+                EMPTY_CTYPE_FAIL_OPEN_NESTED_RE.exec(beforeJson);
+              if (failOpenCtMatch) {
+                const jsonCallLine = jsonCallNode ? lineOf(jsonCallNode) : lineOf(node);
+                hit = {
+                  line: jsonCallLine,
+                  severity: 'P1',
+                  title: `Fetch JSON helper accepts empty Content-Type header (fail-open guard) in ${normPath}`,
+                  detail:
+                    'Guarding JSON parsing with `if (contentType && !contentType.includes("application/json"))` fails open whenever the upstream omits or returns an empty Content-Type header, allowing non-JSON or captive-portal bodies into .json().',
+                  evidence: failOpenCtMatch[0].replace(/\s+/g, ' ').slice(0, 120),
+                  recommendation:
+                    'Fail closed on missing/empty Content-Type: require `const ct = res.headers.get("content-type") ?? ""; if (!ct.toLowerCase().includes("application/json")) throw ...;`.'
+                };
+                return 'stop';
+              }
+
+              // 2) Unchecked TypeScript `as` cast on `(await res.json()) as DomainType` OR `const raw = await res.json(); return raw as DomainType;`
+              if (jsonCallNode) {
+                let outerExpr: any = jsonCallNode.parent;
+                while (
+                  outerExpr &&
+                  (ts.isAwaitExpression(outerExpr) || ts.isParenthesizedExpression(outerExpr))
+                ) {
+                  outerExpr = outerExpr.parent;
+                }
+                let castNode: any = outerExpr && ts.isAsExpression(outerExpr) ? outerExpr : null;
+                let assignedVarName: string | null = null;
+                const bindingParent = castNode ? castNode.parent : outerExpr;
+                if (bindingParent && ts.isVariableDeclaration(bindingParent) && ts.isIdentifier(bindingParent.name)) {
+                  assignedVarName = bindingParent.name.text;
+                } else if (
+                  bindingParent &&
+                  ts.isBinaryExpression(bindingParent) &&
+                  bindingParent.operatorToken?.kind === ts.SyntaxKind.EqualsToken &&
+                  ts.isIdentifier(bindingParent.left)
+                ) {
+                  assignedVarName = bindingParent.left.text;
+                }
+
+                // Multi-statement cast: `const raw = await res.json(); ... return raw as DomainType;`
+                if (!castNode && assignedVarName) {
+                  for (let sIdx = idx + 1; sIdx < container.statements.length; sIdx++) {
+                    walkAst(ts, container.statements[sIdx], (n) => {
+                      if (castNode) return 'stop';
+                      if (ts.isAsExpression(n) && n.type) {
+                        let inner: any = n.expression;
+                        while (inner && ts.isParenthesizedExpression(inner)) inner = inner.expression;
+                        if (ts.isIdentifier(inner) && inner.text === assignedVarName) {
+                          const candidateType = n.type.getText(sourceFile).trim();
+                          if (!SAFE_UNKNOWN_CAST_TYPE_RE.test(candidateType)) {
+                            castNode = n;
+                            return 'stop';
+                          }
+                        }
+                      }
+                    });
+                    if (castNode) break;
+                  }
+                }
+
+                if (castNode && ts.isAsExpression(castNode) && castNode.type) {
+                  const targetTypeText = castNode.type.getText(sourceFile).trim();
+                  if (!SAFE_UNKNOWN_CAST_TYPE_RE.test(targetTypeText)) {
+                    const hasAssignedPropGuard =
+                      assignedVarName !== null &&
+                      new RegExp(
+                        `\\bif\\s*\\([^)\\n]*\\b${assignedVarName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\?\\.|\\.|\\b)`
+                      ).test(afterJsonStart);
+                    if (!RUNTIME_JSON_SHAPE_GUARD_RE.test(afterJsonStart) && !hasAssignedPropGuard) {
+                      const jsonCallLine = lineOf(castNode);
+                      hit = {
+                        line: jsonCallLine,
+                        severity: 'P1',
+                        title: `Fetch JSON helper casts ${varName}.json() as ${targetTypeText} without runtime shape validation in ${normPath}`,
+                        detail:
+                          'TypeScript `as` casts are erased at runtime; trusting unvalidated API JSON shapes without Zod/Valibot or explicit runtime property/type checks allows malformed or null payloads to corrupt downstream state.',
+                        evidence: castNode.getText(sourceFile).replace(/\s+/g, ' ').slice(0, 120),
+                        recommendation:
+                          'Parse the raw unknown JSON payload through a runtime validator (e.g., Zod `.safeParse()` / Valibot) or explicit non-null object/field assertions before returning typed data.'
+                      };
+                      return 'stop';
+                    }
+                  }
+                }
+              }
             }
           }
         }
@@ -434,10 +898,12 @@ export const auditor: ProdWeldRepoAuditor = {
     BUG_API_ERROR_NO_STORE,
     BUG_COLLAPSED_DOWNLOAD_ERROR,
     BUG_FETCH_JSON_UNCHECKED,
-    ...crlfHashDriftChecks.bugClasses
+    ...crlfHashDriftChecks.bugClasses,
+    ...streamAndCallbackOrderChecks.bugClasses
   ],
   async run(ctx) {
     const crlfOut = await crlfHashDriftChecks.run(ctx);
+    const streamOrderOut = await streamAndCallbackOrderChecks.run(ctx);
     const hostBugClasses = [
       BUG_CACHE_AUTH_LEAK,
       BUG_FETCH_TIMEOUT,
@@ -448,7 +914,7 @@ export const auditor: ProdWeldRepoAuditor = {
       BUG_COLLAPSED_DOWNLOAD_ERROR,
       BUG_FETCH_JSON_UNCHECKED
     ];
-    if (!isTypeScriptAstAvailable()) {
+      if (!isTypeScriptAstAvailable()) {
       return mergeRepoAuditorOutputs(AUDITOR_ID, [
         {
           output: {
@@ -459,7 +925,8 @@ export const auditor: ProdWeldRepoAuditor = {
           },
           bugClasses: hostBugClasses
         },
-        { output: crlfOut, bugClasses: crlfHashDriftChecks.bugClasses }
+        { output: crlfOut, bugClasses: crlfHashDriftChecks.bugClasses },
+        { output: streamOrderOut, bugClasses: streamAndCallbackOrderChecks.bugClasses }
       ]);
     }
 
@@ -518,8 +985,9 @@ export const auditor: ProdWeldRepoAuditor = {
           if (call.callee !== 'fetch' && call.callee !== 'globalThis.fetch') continue;
 
           const firstArg = call.argsText[0]?.trim() ?? '';
-          // Skip relative browser paths like '/api/...'
+          // Skip relative browser paths like '/api/...' and local bundled import.meta.url assets
           if (/^['"`]\//.test(firstArg)) continue;
+          if (isLocalImportMetaAssetUrl(firstArg, stripped)) continue;
 
           checksEvaluated++;
           const optsArg = call.argsText[1] ?? '';
@@ -544,12 +1012,25 @@ export const auditor: ProdWeldRepoAuditor = {
         }
       }
 
-      // 3. CSV formula injection in CSV export builders
-      if (CSV_EXPORT_SIGNAL_RE.test(stripped) && CSV_JOIN_RE.test(stripped)) {
+      // 3. CSV formula injection in CSV export builders (scoped co-location)
+      const csvSigGlobalRe = new RegExp(CSV_EXPORT_SIGNAL_RE.source, 'gi');
+      let csvSigMatch: RegExpExecArray | null;
+      while ((csvSigMatch = csvSigGlobalRe.exec(stripped)) !== null) {
+        const matchIdx = csvSigMatch.index;
+        const matchedText = csvSigMatch[0];
+        if (/^text\/csv$/i.test(matchedText)) {
+          const lineStart = stripped.lastIndexOf('\n', matchIdx) + 1;
+          const lineEndRaw = stripped.indexOf('\n', matchIdx);
+          const lineText = stripped.slice(lineStart, lineEndRaw === -1 ? stripped.length : lineEndRaw);
+          if (MIME_LOOKUP_ENTRY_RE.test(lineText) && !CSV_HTTP_CONTEXT_RE.test(lineText)) {
+            continue;
+          }
+        }
+        const scopeText = extractInnermostEnclosingScope(stripped, normPath, matchIdx);
+        if (!CSV_JOIN_RE.test(scopeText)) continue;
         checksEvaluated++;
-        if (!CSV_FORMULA_NEUTRALIZE_RE.test(stripped)) {
-          const sigMatch = CSV_EXPORT_SIGNAL_RE.exec(stripped);
-          const line = sigMatch ? findLineNumber(raw, sigMatch.index) : 1;
+        if (!CSV_FORMULA_NEUTRALIZE_RE.test(scopeText) && !CSV_FORMULA_NEUTRALIZE_RE.test(stripped)) {
+          const line = findLineNumber(raw, matchIdx);
           findings.push({
             id: `csv-formula-injection-${normPath}-${line}`,
             auditorId: AUDITOR_ID,
@@ -564,6 +1045,7 @@ export const auditor: ProdWeldRepoAuditor = {
             recommendation:
               'Prefix any CSV cell starting with =, +, -, @, \\t, or \\r with a single quote (\') before RFC 4180 quoting.'
           });
+          break;
         }
       }
 
@@ -596,25 +1078,32 @@ export const auditor: ProdWeldRepoAuditor = {
         }
       }
 
-      // 5. React.lazy() without bounded transient retry
-      if (REACT_LAZY_RE.test(stripped) && !LAZY_RETRY_GUARD_RE.test(stripped)) {
-        checksEvaluated++;
-        const hit = REACT_LAZY_RE.exec(stripped);
-        const line = hit ? findLineNumber(raw, hit.index) : 1;
-        findings.push({
-          id: `${BUG_LAZY_RETRY}-${normPath}-${line}`,
-          auditorId: AUDITOR_ID,
-          bugClass: BUG_LAZY_RETRY,
-          severity: 'P1',
-          title: `React.lazy() dynamic import lacks transient network retry wrapper in ${normPath}`,
-          detail:
-            'Calling React.lazy(() => import(...)) directly without bounded automatic retry causes a single-packet Wi-Fi hiccup to crash the route immediately to an ErrorBoundary.',
-          evidence: hit?.[0] ?? 'React.lazy(() => import(',
-          filePath: normPath,
-          line,
-          recommendation:
-            'Wrap dynamic imports in a lazyWithRetry helper that retries once or twice with short backoff before rethrowing.'
-        });
+      // 5. React.lazy() without bounded transient retry (require React/UI context for bare lazy())
+      const lazyHit = REACT_LAZY_RE.exec(stripped);
+      if (lazyHit && !LAZY_RETRY_GUARD_RE.test(stripped)) {
+        const isExplicitReactLazy = lazyHit[0].startsWith('React.');
+        const hasUiContext =
+          isExplicitReactLazy ||
+          REACT_UI_IMPORT_RE.test(stripped) ||
+          (/\.(?:tsx|jsx)$/i.test(normPath) && JSX_COMPONENT_OR_SUSPENSE_RE.test(stripped));
+        if (hasUiContext) {
+          checksEvaluated++;
+          const line = findLineNumber(raw, lazyHit.index);
+          findings.push({
+            id: `${BUG_LAZY_RETRY}-${normPath}-${line}`,
+            auditorId: AUDITOR_ID,
+            bugClass: BUG_LAZY_RETRY,
+            severity: 'P1',
+            title: `React.lazy() dynamic import lacks transient network retry wrapper in ${normPath}`,
+            detail:
+              'Calling React.lazy(() => import(...)) directly without bounded automatic retry causes a single-packet Wi-Fi hiccup to crash the route immediately to an ErrorBoundary.',
+            evidence: lazyHit[0],
+            filePath: normPath,
+            line,
+            recommendation:
+              'Wrap dynamic imports in a lazyWithRetry helper that retries once or twice with short backoff before rethrowing.'
+          });
+        }
       }
 
       // 6. API error responses (4xx/5xx) omitting Cache-Control: no-store while success paths set it
@@ -623,56 +1112,23 @@ export const auditor: ProdWeldRepoAuditor = {
         !GLOBAL_NO_STORE_MW_RE.test(stripped) &&
         !SHARED_NO_STORE_HELPER_RE.test(stripped)
       ) {
-        const noStoreHeaderConstNames = new Set<string>();
-        const headerConstRe =
-          /\b(?:const|let)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:new\s+Headers\s*\(\s*)?\{/g;
-        let hcm: RegExpExecArray | null;
-        while ((hcm = headerConstRe.exec(stripped)) !== null) {
-          const constName = hcm[1];
-          const constBraceIdx = hcm.index + hcm[0].length - 1;
-          const constBlock = extractBraceBlock(stripped, constBraceIdx, 600);
-          if (constName && /cache-control['"]?\s*[:=]\s*['"][^'"]*no-store/i.test(constBlock)) {
-            noStoreHeaderConstNames.add(constName);
-          }
-        }
-
-        API_ERROR_STATUS_BRANCH_RE.lastIndex = 0;
-        let em: RegExpExecArray | null;
-        while ((em = API_ERROR_STATUS_BRANCH_RE.exec(stripped)) !== null) {
-          checksEvaluated++;
-          const braceIdx = stripped.indexOf('{', em.index);
-          let errScope: string;
-          if (em[0].startsWith('(') && braceIdx >= em.index && braceIdx < em.index + em[0].length + 40) {
-            errScope = extractBraceBlock(stripped, braceIdx, 600);
-          } else {
-            // Inspect current statement / block from nearest preceding '{' (capped at 140 chars) to 220 chars after
-            const openBrace = stripped.lastIndexOf('{', em.index);
-            const winStart = openBrace >= 0 ? Math.max(openBrace, em.index - 140) : Math.max(0, em.index - 80);
-            const winEnd = Math.min(stripped.length, em.index + em[0].length + 220);
-            errScope = stripped.slice(winStart, winEnd);
-          }
-          const usesNoStoreHeaderConst = [...noStoreHeaderConstNames].some((name) => {
-            const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            return new RegExp(`(?:\\.\\.\\.${esc}\\b|headers\\s*:\\s*${esc}\\b)`).test(errScope);
+        checksEvaluated++;
+        const apiErrHit = detectApiErrorMissingNoStoreAst(raw, normPath);
+        if (apiErrHit) {
+          findings.push({
+            id: `${BUG_API_ERROR_NO_STORE}-${normPath}-${apiErrHit.line}`,
+            auditorId: AUDITOR_ID,
+            bugClass: BUG_API_ERROR_NO_STORE,
+            severity: 'P2',
+            title: `API 4xx/5xx error response omits Cache-Control: no-store in ${normPath}`,
+            detail:
+              'Success responses in this handler set Cache-Control: no-store, but 4xx/5xx error branches or Express error middleware omit it, risking intermediate proxies caching error payloads.',
+            evidence: apiErrHit.evidence,
+            filePath: normPath,
+            line: apiErrHit.line,
+            recommendation:
+              'Set Cache-Control: no-store in shared API middleware or error response helpers so every 4xx/5xx response is explicitly non-cacheable.'
           });
-          if (!NO_STORE_SET_RE.test(errScope) && !/no-store/i.test(errScope) && !usesNoStoreHeaderConst) {
-            const line = findLineNumber(raw, em.index);
-            findings.push({
-              id: `${BUG_API_ERROR_NO_STORE}-${normPath}-${line}`,
-              auditorId: AUDITOR_ID,
-              bugClass: BUG_API_ERROR_NO_STORE,
-              severity: 'P2',
-              title: `API 4xx/5xx error response omits Cache-Control: no-store in ${normPath}`,
-              detail:
-                'Success responses in this handler set Cache-Control: no-store, but 4xx/5xx error branches or Express error middleware omit it, risking intermediate proxies caching error payloads.',
-              evidence: em[0].replace(/\s+/g, ' ').slice(0, 120),
-              filePath: normPath,
-              line,
-              recommendation:
-                'Set Cache-Control: no-store in shared API middleware or error response helpers so every 4xx/5xx response is explicitly non-cacheable.'
-            });
-            break;
-          }
         }
       }
 
@@ -715,7 +1171,7 @@ export const auditor: ProdWeldRepoAuditor = {
             id: `${BUG_FETCH_JSON_UNCHECKED}-${normPath}-${uncheckedHit.line}`,
             auditorId: AUDITOR_ID,
             bugClass: BUG_FETCH_JSON_UNCHECKED,
-            severity: 'P2',
+            severity: uncheckedHit.severity ?? 'P2',
             title: uncheckedHit.title,
             detail: uncheckedHit.detail,
             evidence: uncheckedHit.evidence,
@@ -743,7 +1199,8 @@ export const auditor: ProdWeldRepoAuditor = {
           };
     return mergeRepoAuditorOutputs(AUDITOR_ID, [
       { output: hostOut, bugClasses: hostBugClasses },
-      { output: crlfOut, bugClasses: crlfHashDriftChecks.bugClasses }
+      { output: crlfOut, bugClasses: crlfHashDriftChecks.bugClasses },
+      { output: streamOrderOut, bugClasses: streamAndCallbackOrderChecks.bugClasses }
     ]);
   }
 };

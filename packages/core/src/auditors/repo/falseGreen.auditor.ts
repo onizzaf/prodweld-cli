@@ -19,9 +19,614 @@ export {
 };
 
 const SKIP_RE = new RegExp(`\\b(?:it|test|describe)\\.(?:${'skip'}|${'only'}|${'todo'})\\s*\\(`);
-const TRIVIAL_EXPECT_RE = new RegExp(`expect\\(\\s*(?:true|false|1|0)\\s*\\)\\.to(?:Be|Equal)\\(\\s*(?:true|false|1|0)\\s*\\)`);
+const TRIVIAL_EXPECT_RE = new RegExp(`expect\\(\\s*(true|false|1|0)\\s*\\)\\.to(?:Be|Equal)\\(\\s*\\1\\s*\\)`);
 const EMPTY_TEST_RE = new RegExp(`\\b(?:it|test)\\s*\\([^,]+,\\s*(?:async\\s*)?\\([^)]*\\)\\s*=>\\s*\\{\\s*\\}\\s*\\)`);
-const CI_MASK_RE = new RegExp(`(?:\\|\\|\\s*true\\b|continue-on-error\\s*:\\s*true)`);
+
+const SAFE_LAST_CMD_RE =
+  /^(?:(?:sudo\s+)?(?:kill|pkill|killall|rm|rmdir|unlink)\b|(?:(?:npm|pnpm|yarn)\s+outdated)\b|(?:docker(?:-compose|\s+compose)?(?:\s+-[a-z]\s+\S+|\s+--[a-z-]+(?:=\S+|\s+\S+))*\s+(?:stop|rm|kill|down)\b)|(?:docker\s+(?:logs|ps|inspect|stats)\b)|(?:helm\s+uninstall\b)|(?:kubectl\s+(?:delete|logs)\b)|(?:["']?\$[A-Za-z_][A-Za-z0-9_]*["']?\s+(?:teardown|cleanup|stop|down)(?:\s+[0-9]*>&[0-9-]+|\s*[0-9]*>\s*\/dev\/null)*\s*$)|(?:[\w./"-]+\s+(?:teardown|stop|down|cleanup)(?:\s+[0-9]*>&[0-9-]+|\s*[0-9]*>\s*\/dev\/null)*\s*$))/i;
+const SAFE_DOCKER_CLEANUP_ACTION_RE = /^(?:teardown|cleanup|stop|down)$/i;
+const DOCKER_RUN_VALUE_FLAGS = new Set([
+  '-e', '--env', '--env-file', '-v', '--volume', '-p', '--publish',
+  '--network', '--net', '--name', '-u', '--user', '-w', '--workdir',
+  '--add-host', '--platform', '--pull', '--mount', '-l', '--label',
+  '-h', '--hostname', '--restart', '--ipc', '--pid', '-m', '--memory',
+  '--cpus', '--shm-size'
+]);
+const DOCKER_RUN_BOOL_FLAGS = new Set([
+  '--rm', '-i', '-t', '-it', '-ti', '-d', '--detach', '--init',
+  '--privileged', '--read-only', '--interactive', '--tty'
+]);
+const DOCKER_EXEC_VALUE_FLAGS = new Set([
+  '-e', '--env', '--env-file', '-u', '--user', '-w', '--workdir'
+]);
+const DOCKER_EXEC_BOOL_FLAGS = new Set([
+  '-i', '-t', '-it', '-ti', '-d', '--detach', '--interactive', '--tty', '--privileged'
+]);
+const DISALLOWED_DOCKER_EXEC_BINS_RE =
+  /^(?:sh|bash|zsh|dash|ash|cmd|powershell|pwsh|python\d*(?:\.\d+)?|node|deno|bun|ruby|perl|php|pytest|vitest|jest|mocha|playwright|cypress|npm|pnpm|yarn|make|go|cargo|dotnet|mvn|gradle|rspec|curl|wget|eval|exec)$/i;
+const DISALLOWED_DOCKER_EXEC_SCRIPT_EXT_RE = /\.(?:sh|bash|py|js|mjs|cjs|ts|mts|rb|pl|php|ps1)$/i;
+
+function tokenizeShellSegment(seg: string): string[] {
+  const tokens: string[] = [];
+  let cur = '';
+  let inSingle = false;
+  let inDouble = false;
+  let exprDepth = 0;
+  for (let i = 0; i < seg.length; i++) {
+    const ch = seg[i]!;
+    if (!inSingle && ch === '$' && seg.slice(i, i + 3) === '${{') {
+      exprDepth++;
+      cur += '${{';
+      i += 2;
+      continue;
+    }
+    if (exprDepth > 0 && ch === '}' && seg[i + 1] === '}') {
+      exprDepth--;
+      cur += '}}';
+      i++;
+      continue;
+    }
+    if (ch === '\\' && !inSingle && i + 1 < seg.length) {
+      cur += ch + seg[i + 1]!;
+      i++;
+      continue;
+    }
+    if (ch === "'" && !inDouble && exprDepth === 0) {
+      inSingle = !inSingle;
+      cur += ch;
+      continue;
+    }
+    if (ch === '"' && !inSingle && exprDepth === 0) {
+      inDouble = !inDouble;
+      cur += ch;
+      continue;
+    }
+    if (/\s/.test(ch) && !inSingle && !inDouble && exprDepth === 0) {
+      if (cur.length > 0) {
+        tokens.push(cur);
+        cur = '';
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.length > 0) tokens.push(cur);
+  return tokens;
+}
+
+function isSafeDockerCleanupCommand(seg: string): boolean {
+  const withoutRedirects = seg
+    .replace(/(?:\s+[0-9]*>&[0-9-]+|\s+[0-9]*>\s*\/dev\/null)+\s*$/gi, '')
+    .trim();
+  const tokens = tokenizeShellSegment(withoutRedirects);
+  if (tokens.length < 4 || tokens[0]?.toLowerCase() !== 'docker') return false;
+  const sub = tokens[1]?.toLowerCase();
+  if (sub !== 'run' && sub !== 'exec') return false;
+
+  const valFlags = sub === 'run' ? DOCKER_RUN_VALUE_FLAGS : DOCKER_EXEC_VALUE_FLAGS;
+  const boolFlags = sub === 'run' ? DOCKER_RUN_BOOL_FLAGS : DOCKER_EXEC_BOOL_FLAGS;
+
+  let idx = 2;
+  while (idx < tokens.length && tokens[idx]!.startsWith('-')) {
+    const flag = tokens[idx]!;
+    const flagLower = flag.toLowerCase();
+    // Never allow --entrypoint overrides on docker run (can execute arbitrary test runners)
+    if (flagLower === '--entrypoint' || flagLower.startsWith('--entrypoint=')) return false;
+    if (valFlags.has(flagLower)) {
+      idx += 2;
+      continue;
+    }
+    if (boolFlags.has(flagLower)) {
+      idx += 1;
+      continue;
+    }
+    // Allow --flag=value when --flag is a known value flag
+    const eqPos = flagLower.indexOf('=');
+    if (eqPos > 2 && valFlags.has(flagLower.slice(0, eqPos))) {
+      idx += 1;
+      continue;
+    }
+    return false;
+  }
+
+  // tokens[idx] is image (for docker run) or container (for docker exec)
+  if (idx >= tokens.length) return false;
+  const positional = tokens.slice(idx + 1).map((t) => t.replace(/^(['"])(.*)\1$/, '$2'));
+
+  if (sub === 'run') {
+    // Strictly require a single cleanup action passed directly to the image entrypoint (e.g. `"$E2E_IMAGE" teardown`)
+    return positional.length === 1 && SAFE_DOCKER_CLEANUP_ACTION_RE.test(positional[0] ?? '');
+  }
+
+  // docker exec: allow `<action>` or `<service-ctl> <action>` (never interpreters, script files, or multi-arg runners)
+  if (positional.length === 1) {
+    return SAFE_DOCKER_CLEANUP_ACTION_RE.test(positional[0] ?? '');
+  }
+  if (positional.length === 2) {
+    const [binRaw, action] = positional;
+    if (!binRaw || !action || !SAFE_DOCKER_CLEANUP_ACTION_RE.test(action)) return false;
+    const binBase = binRaw.split('/').pop() ?? binRaw;
+    if (DISALLOWED_DOCKER_EXEC_BINS_RE.test(binBase) || DISALLOWED_DOCKER_EXEC_SCRIPT_EXT_RE.test(binBase)) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+const CRITICAL_CI_CMD_RE =
+  /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|lint|build|typecheck|check|audit|verify)\b|\b(?:vitest|jest|mocha|pytest|playwright|cypress|eslint|biome|tsc|semgrep|codeql|trivy|snyk|cargo\s+(?:test|build|check)|go\s+(?:test|vet|build)|dotnet\s+(?:test|build)|mvn\s+(?:test|verify)|gradle\s+(?:test|check)|rspec|mypy|ruff|flake8|bandit|make\s+test)\b/i;
+const AUX_WORKFLOW_NAME_RE =
+  /(?:star[-_\s]?history|badge|metrics|telemetry|chart|notify|notification|slack|discord|stale|labeler|greet)/i;
+const YAML_BLOCK_SCALAR_RE = /^[|>](?:[1-9][-+]?|[-+]?[1-9]|[-+])?(?:[ \t]+#.*)?$/;
+
+function stripInlineShellComment(line: string): string {
+  let inSingle = false;
+  let inDouble = false;
+  let out = '';
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (ch === '\n') {
+      out += ch;
+      continue;
+    }
+    if (ch === '\\' && !inSingle) {
+      if (i + 1 < line.length) {
+        out += ch + line[i + 1]!;
+        i++;
+      } else {
+        out += ch;
+      }
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      out += ch;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      out += ch;
+      continue;
+    }
+    if (ch === '#' && !inSingle && !inDouble && (i === 0 || /[ \t\r\n]/.test(line[i - 1]!))) {
+      const nlIdx = line.indexOf('\n', i);
+      if (nlIdx === -1) return out;
+      if (nlIdx > i && line[nlIdx - 1] === '\r') out += '\r';
+      out += '\n';
+      i = nlIdx;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function endsWithUnescapedBackslash(line: string): boolean {
+  const trimmedEnd = line.replace(/[ \t]+$/, '');
+  if (!trimmedEnd.endsWith('\\')) return false;
+  let count = 0;
+  for (let i = trimmedEnd.length - 1; i >= 0 && trimmedEnd[i] === '\\'; i--) {
+    count++;
+  }
+  return count % 2 === 1;
+}
+
+function endsWithUnquotedShellContinuation(line: string): boolean {
+  const s = line.replace(/[ \t]+$/, '');
+  if (!s) return false;
+  if (endsWithUnescapedBackslash(s)) return true;
+  let inSingle = false;
+  let inDouble = false;
+  let lastOpEnd = -1;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    if (ch === '\\' && !inSingle) {
+      i++;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (!inSingle && !inDouble) {
+      const next = s[i + 1] ?? '';
+      if ((ch === '&' && next === '&') || (ch === '|' && next === '|') || (ch === '|' && next === '&')) {
+        lastOpEnd = i + 2;
+        i++;
+      } else if (ch === '|' && (i === 0 || s[i - 1] !== '>')) {
+        lastOpEnd = i + 1;
+      }
+    }
+  }
+  return lastOpEnd === s.length;
+}
+
+function parseYamlScalarText(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed[0] === '"') {
+    let out = '';
+    for (let i = 1; i < trimmed.length; i++) {
+      const ch = trimmed[i]!;
+      if (ch === '\\' && i + 1 < trimmed.length) {
+        const next = trimmed[++i]!;
+        if (next === 'n') out += '\n';
+        else if (next === 'r') out += '\r';
+        else if (next === 't') out += '\t';
+        else out += next;
+        continue;
+      }
+      if (ch === '"') {
+        const tail = trimmed.slice(i + 1);
+        if (/^(?:[ \t]+#.*)?$/.test(tail)) {
+          return out.trim();
+        }
+        break;
+      }
+      out += ch;
+    }
+  } else if (trimmed[0] === "'") {
+    let out = '';
+    for (let i = 1; i < trimmed.length; i++) {
+      const ch = trimmed[i]!;
+      if (ch === "'") {
+        if (trimmed[i + 1] === "'") {
+          out += "'";
+          i++;
+          continue;
+        }
+        const tail = trimmed.slice(i + 1);
+        if (/^(?:[ \t]+#.*)?$/.test(tail)) {
+          return out.trim();
+        }
+        break;
+      }
+      out += ch;
+    }
+  }
+  return stripInlineShellComment(trimmed).trim();
+}
+
+function isShellRedirectAmpersand(input: string, idx: number): boolean {
+  const prev = idx > 0 ? input[idx - 1] : '';
+  const next = idx + 1 < input.length ? input[idx + 1] : '';
+  // File descriptor redirections (`2>&1`, `<&0`, `>&2`, `&>`) and Bash `|&` are not command separators.
+  if (prev === '>' || prev === '<' || prev === '|' || next === '>') return true;
+  return false;
+}
+
+function splitShellOutsideQuotes(input: string, sepRe: RegExp, trackParens: boolean): string[] {
+  const parts: string[] = [];
+  let inSingle = false;
+  let inDouble = false;
+  let parenDepth = 0;
+  let start = 0;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (ch === '\\' && !inSingle) {
+      i++;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (!inSingle && !inDouble) {
+      if (trackParens) {
+        if (ch === '(') {
+          parenDepth++;
+          continue;
+        }
+        if (ch === ')') {
+          parenDepth = Math.max(0, parenDepth - 1);
+          continue;
+        }
+        if (parenDepth > 0) continue;
+      }
+      const m = sepRe.exec(input.slice(i));
+      if (m && m.index === 0) {
+        if (m[0] === '&' && isShellRedirectAmpersand(input, i)) {
+          continue;
+        }
+        if (m[0] === '|' && input[i + 1] === '&') {
+          parts.push(input.slice(start, i));
+          i += 1;
+          start = i + 1;
+          continue;
+        }
+        parts.push(input.slice(start, i));
+        i += m[0].length - 1;
+        start = i + 1;
+      }
+    }
+  }
+  parts.push(input.slice(start));
+  return parts;
+}
+
+function stripOuterParens(expr: string): string {
+  let s = expr.trim();
+  while (s.startsWith('(') && s.endsWith(')')) {
+    let depth = 0;
+    let inSingle = false;
+    let inDouble = false;
+    let wrapsAll = true;
+    for (let i = 0; i < s.length - 1; i++) {
+      const ch = s[i]!;
+      if (ch === '\\' && !inSingle) {
+        i++;
+        continue;
+      }
+      if (ch === "'" && !inDouble) inSingle = !inSingle;
+      else if (ch === '"' && !inSingle) inDouble = !inDouble;
+      else if (!inSingle && !inDouble) {
+        if (ch === '(') depth++;
+        else if (ch === ')') {
+          depth--;
+          if (depth === 0) {
+            wrapsAll = false;
+            break;
+          }
+        }
+      }
+    }
+    if (!wrapsAll) break;
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function isEverySegmentSafeCleanup(cmdBefore: string): boolean {
+  const cleaned = stripOuterParens(cmdBefore.replace(/^\s*(?:-\s*)?run\s*:\s*/i, '').trim());
+  if (!cleaned) return false;
+  if (/^(?:&&|\|\||[|;&])/.test(cleaned)) return false;
+  const segments = splitShellOutsideQuotes(cleaned, /(?:&&|\|\||[;|&])/, false)
+    .map((seg) => stripOuterParens(seg).trim().replace(/^(?:then|else|do)\s+/i, '').trim())
+    .filter((seg) => seg.length > 0 && !/^true$/i.test(seg));
+  if (segments.length === 0) return false;
+  return segments.every(
+    (seg) => !CRITICAL_CI_CMD_RE.test(seg) && (SAFE_LAST_CMD_RE.test(seg) || isSafeDockerCleanupCommand(seg))
+  );
+}
+
+function findOrTrueMatchesOutsideQuotes(cmd: string): Array<{ index: number; text: string }> {
+  const matches: Array<{ index: number; text: string }> = [];
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i]!;
+    if (ch === '\\' && !inSingle) {
+      i++;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (!inSingle && !inDouble && ch === '|' && cmd[i + 1] === '|') {
+      const m = /^\|\|\s*true\b/.exec(cmd.slice(i));
+      if (m) {
+        matches.push({ index: i, text: m[0] });
+        i += m[0].length - 1;
+      }
+    }
+  }
+  return matches;
+}
+
+function findUnsafeOrTrueInCommand(cmd: string, startOffset: number): { index: number; evidence: string } | null {
+  let stmtWindowStart = 0;
+  for (const m of findOrTrueMatchesOutsideQuotes(cmd)) {
+    const rawSlice = cmd.slice(stmtWindowStart, m.index).replace(/^\s*(?:-\s*)?run\s*:\s*/i, '');
+    const stmts = splitShellOutsideQuotes(rawSlice, /[;\r\n]/, true);
+    const activeStmt = (stmts[stmts.length - 1] ?? '').trim();
+    if (!isEverySegmentSafeCleanup(activeStmt)) {
+      return { index: startOffset, evidence: m.text };
+    }
+    stmtWindowStart = m.index + m.text.length;
+    while (stmtWindowStart < cmd.length && /[\s;]/.test(cmd[stmtWindowStart]!)) {
+      stmtWindowStart++;
+    }
+  }
+  return null;
+}
+
+function findMaskedCiFailure(filePath: string, yaml: string): { index: number; evidence: string } | null {
+  const lines = yaml.split(/\r?\n/);
+  const workflowBase = filePath.replace(/\\/g, '/').split('/').pop() ?? filePath;
+  // Restrict workflowNameLine strictly to top-level column-0 `name:` so step names cannot poison isAuxWorkflow.
+  const workflowNameLine = lines.find((l) => /^name[ \t]*:/i.test(l)) ?? '';
+  const isAuxWorkflow =
+    (AUX_WORKFLOW_NAME_RE.test(workflowBase) || AUX_WORKFLOW_NAME_RE.test(workflowNameLine)) &&
+    !CRITICAL_CI_CMD_RE.test(yaml);
+
+  let offset = 0;
+  let currentStepIf = '';
+  let currentStepUses = '';
+  let currentStepIndent = -1;
+  let currentStepRunLines: string[] = [];
+  let pendingCoe: { index: number; evidence: string } | null = null;
+  let runBlockMode: 'none' | 'literal' | 'folded' | 'bare' = 'none';
+  let runBlockBaseIndent = -1;
+  let pendingShellCmd = '';
+  let pendingShellStartOffset = 0;
+
+  const flushPendingShell = (): { index: number; evidence: string } | null => {
+    if (!pendingShellCmd) return null;
+    const cmd = pendingShellCmd;
+    const cmdOffset = pendingShellStartOffset;
+    pendingShellCmd = '';
+    const unquoted = runBlockMode === 'bare' ? parseYamlScalarText(cmd) : cmd;
+    const cleaned = stripInlineShellComment(unquoted).trim();
+    if (!cleaned) return null;
+    currentStepRunLines.push(cleaned);
+    return findUnsafeOrTrueInCommand(cleaned, cmdOffset);
+  };
+
+  const evaluatePendingCoe = (): { index: number; evidence: string } | null => {
+    if (!pendingCoe) return null;
+    const coe = pendingCoe;
+    pendingCoe = null;
+    const stepRunText = currentStepRunLines.join('\n').trim();
+    const isAlwaysCleanupStep = /\b(?:always|failure|cancelled)\s*\(\s*\)/i.test(currentStepIf);
+    const hasCriticalCmd = CRITICAL_CI_CMD_RE.test(stepRunText);
+    if (isAuxWorkflow && !hasCriticalCmd) return null;
+    // Never suppress continue-on-error: true on `uses:` actions or empty steps; require run: where EVERY line is safe cleanup.
+    if (
+      currentStepIndent >= 0 &&
+      isAlwaysCleanupStep &&
+      !hasCriticalCmd &&
+      !currentStepUses &&
+      currentStepRunLines.length > 0
+    ) {
+      const allLinesSafe = currentStepRunLines.every((runLine) => {
+        const cleanedLine = stripInlineShellComment(runLine).trim();
+        if (!cleanedLine) return true;
+        const stmts = splitShellOutsideQuotes(cleanedLine, /;/, true)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        return stmts.length > 0 && stmts.every((stmt) => {
+          const withoutTrailingTrue = stmt.replace(/\s*\|\|\s*true\b/g, '');
+          return isEverySegmentSafeCleanup(withoutTrailingTrue);
+        });
+      });
+      if (allLinesSafe) return null;
+    }
+    return coe;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i]!;
+    const lineStart = offset;
+    offset += rawLine.length + (yaml[offset + rawLine.length] === '\r' ? 2 : 1);
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      if (runBlockMode === 'folded' && pendingShellCmd && !endsWithUnquotedShellContinuation(pendingShellCmd)) {
+        const shellHit = flushPendingShell();
+        if (shellHit) return shellHit;
+      }
+      continue;
+    }
+    if (trimmed.startsWith('#')) continue;
+
+    const indent = rawLine.match(/^[ \t]*/)?.[0]?.length ?? 0;
+
+    if (runBlockMode !== 'none' && indent <= runBlockBaseIndent) {
+      const shellHit = flushPendingShell();
+      if (shellHit) return shellHit;
+      runBlockMode = 'none';
+      runBlockBaseIndent = -1;
+    }
+
+    if (runBlockMode === 'none' && /^-\s/.test(trimmed)) {
+      const shellHit = flushPendingShell();
+      if (shellHit) return shellHit;
+      const coeHit = evaluatePendingCoe();
+      if (coeHit) return coeHit;
+      currentStepIndent = indent;
+      currentStepIf = '';
+      currentStepUses = '';
+      currentStepRunLines = [];
+      runBlockMode = 'none';
+      runBlockBaseIndent = -1;
+    } else if (runBlockMode === 'none' && currentStepIndent >= 0 && indent < currentStepIndent) {
+      const shellHit = flushPendingShell();
+      if (shellHit) return shellHit;
+      const coeHit = evaluatePendingCoe();
+      if (coeHit) return coeHit;
+      currentStepIndent = -1;
+      currentStepIf = '';
+      currentStepUses = '';
+      currentStepRunLines = [];
+    }
+
+    const ifMatch = /^(?:-\s*)?if\s*:\s*(.+)$/i.exec(trimmed);
+    if (ifMatch?.[1] && runBlockMode === 'none') {
+      currentStepIf = ifMatch[1].trim();
+    }
+
+    const usesMatch = /^(?:-\s*)?uses\s*:\s*(.+)$/i.exec(trimmed);
+    if (usesMatch?.[1] && runBlockMode === 'none') {
+      currentStepUses = usesMatch[1].trim();
+    }
+
+    if (runBlockMode !== 'none') {
+      if (runBlockMode === 'bare') {
+        if (!pendingShellCmd) pendingShellStartOffset = lineStart;
+        const isQuotedBare = /^["']/.test(pendingShellCmd || trimmed);
+        const piece = isQuotedBare ? trimmed : stripInlineShellComment(trimmed).trimEnd();
+        if (piece) pendingShellCmd += `${piece} `;
+        continue;
+      }
+      const strippedLine = stripInlineShellComment(trimmed).trimEnd();
+      if (!strippedLine) continue;
+      if (!pendingShellCmd) pendingShellStartOffset = lineStart;
+      if (endsWithUnescapedBackslash(strippedLine)) {
+        pendingShellCmd += `${strippedLine.replace(/[ \t]*\\$/, '')} `;
+        continue;
+      }
+      if (runBlockMode === 'folded') {
+        pendingShellCmd += `${strippedLine} `;
+        continue;
+      }
+      if (endsWithUnquotedShellContinuation(strippedLine)) {
+        pendingShellCmd += `${strippedLine} `;
+        continue;
+      }
+      pendingShellCmd += strippedLine;
+      const shellHit = flushPendingShell();
+      if (shellHit) return shellHit;
+      continue;
+    }
+
+    const runMatch = /^(?:-\s*)?run\s*:\s*(.*)$/i.exec(trimmed);
+    if (runMatch) {
+      const rest = (runMatch[1] ?? '').trim();
+      const dashPrefix = /^([ \t]*)(-\s+)/.exec(rawLine);
+      const nextBlockBaseIndent = dashPrefix ? dashPrefix[1]!.length + dashPrefix[2]!.length : indent;
+      if (YAML_BLOCK_SCALAR_RE.test(rest)) {
+        runBlockMode = rest[0] === '>' ? 'folded' : 'literal';
+        // Account for leading `- ` prefix on lines like `      - run: |` so sibling keys exit the run block.
+        runBlockBaseIndent = nextBlockBaseIndent;
+        continue;
+      }
+      if (!rest || rest.startsWith('#')) {
+        runBlockMode = 'bare';
+        runBlockBaseIndent = nextBlockBaseIndent;
+        continue;
+      }
+      const scalarRest = parseYamlScalarText(rest);
+      const strippedRest = stripInlineShellComment(scalarRest).trim();
+      if (strippedRest) {
+        currentStepRunLines.push(strippedRest);
+        const orHit = findUnsafeOrTrueInCommand(strippedRest, lineStart);
+        if (orHit) return orHit;
+      }
+      continue;
+    }
+
+    // Record `continue-on-error: true` and evaluate once the full step is collected
+    const coeMatch = /continue-on-error\s*:\s*true\b/i.exec(stripInlineShellComment(rawLine));
+    if (coeMatch && !pendingCoe) {
+      pendingCoe = { index: lineStart + coeMatch.index, evidence: coeMatch[0] };
+    }
+  }
+  const trailingShellHit = flushPendingShell();
+  if (trailingShellHit) return trailingShellHit;
+  return evaluatePendingCoe();
+}
 
 const SECURITY_OR_HANDLER_KEYWORD_RE =
   /\b(?:onClick|onKeyDown|onSubmit|onChange|onPointerDown|auth|requireAuth|isAuthenticated|verify|verifyToken|verifySignature|sanitize|escapeHtml|csrf|rateLimit|rateLimiter|validate|helmet|cors|session|jwt|hmac|timingSafeEqual|permission|authorize|checkAuth|guard)\b/i;
@@ -672,8 +1277,8 @@ export const auditor: ProdWeldRepoAuditor = {
       // GitHub Actions CI workflows
       if (lower.startsWith('.github/workflows/') && (lower.endsWith('.yml') || lower.endsWith('.yaml'))) {
         const text = file.readText();
-        const maskMatch = CI_MASK_RE.exec(text);
-        if (maskMatch) {
+        const maskHit = findMaskedCiFailure(file.relPath, text);
+        if (maskHit) {
           findings.push({
             id: `false-green-ci-${file.relPath}`,
             auditorId: 'false-green',
@@ -681,9 +1286,9 @@ export const auditor: ProdWeldRepoAuditor = {
             severity: 'P0',
             title: `CI workflow swallows failures in ${file.relPath}`,
             detail: 'Using "|| true" or "continue-on-error: true" allows broken builds, failing tests, or security issues to merge green.',
-            evidence: maskMatch[0],
+            evidence: maskHit.evidence,
             filePath: file.relPath,
-            line: findLineNumber(text, maskMatch.index),
+            line: findLineNumber(text, maskHit.index),
             recommendation: 'Remove error masking so CI gates fail loudly on real regressions.'
           });
         }

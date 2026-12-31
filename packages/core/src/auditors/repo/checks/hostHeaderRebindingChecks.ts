@@ -5,6 +5,16 @@ import { getProductionFiles, isEphemeralVerificationScriptPath } from '../../../
 const AUDITOR_ID = 'host-header-rebinding';
 const BUG_UNTRUSTED_HOST_URL = 'untrusted-host-header-url';
 const BUG_DNS_REBINDING_SERVER = 'dns-rebinding-unguarded-local-server';
+export const BUG_SPOOFABLE_IP_HEADER = 'spoofable-ip-header-trust';
+
+const SPOOFABLE_IP_HEADER_RE =
+  /(?:req\.headers\s*\[\s*['"](?:x-forwarded-for|x-real-ip|x-client-ip)['"]\s*\]|req\.(?:get|header)\s*\(\s*['"](?:x-forwarded-for|x-real-ip|x-client-ip)['"]\s*\)|headers\.get\s*\(\s*['"](?:x-forwarded-for|x-real-ip|x-client-ip)['"]\s*\))/i;
+
+const IP_SECURITY_GATE_CONTEXT_RE =
+  /\b(?:rateLimit|rateLimiter|ratelimit|checkRateLimit|enforceRateLimit|ipAllowlist|ipBlocklist|allowlist|blocklist|blacklist|whitelist|isAllowedIp|ipGuard|requireAdmin|too many requests)\b|\b429\b/i;
+
+const TRUSTED_PROXY_GUARD_RE =
+  /\b(?:trust\s+proxy|cf-connecting-ip|true-client-ip|x-vercel-forwarded-for|fly-client-ip|trustedProx\w*|TRUSTED_PROXY\w*|TRUSTED_PROXIES)\b/i;
 
 const SOURCE_FILE_RE = /\.(?:[cm]?[jt]sx?)$/i;
 const SKIP_PATH_RE =
@@ -72,7 +82,7 @@ export const hostHeaderRebindingChecks: ProdWeldRepoAuditor = {
   displayName: 'ArcHost — Host Header Injection & DNS Rebinding Auditor',
   description:
     'Detects untrusted Host / X-Forwarded-Host URL construction (poisoned reset/OAuth links) and DNS-rebinding-prone local servers missing Host allowlists.',
-  bugClasses: [BUG_UNTRUSTED_HOST_URL, BUG_DNS_REBINDING_SERVER],
+  bugClasses: [BUG_UNTRUSTED_HOST_URL, BUG_DNS_REBINDING_SERVER, BUG_SPOOFABLE_IP_HEADER],
 
   async run(ctx) {
     const started = Date.now();
@@ -135,6 +145,30 @@ export const hostHeaderRebindingChecks: ProdWeldRepoAuditor = {
           line,
           recommendation:
             'Reject any request whose Host header is not strictly in an explicit loopback allowlist (127.0.0.1:<port> / localhost:<port>) before dispatching routes.'
+        });
+      }
+
+      // 3. Spoofable client IP headers (X-Forwarded-For / X-Real-IP / X-Client-IP) trusted for rate limits or IP allowlists (CWE-436 / CWE-290)
+      const spoofIpHit = SPOOFABLE_IP_HEADER_RE.exec(clean);
+      if (
+        spoofIpHit &&
+        IP_SECURITY_GATE_CONTEXT_RE.test(clean) &&
+        !TRUSTED_PROXY_GUARD_RE.test(clean)
+      ) {
+        const line = findLineNumber(raw, spoofIpHit.index);
+        findings.push({
+          id: `archost-spoofable-ip-${norm}-${line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: BUG_SPOOFABLE_IP_HEADER,
+          severity: 'P1',
+          title: `Spoofable proxy IP header trusted for rate limiting or access gating in ${norm}`,
+          detail:
+            'Client-supplied X-Forwarded-For, X-Real-IP, or X-Client-IP headers can be forged by attackers to bypass rate limits or IP allowlists unless verified against trusted proxy hops or edge-authenticated headers.',
+          evidence: spoofIpHit[0].slice(0, 120),
+          filePath: norm,
+          line,
+          recommendation:
+            'Use an edge-authenticated client IP header (e.g., cf-connecting-ip behind Cloudflare) or configure strict trusted-proxy hop verification (TRUSTED_PROXIES / Express "trust proxy" hop count) before keying rate limits or allowlists.'
         });
       }
     }

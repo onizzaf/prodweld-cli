@@ -427,14 +427,41 @@ const UPGRADE_ROUTE_RULES: readonly UpgradeRouteRule[] = [
     rationale:
       'Fold into ArcVault (secrets): secret detection and credential-hygiene check.'
   },
-  // ArcCipher (auth-crypto) — OAuth, PKCE, session cookies, JWT expiration
+  // ArcCipher (auth-crypto) — OAuth, PKCE, session cookies, JWT expiration, crypto/TLS minimums
   {
     auditorId: 'auth-crypto',
     proprietaryName: 'ArcCipher',
     test: (c) =>
-      /\b(?:oauth|pkce|session\s+fixation|session\s+cookie|jwt\s+expir)\b/.test(c),
+      /\b(?:oauth|pkce|session\s+fixation|session\s+cookie|jwt\s+expir|insufficient-(?:ec|rsa|dsa)-key-size|weak-ssl-version|weak\s+ssl|rsa\s+key|dsa\s+key|ec\s+key|crypto\s+rule\s+minimums)\b/.test(c),
     rationale:
-      'Fold into ArcCipher (auth-crypto): OAuth, session, or token lifecycle guardrail.'
+      'Fold into ArcCipher (auth-crypto): OAuth, session, token lifecycle, or crypto/TLS strength guardrail.'
+  },
+  // ArcDesktop (desktop-companion-security) — localhost bridges & extension messaging
+  {
+    auditorId: 'desktop-companion-security',
+    proprietaryName: 'ArcDesktop',
+    test: (c) =>
+      /\b(?:localhost\s+http\s+bridge|desktop-ipc|localhost-bridge-origin|electron\s+ipc|extension\s+messaging)\b/.test(c),
+    rationale:
+      'Fold into ArcDesktop (desktop-companion-security): desktop localhost bridge, IPC, or extension messaging origin check.'
+  },
+  // ArcCrucible (injection-and-upload) — Unicode confusables, invisible tag chars, symlink/TOCTOU, path/archive traversal
+  {
+    auditorId: 'injection-and-upload',
+    proprietaryName: 'ArcCrucible',
+    test: (c) =>
+      /\b(?:unicode-confusable|unicode\s+confusable|zwsp|non-ascii\s+digit|tag\s+character|symlink|toctou|zip-slip|archive\s+extraction|path\s+traversal|tar\s+slip)\b/.test(c),
+    rationale:
+      'Fold into ArcCrucible (injection-and-upload): input normalization, symlink/TOCTOU, or path/archive traversal check.'
+  },
+  // ArcChassis (infra-config) — IaC, Terraform, Kubernetes, Dockerfile, explicit container runtime configs
+  {
+    auditorId: 'infra-config',
+    proprietaryName: 'ArcChassis',
+    test: (c) =>
+      /\b(?:iac|terraform|k8s|kubernetes|dockerfile|wildcard\s+iam|(?:docker|k8s|kubernetes|oci)\s+container)\b/.test(c),
+    rationale:
+      'Fold into ArcChassis (infra-config): cloud infrastructure, container, or IaC perimeter hardening check.'
   }
 ];
 

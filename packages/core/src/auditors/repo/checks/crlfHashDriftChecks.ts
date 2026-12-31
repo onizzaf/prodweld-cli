@@ -225,6 +225,23 @@ interface HelperClassification {
   unnormalizedHashHelpers: Set<string>;
 }
 
+function stripJsonParseCalls(source: string): string {
+  const re = /\bJSON\s*\.\s*parse\s*\(/g;
+  let result = '';
+  let lastIdx = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(source)) !== null) {
+    const openParenIdx = source.indexOf('(', m.index);
+    if (openParenIdx < 0) continue;
+    const callWindow = extractDelimitedWindow(source, openParenIdx, '(', ')', 1200);
+    result += source.slice(lastIdx, m.index) + '""';
+    lastIdx = openParenIdx + callWindow.length;
+    re.lastIndex = lastIdx;
+  }
+  result += source.slice(lastIdx);
+  return result;
+}
+
 function classifyFileHelpers(
   stripped: string,
   spans: ReadonlyArray<[number, number]>
@@ -241,7 +258,7 @@ function classifyFileHelpers(
 
   const inspectHelper = (name: string, params: string, body: string): void => {
     if (/\b(?:readFileSync|readFile)\b/.test(body)) {
-      const reads = findUnnormalizedUtf8Reads(body, new Set(), new Set());
+      const reads = findUnnormalizedUtf8Reads(stripJsonParseCalls(body), new Set(), new Set());
       if (CRLF_NORMALIZE_RE.test(body)) {
         normalizedReadHelpers.add(name);
       } else if (reads.length > 0) {

@@ -12,6 +12,12 @@ const PORTAL_DIALOG_RE = /\bcreatePortal\s*\(/;
 const DIALOG_MODAL_SIGNAL_RE = /role\s*=\s*["']dialog["']|aria-modal|modal-open/;
 const MODAL_EFFECT_RACE_BODY_RE =
   /classList\.add\s*\([^)]*modal|overflow\s*=\s*['"]hidden['"]|addEventListener\s*\(\s*['"]keydown['"][\s\S]{0,240}Escape/;
+// Digest §3: webkit-modal-opener-focus-restore — capturing document.activeElement as opener without explicit trigger ref fallback
+const MODAL_ACTIVE_ELEMENT_CAPTURE_RE = /(?<![=!<>])=\s*(?:\(\s*)?document\.activeElement\b/;
+const MODAL_ESCAPE_HANDLER_RE = /['"]Escape['"]/;
+const MODAL_FOCUS_RESTORE_CALL_RE = /\.focus\s*\(/;
+const MODAL_EXPLICIT_OPENER_GUARD_RE =
+  /\b(?:openerRef|triggerRef|returnFocusRef|returnFocusTo|openerEl|triggerEl|openerElement|triggerElement|fallbackFocus|restoreFocusTo|lastFocusedTrigger)\b|activeElement\s*!==\s*document\.body|document\.body\s*!==\s*activeElement|instanceof\s+HTMLButtonElement/;
 const VIRTUAL_KEYPAD_FILE_RE =
   /\b(?:registerKeypadHandler|onKeypadPress|handleKeypadKey|virtualKeypad)\b/;
 const DECIMAL_INPUT_SIGNAL_RE =
@@ -378,6 +384,45 @@ function parseOpeningTagAttributes(tagText: string, allowJsxBraces: boolean): Pa
   return attrs;
 }
 
+function collectLocalClassStringConsts(cleaned: string): Map<string, string> {
+  const consts = new Map<string, string>();
+  const re =
+    /\bconst\s+([A-Za-z_$][\w$]*)\s*(?::\s*string)?\s*=\s*(?:(['"])((?:\\.|(?!\2)[\s\S])*?)\2|`([^`$]*(?:\$(?!\{)[^`$]*)*)`)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(cleaned)) !== null) {
+    const name = m[1];
+    const value = m[3] ?? m[4];
+    if (name && value !== undefined) {
+      consts.set(name, value);
+    }
+  }
+  return consts;
+}
+
+function extractResolvedClassValuesFromExpr(
+  rawValue: string | null,
+  localConsts: ReadonlyMap<string, string>
+): string[] {
+  if (!rawValue || localConsts.size === 0) return [];
+  const trimmed = rawValue.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return [];
+  const withoutLiterals = trimmed
+    .replace(/(['"])(?:\\.|(?!\1)[\s\S])*?\1/g, ' ')
+    .replace(/`[^`]*`/g, (tmpl) => {
+      const exprs: string[] = [];
+      for (const em of tmpl.matchAll(/\$\{([\s\S]*?)\}/g)) {
+        exprs.push(em[1] ?? '');
+      }
+      return ` ${exprs.join(' ')} `;
+    });
+  const resolved: string[] = [];
+  for (const idMatch of withoutLiterals.matchAll(/\b([A-Za-z_$][\w$]*)\b/g)) {
+    const val = localConsts.get(idMatch[1]!);
+    if (val !== undefined) resolved.push(val);
+  }
+  return resolved;
+}
+
 function extractClassTokensFromAttrValue(rawValue: string | null): string[] {
   if (!rawValue) return [];
   const trimmed = rawValue.trim();
@@ -479,7 +524,8 @@ export const disabledButtonA11yChecks: ProdWeldRepoAuditor = {
       if (!isMarkup) continue;
       checksEvaluated++;
 
-      // Check React portal modal useEffect scroll-lock / Escape WebKit race
+      // Check React portal modal useEffect scroll-lock / Escape WebKit race + WebKit opener focus-restore drop
+      let flaggedPortalRace = false;
       if (
         !isHtml &&
         PORTAL_DIALOG_RE.test(cleaned) &&
@@ -491,6 +537,7 @@ export const disabledButtonA11yChecks: ProdWeldRepoAuditor = {
         if (effMatch) {
           const effWin = cleaned.slice(effMatch.index, Math.min(cleaned.length, effMatch.index + 650));
           if (MODAL_EFFECT_RACE_BODY_RE.test(effWin)) {
+            flaggedPortalRace = true;
             const line = findLineNumber(rawText, effMatch.index);
             findings.push({
               id: `${BUG_PORTAL_RACE}-${normPath}-${line}`,
@@ -510,7 +557,36 @@ export const disabledButtonA11yChecks: ProdWeldRepoAuditor = {
         }
       }
 
+      if (
+        !isHtml &&
+        !flaggedPortalRace &&
+        PORTAL_DIALOG_RE.test(cleaned) &&
+        DIALOG_MODAL_SIGNAL_RE.test(cleaned) &&
+        MODAL_ESCAPE_HANDLER_RE.test(cleaned) &&
+        MODAL_FOCUS_RESTORE_CALL_RE.test(cleaned) &&
+        MODAL_ACTIVE_ELEMENT_CAPTURE_RE.test(cleaned) &&
+        !MODAL_EXPLICIT_OPENER_GUARD_RE.test(cleaned)
+      ) {
+        const aeMatch = MODAL_ACTIVE_ELEMENT_CAPTURE_RE.exec(cleaned);
+        const line = aeMatch ? findLineNumber(rawText, aeMatch.index) : 1;
+        findings.push({
+          id: `${BUG_PORTAL_RACE}-webkit-opener-${normPath}-${line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: BUG_PORTAL_RACE,
+          severity: 'P1',
+          title: `Portal modal Escape-close relies solely on document.activeElement for focus restore (WebKit body drop) in ${normPath}`,
+          detail:
+            'In Safari/WebKit, pointer clicks on <button> openers do not move document.activeElement off document.body; restoring focus strictly from document.activeElement strands keyboard focus on document.body after Escape close.',
+          evidence: `document.activeElement focus restore without openerRef/triggerRef fallback (line ${line})`,
+          filePath: normPath,
+          line,
+          recommendation:
+            'Pass an explicit openerRef / triggerRef (or guard activeElement !== document.body with a trigger fallback) when restoring focus on portal modal close.'
+        });
+      }
+
       const buttonOpenRe = isHtml ? /<button(?=\s|>|\/)/gi : /<button(?=\s|>|\/)/g;
+      const localClassConsts = isHtml ? new Map<string, string>() : collectLocalClassStringConsts(cleaned);
       let match: RegExpExecArray | null;
 
       while ((match = buttonOpenRe.exec(cleaned)) !== null) {
@@ -543,7 +619,21 @@ export const disabledButtonA11yChecks: ProdWeldRepoAuditor = {
         const classAttr = attrs.find((a) =>
           isHtml ? a.name.toLowerCase() === 'class' : a.name === 'className' || a.name === 'class'
         );
+        const resolvedConstClasses = isHtml
+          ? []
+          : extractResolvedClassValuesFromExpr(classAttr?.rawValue ?? null, localClassConsts);
+        if (resolvedConstClasses.some((val) => DISABLED_INLINE_STYLE_CUE_RE.test(val))) {
+          continue;
+        }
         const buttonClasses = extractClassTokensFromAttrValue(classAttr?.rawValue ?? null);
+        for (const val of resolvedConstClasses) {
+          for (const part of val.split(/\s+/)) {
+            const clean = part.trim();
+            if (clean && /^[A-Za-z_-][A-Za-z0-9_-]*$/.test(clean)) {
+              buttonClasses.push(clean);
+            }
+          }
+        }
         if (buttonClasses.some((cls) => cssIndex.styledClasses.has(cls))) {
           continue;
         }

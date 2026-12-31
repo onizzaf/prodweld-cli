@@ -1256,6 +1256,21 @@ export const auditor: ProdWeldUrlAuditor = {
     DIFF_AUTH_LEAK_BUG_CLASS
   ],
   async run(ctx) {
+    if (ctx.passiveOnly === true) {
+      return {
+        status: 'SKIP_WITH_REASON',
+        checksEvaluated: 0,
+        skipReason: 'Passive-only mode disables seeded invariant fuzzing and active chaos probes.',
+        skippedBugClasses: [
+          'fuzz-uncaught-runtime-crash',
+          'fuzz-unexpected-third-party-request',
+          'fuzz-csp-violation',
+          'fuzz-resource-leak-growth',
+          DIFF_AUTH_LEAK_BUG_CLASS
+        ],
+        findings: []
+      };
+    }
     if (ctx.fuzz !== true) {
       return {
         status: 'SKIP_WITH_REASON',

@@ -110,6 +110,7 @@ export const auditor: ProdWeldRepoAuditor = {
     let checksEvaluated = 0;
     let sawPdfGenerator = false;
     let pdfGenFile: string | undefined;
+    let pdfGenLine: number | undefined;
     let sawPdfVerifier = false;
 
     for (const file of getProductionFiles(ctx)) {
@@ -122,9 +123,13 @@ export const auditor: ProdWeldRepoAuditor = {
       checksEvaluated++;
       const code = getStrippedCode(file);
 
-      if (PDF_GEN_SIGNAL_RE.test(code)) {
+      const pdfGenMatch = PDF_GEN_SIGNAL_RE.exec(code);
+      if (pdfGenMatch) {
         sawPdfGenerator = true;
-        if (!pdfGenFile) pdfGenFile = normPath;
+        if (!pdfGenFile) {
+          pdfGenFile = normPath;
+          pdfGenLine = findLineNumber(raw, pdfGenMatch.index);
+        }
       }
       if (PDF_VERIFY_SIGNAL_RE.test(code)) {
         sawPdfVerifier = true;
@@ -285,6 +290,7 @@ export const auditor: ProdWeldRepoAuditor = {
           'Repository generates PDFs without verifying output integrity (%PDF- header, non-empty byteLength, page count, or ink density), risking silent blank/corrupt exports.',
         evidence: `PDF generation detected in ${pdfGenFile} with no verification check found across scanned files`,
         filePath: pdfGenFile,
+        line: pdfGenLine ?? 1,
         recommendation:
           'Validate generated PDFs for the %PDF- header, expected byteLength > 0, valid page count, and non-blank content before publishing or delivering.'
       });

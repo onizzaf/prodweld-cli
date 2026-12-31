@@ -7,10 +7,10 @@ interface SuggestionEntry {
   code: string;
 }
 
-const DETERMINISTIC_SUGGESTIONS: Readonly<Record<string, SuggestionEntry>> = {
+export const DETERMINISTIC_SUGGESTIONS: Readonly<Record<string, SuggestionEntry>> = {
   'cors-wildcard': {
     lang: 'ts',
-    code: "res.setHeader('Access-Control-Allow-Origin', process.env.ALLOWED_ORIGIN ?? 'https://app.example.com');"
+    code: "const allowedOrigin = process.env.ALLOWED_ORIGIN;\nif (allowedOrigin) res.setHeader('Access-Control-Allow-Origin', allowedOrigin);"
   },
   'session-cookie-unsafe-options': {
     lang: 'ts',
@@ -50,7 +50,7 @@ const DETERMINISTIC_SUGGESTIONS: Readonly<Record<string, SuggestionEntry>> = {
   },
   'deprecated-http-header-or-csp': {
     lang: 'http',
-    code: 'Reporting-Endpoints: csp-endpoint="https://example.com/csp-reports"'
+    code: 'Reporting-Endpoints: csp-endpoint="/api/csp-reports"'
   },
   'tls-verification-disabled': {
     lang: 'ts',
@@ -78,17 +78,107 @@ const DETERMINISTIC_SUGGESTIONS: Readonly<Record<string, SuggestionEntry>> = {
   },
   'python-cors-wildcard-or-debug': {
     lang: 'python',
-    code: 'allow_origins=[os.environ.get("ALLOWED_ORIGIN", "https://app.example.com")]'
+    code: 'allow_origins=[o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()]'
   }
 };
+
+export interface PrRealDiffEdit {
+  filePath: string;
+  bugClass?: string;
+  description: string;
+  beforeContent: string | null;
+  afterContent: string;
+  sourceId: string;
+}
+
+export interface PrCommentRenderOptions {
+  /** Real file-anchored codemod/recipe edits planned against the target repository. */
+  realDiffEdits?: readonly PrRealDiffEdit[];
+}
 
 export interface PrReviewSuggestionItem {
   path: string;
   line: number;
+  start_line?: number;
   side: 'RIGHT';
   bugClass: string;
   title: string;
   body: string;
+}
+
+interface AnchoredHunk {
+  startLine: number;
+  endLine: number;
+  replacementCode: string;
+  unifiedDiff: string;
+}
+
+function extractAnchoredDiffHunk(
+  beforeContent: string | null,
+  afterContent: string
+): AnchoredHunk | null {
+  if (beforeContent === afterContent) return null;
+  const beforeLines = beforeContent !== null ? beforeContent.split(/\r?\n/) : [];
+  const afterLines = afterContent.split(/\r?\n/);
+
+  let firstDiff = 0;
+  const minLen = Math.min(beforeLines.length, afterLines.length);
+  while (firstDiff < minLen && beforeLines[firstDiff] === afterLines[firstDiff]) {
+    firstDiff += 1;
+  }
+  let bEnd = beforeLines.length - 1;
+  let aEnd = afterLines.length - 1;
+  while (bEnd >= firstDiff && aEnd >= firstDiff && beforeLines[bEnd] === afterLines[aEnd]) {
+    bEnd -= 1;
+    aEnd -= 1;
+  }
+
+  const rawAddedLines = afterLines.slice(firstDiff, aEnd + 1);
+  let startLine = firstDiff + 1;
+  let endLine = Math.max(startLine, bEnd + 1);
+  let replacementLines = rawAddedLines;
+
+  // For pure insertions (0 lines deleted: bEnd < firstDiff), GitHub PR `suggestion` blocks
+  // REPLACE the anchored line(s) on the RIGHT side — so we must include the existing anchor line
+  // to avoid deleting user code when clicking "Commit suggestion".
+  if (beforeContent !== null && bEnd < firstDiff && rawAddedLines.length > 0) {
+    if (firstDiff < beforeLines.length) {
+      startLine = firstDiff + 1;
+      endLine = firstDiff + 1;
+      replacementLines = [...rawAddedLines, beforeLines[firstDiff]!];
+    } else if (beforeLines.length > 0) {
+      startLine = beforeLines.length;
+      endLine = beforeLines.length;
+      replacementLines = [beforeLines[beforeLines.length - 1]!, ...rawAddedLines];
+    }
+  }
+
+  const ctxStart = Math.max(0, firstDiff - 2);
+  const bCtxEnd = Math.min(beforeLines.length, Math.max(firstDiff, bEnd + 1) + 2);
+  const aCtxEnd = Math.min(afterLines.length, Math.max(firstDiff, aEnd + 1) + 2);
+
+  const oldCount = Math.max(0, bCtxEnd - ctxStart);
+  const newCount = Math.max(0, aCtxEnd - ctxStart);
+  const diffLines: string[] = [`@@ -${ctxStart + 1},${oldCount} +${ctxStart + 1},${newCount} @@`];
+  for (let i = ctxStart; i < firstDiff; i += 1) {
+    diffLines.push(` ${beforeLines[i] ?? ''}`);
+  }
+  for (let i = firstDiff; i <= bEnd && i < beforeLines.length; i += 1) {
+    diffLines.push(`-${beforeLines[i] ?? ''}`);
+  }
+  for (let i = firstDiff; i <= aEnd && i < afterLines.length; i += 1) {
+    diffLines.push(`+${afterLines[i] ?? ''}`);
+  }
+  for (let i = aEnd + 1; i < aCtxEnd; i += 1) {
+    diffLines.push(` ${afterLines[i] ?? ''}`);
+  }
+
+  return {
+    startLine,
+    endLine,
+    replacementCode: replacementLines.join('\n'),
+    unifiedDiff: diffLines.join('\n').slice(0, 1400)
+  };
 }
 
 /**
@@ -154,10 +244,45 @@ export function filterSuggestionsToPrDiff(
 
 export function buildPrReviewSuggestionsPayload(
   report: AuditReport,
-  maxSuggestions = 10
+  maxSuggestions = 10,
+  opts?: PrCommentRenderOptions
 ): PrReviewSuggestionItem[] {
   const out: PrReviewSuggestionItem[] = [];
   const seen = new Set<string>();
+  const coveredFiles = new Set<string>();
+
+  // 1. Prefer real file-anchored codemod/recipe diff hunks when available
+  for (const edit of opts?.realDiffEdits ?? []) {
+    if (out.length >= maxSuggestions) break;
+    if (edit.beforeContent === null) continue; // Newly created files cannot be line-anchored in existing PR review hunks
+    const hunk = extractAnchoredDiffHunk(edit.beforeContent, edit.afterContent);
+    if (!hunk || !hunk.replacementCode) continue;
+    const cleanPath = edit.filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+    const key = `${cleanPath}:${hunk.endLine}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    coveredFiles.add(cleanPath);
+    const matchingFinding = report.findings.find(
+      (f) =>
+        f.filePath?.replace(/\\/g, '/').replace(/^\.\//, '') === cleanPath &&
+        (!edit.bugClass || f.bugClass === edit.bugClass)
+    );
+    const bugClass = edit.bugClass ?? matchingFinding?.bugClass ?? edit.sourceId;
+    const sev = matchingFinding?.severity ?? 'P1';
+    const title = matchingFinding?.title ?? edit.description;
+
+    out.push({
+      path: cleanPath,
+      line: hunk.endLine,
+      ...(hunk.startLine < hunk.endLine ? { start_line: hunk.startLine } : {}),
+      side: 'RIGHT',
+      bugClass,
+      title,
+      body: `**ProdWeld (${sev} · \`${bugClass}\`):** ${title}\n\n\`\`\`suggestion\n${hunk.replacementCode}\n\`\`\``
+    });
+  }
+
+  // 2. Fallback deterministic suggestions for findings not covered by a real planned edit
   const sevRank = { P0: 0, P1: 1, P2: 2 };
   const sorted = [...report.findings].sort(
     (a, b) => sevRank[a.severity] - sevRank[b.severity]
@@ -169,6 +294,7 @@ export function buildPrReviewSuggestionsPayload(
     const entry = DETERMINISTIC_SUGGESTIONS[f.bugClass];
     if (!entry) continue;
     const cleanPath = f.filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+    if (coveredFiles.has(cleanPath)) continue;
     const key = `${cleanPath}:${f.line}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -185,7 +311,34 @@ export function buildPrReviewSuggestionsPayload(
   return out;
 }
 
-function renderDeterministicSuggestions(findings: readonly AuditFinding[]): string {
+function renderRealDiffHunks(realDiffEdits: readonly PrRealDiffEdit[]): string {
+  const blocks: string[] = [];
+  for (const edit of realDiffEdits) {
+    const hunk = extractAnchoredDiffHunk(edit.beforeContent, edit.afterContent);
+    if (!hunk) continue;
+    const cleanPath = edit.filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+    const loc =
+      edit.beforeContent === null
+        ? `${cleanPath} (new file)`
+        : `${cleanPath}:${hunk.startLine}`;
+    const tag = edit.bugClass ? ` (\`${edit.bugClass}\`)` : '';
+    blocks.push(
+      `#### \`${loc}\` — ${edit.description}${tag}\n\`\`\`diff\n${hunk.unifiedDiff}\n\`\`\``
+    );
+    if (blocks.length >= 4) break;
+  }
+  if (blocks.length === 0) return '';
+  return `\n### Verified Auto-Fix Diff Hunks\n${blocks.join('\n\n')}\n`;
+}
+
+function renderDeterministicSuggestions(
+  findings: readonly AuditFinding[],
+  opts?: PrCommentRenderOptions
+): string {
+  if (opts?.realDiffEdits && opts.realDiffEdits.length > 0) {
+    const realBlock = renderRealDiffHunks(opts.realDiffEdits);
+    if (realBlock) return realBlock;
+  }
   const blocks: string[] = [];
   for (const f of findings) {
     if (!f.filePath) continue;
@@ -203,7 +356,11 @@ function renderDeterministicSuggestions(findings: readonly AuditFinding[]): stri
   return `\n### Deterministic Quick-Fix Snippets\n${blocks.join('\n\n')}\n`;
 }
 
-export function renderPrCommentMarkdown(report: AuditReport, diff?: AuditDiffReport): string {
+export function renderPrCommentMarkdown(
+  report: AuditReport,
+  diff?: AuditDiffReport,
+  opts?: PrCommentRenderOptions
+): string {
   const { summary } = report;
   const badge = summary.status === 'PASS' ? 'PASS' : 'BLOCKED';
   const deltaLine = diff
@@ -301,12 +458,40 @@ export function renderPrCommentMarkdown(report: AuditReport, diff?: AuditDiffRep
           })
         ].join('\n');
 
-  const suggestionsSection = renderDeterministicSuggestions(topFindings);
+  const suggestionsSection = renderDeterministicSuggestions(topFindings, opts);
+
+  const diagWarnings = report.diagnosticWarnings ?? [];
+  const covWarnings = report.coverageWarnings ?? [];
+  let advisoriesSection = '';
+  if (diagWarnings.length > 0 || covWarnings.length > 0) {
+    const lines: string[] = [
+      '',
+      `### Self-Check & Coverage Advisories (Non-Blocking · ${diagWarnings.length + covWarnings.length})`
+    ];
+    for (const w of diagWarnings.slice(0, 5)) {
+      lines.push(`- **[\`${w.code}\`]** ${w.message} _(${w.guidance})_`);
+    }
+    for (const w of covWarnings.slice(0, 5)) {
+      lines.push(`- **[\`${w.code}\`]** ${w.message}`);
+    }
+    advisoriesSection = `${lines.join('\n')}\n`;
+  }
+
+  const subscoresLine = summary.categorySubscores
+    ? `\n- **Category Subscores:** ${[
+        summary.categorySubscores.security,
+        summary.categorySubscores.packagesReliability,
+        summary.categorySubscores.accessibilityMobile,
+        summary.categorySubscores.launchPerf
+      ]
+        .map((s) => `${s.label}: ${s.score}/100 (${s.grade})`)
+        .join(' · ')}`
+    : '';
 
   return `## ProdWeld Pre-Deploy Gate — **${badge}** (${summary.score}/100 · Grade ${summary.grade})
 
-- **P0 Blockers:** ${summary.p0Count} | **P1 High:** ${summary.p1Count} | **P2 Polish:** ${summary.p2Count} | **Checks Evaluated:** ${summary.totalChecksEvaluated}${deltaLine}${governanceLine}${edgeTelemetryLine}
-${fusionSection}${keystoneSection}
+- **P0 Blockers:** ${summary.p0Count} | **P1 High:** ${summary.p1Count} | **P2 Polish:** ${summary.p2Count} | **Checks Evaluated:** ${summary.totalChecksEvaluated}${subscoresLine}${deltaLine}${governanceLine}${edgeTelemetryLine}
+${fusionSection}${keystoneSection}${advisoriesSection}
 ### Compliance Snapshot
 | Framework | Controls Clean | Open Hits | Status | Scope / Notes |
 | :--- | :--- | :--- | :--- | :--- |

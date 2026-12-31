@@ -27,6 +27,7 @@ export const BUG_CLASS_FAMILY_MAP: Readonly<Record<string, string>> = {
   'weak-password-hashing': 'password-cryptography',
   'client-token-localstorage': 'token-storage',
   'non-constant-time-secret-compare': 'timing-safe-compare',
+  'fail-open-missing-secret-default': 'auth-configuration',
 
   // billing-webhook-replay
   'webhook-replay-timestamp-unguarded': 'webhook-verification',
@@ -327,6 +328,8 @@ export const BUG_CLASS_FAMILY_MAP: Readonly<Record<string, string>> = {
   // host-header-rebinding (ArcHost)
   'untrusted-host-header-url': 'host-header-rebinding',
   'dns-rebinding-unguarded-local-server': 'host-header-rebinding',
+  'spoofable-ip-header-trust': 'host-header-rebinding',
+  'unbounded-response-stream-and-callback-ordering': 'edge-cache-and-resilience',
 
   // semantic DOM preservation diff
   'semantic-dom-regression': 'semantic-dom-preservation',
@@ -342,6 +345,10 @@ export const BUG_CLASS_FAMILY_MAP: Readonly<Record<string, string>> = {
   'rate-limiter-quadratic-eviction-dos': 'rate-limit-dos-resilience',
   'virtual-keypad-separator-or-fallback-shadow': 'virtual-keypad-input-contract',
   'incomplete-edge-header-canary-paths': 'edge-header-canary-coverage',
+  'canary-silent-subpath-strip': 'live-canary-url-integrity',
+  'canary-frame-ancestors-wildcard-clickjacking': 'live-csp-policy-strength',
+  'canary-static-html-misses-dynamic-third-party': 'live-third-party-runtime-detection',
+  'canary-antibot-interstitial-false-signal': 'live-canary-antibot-classification',
   'narrow-regex-parseint-static-audit': 'auditor-regex-coverage',
 
   // Wave B: GitHub Actions CI/CD Security (ArcPipeline)
@@ -396,9 +403,28 @@ export const BUG_CLASS_FAMILY_MAP: Readonly<Record<string, string>> = {
 
   // Wave J.2: Reality-Check Graduated Detectors (6 bug classes -> 274 total)
   'claim-vs-runtime-subprocessor-contradiction': 'third-party-privacy',
+  'live-security-claim-header-drift': 'third-party-privacy',
   'stealth-subprocessor-claim-contradiction': 'third-party-privacy',
+  'ui-stub-cta-or-fake-backend': 'broken-ui-control',
   'mobile-workspace-fold-starvation': 'responsive-layout',
   'mobile-desktop-interaction-hint': 'mobile-form-usability',
   'locale-toggle-header-desync': 'broken-ui-control',
-  'primary-cta-aborted-or-failed-post': 'network-reliability'
+  'primary-cta-aborted-or-failed-post': 'network-reliability',
+
+  // Cloud Edge instant scan bug classes (apps/cloud-app/functions/api/cloud/scans/edge.ts)
+  'edge-https-transport': 'transport-security',
+  'edge-csp-header': 'csp-inline-script',
+  'edge-hsts-header': 'security-headers',
+  'edge-clickjacking-guard': 'security-headers',
+  'edge-nosniff-and-referrer': 'security-headers',
+  'edge-coop-corp-isolation': 'cross-origin-resource-policy',
+  'edge-security-headers': 'security-headers',
+  'edge-client-bundle-secrets': 'secret-exposure',
+  'edge-browser-ai-api-call': 'client-llm-api-call',
+  'edge-dotfile-exposure': 'sensitive-endpoint-exposure',
+  'edge-legal-policy-links': 'payment-compliance',
+  'edge-robots-ai-crawlers': 'seo-metadata',
+  'edge-llms-txt-readiness': 'seo-metadata',
+  'edge-structured-data-og': 'seo-metadata',
+  'edge-security-txt-contact': 'security-disclosure'
 };

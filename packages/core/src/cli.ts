@@ -1,5 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  extractFalsePositivesFromPayload,
+  extractProposalsFromPayload,
+  runBridgeKnowledgePass
+} from './exchange/bridgeSync.js';
 import { buildAndWriteDiscoveryFeed } from './exchange/discoveryFeed.js';
 import { ingestFusionProposals } from './exchange/fusionProposals.js';
 import { ingestGapProposals, promoteGap } from './exchange/gapQueue.js';
@@ -33,9 +38,12 @@ import {
   loadCisaKevSnapshot,
   saveCisaKevSnapshot
 } from './feeds/cisaKevClient.js';
+import { fetchArcBeaconSummary } from './feeds/cweTrendFeed.js';
+import { saveArcBeaconSnapshot } from './loops/autonomousLoopSummary.js';
 import { finalizeFixLoop, startFixLoop, stepFixLoop } from './loops/fixLoop.js';
 import { runClientPack } from './loops/clientPack.js';
 import { parseProspectList, runProspectBatch } from './loops/prospectBatch.js';
+import { runWebCorpus } from './loops/webCorpusRunner.js';
 import { runDriftWatch } from './loops/driftWatch.js';
 import { scaffoldBlindSpotAuditor } from './loops/blindSpotScaffold.js';
 import {
@@ -85,7 +93,7 @@ Core Developer Commands:
 Advanced Audit, Guardrails & Verification:
   audit [--repo path] [--tier fast|push|release] [--url url | --dir staticDir] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--browsers chromium,firefox,webkit] [--perf-budget] [--check-print] [--exclude dir] [--storage-state path] [--online] [--semgrep] [--export-graph] [--strict-cve] [--bola] [--trust-target-scripts] [--untrusted] [--public | --weldshield] [--format audit-exchange-v1] [--exchange-dir dir] [--out path]
   guard [--file <path> | --staged | --stdin-hook <claude|cursor>] [--phase pre-tool|post-edit|pre-commit] [--auto-heal] [--json] [--repo <path>]
-  init-hooks --ide <claude|cursor|windsurf|antigravity|git> [--write] [--repo <path>]
+  init-hooks --ide <claude|cursor|windsurf|antigravity|git> [--mcp-tool] [--write] [--repo <path>]
   suppress --bug-class <id> --reason "<why>" --owner "<team>" --expires <YYYY-MM-DD> [--file <relPath>] [--repo <path>]
   invariants:infer [--repo <path>] [--out <file>] [--write] [--json]
   invariants:check [--repo <path>] [--invariants <file>] [--strict-cve] [--json]
@@ -93,24 +101,26 @@ Advanced Audit, Guardrails & Verification:
   verify:patch (--patch <file> | --pr <base>..<head>) [--repo <path>] [--repro <cmd> --trust-target-scripts] [--bug-class <id[,id2]>] [--record-exchange] [--fp-bug-class <id>] [--fp-reason "<why>"] [--exchange-dir <path>] [--json]
   keystone:simulate --target <fileOrNodeId[,target2]> [--repo <path>] [--recipe <id[,id2]>] [--strict-cve] [--json]
   canary --url <url> [--www-redirect] [--expect-corp /og-image.png,/verified-badge.svg] [--allowed-origins https://a.com] [--json]
-  diff <before.json> <after.json> [--out dir] [--pdf]
+  diff <before.json> <after.json> [--out dir] [--pdf] [--proof-card] [--public]
   --list-rules [--format json] [--exchange-dir dir]
   taxonomy:report [--format json]
   init-client-kit <targetRepoPath>
 
 Exchange, Feedback & Autonomous Evolution:
   ingest-gaps --from <path-to-gaps.json> [--exchange-dir dir]
+  bridge:sync [--from <dir-or-file>]... [--exchange-dir dir] [--json]
   promote-gap <gapId> [--exchange-dir dir] [--bug-class <id>] [--auditor-id <id>]
   promote:batch --plan [--include-in-lane] [--scaffold] [--exchange-dir dir] [--out dir]
   promote:batch --verify-close [--precision-gate] [--gap-ids id1,id2] [--exchange-dir dir]
   fp:record --auditor <id> --bug-class <id> --severity <P0|P1|P2> --reason "<why>" [--file <relPath>] [--snippet "<codeSnippet>"] [--exchange-dir dir]
+  fp:ingest --from <path-to-fps.json> [--exchange-dir dir]
   report-fp --from <path-to-fps.json> [--exchange-dir dir]
   resolve-fp <fpId> [--status resolved|confirmed-fix|wont-fix] [--exchange-dir dir]
   fp:triage [--exchange-dir <dir>] [--reports-dir <dir>] [--messy-benchmark <file>] [--out <dir>]
   fp:plan [--exchange-dir <dir>] [--reports-dir <dir>] [--messy-benchmark <file>] [--out <dir>]
   fp:verify-close [--ids <id1,id2>] [--exchange-dir <dir>]
   fusion:mine --in <reportsDir> [--controls-dir <dir>] [--min-count N] [--evaluate] [--ingest] [--exchange-dir <dir>]
-  discovery:classify [--exchange-dir <dir>] [--corpus-summary <path>]
+  discovery:classify [--exchange-dir <dir>] [--corpus-summary <path>] [--sync-calibration]
   research:synthesize --signals <signals.json> [--out <dir>] [--write]
   feed:mine [--online] [--kev-state <file>] [--ingest] [--exchange-dir <dir>]
   blindspot:add --id <kebab> --scope repo|url --tier fast|push|release --bug-class <kebab> --title "<title>" [--dry-run]
@@ -123,7 +133,8 @@ Operator Loops, Cloud Bridge & Local Console:
   loop:finalize [--out dir] [--no-pdf]
   loop:patch --workspace <dir> --edits <edits.json> [--bug-class <id>] [--max-lines N] [--max-files N]
   prospect <url> [--client Name] [--repo path] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--out dir] [--storage-state path] [--online] [--public | --weldshield] [--fix-plan] [--red-team] [--badge] [--badge-url url]
-  prospect:batch <listFile> [--out dir] [--crawl] [--max-pages N] [--concurrency N] [--public | --weldshield] [--no-pdf]
+  prospect:batch <listFile> [--out dir] [--crawl] [--max-pages N] [--concurrency N] [--passive-only] [--public | --weldshield] [--no-pdf]
+  web:corpus [--corpus core|pool|all|path] [--bucket name] [--lane all|passive-polite|active-authorized] [--include-local-docker] [--rotate-slice N] [--offset N] [--max-sites N] [--concurrency N] [--host-delay-ms N] [--url-timeout-ms N] [--out dir] [--exchange-dir dir] [--fresh] [--no-triage] [--ingest] [--verify-urls] [--online]
   watch [--url url | --dir staticDir] [--routes /,/pricing] [--state file] [--out dir] [--webhook url]
   lab:index --repo <path> [--deploys <json>] [--target-id <id>] [--max-commits N] --out <timeline.json>
   lab:replay --timeline <timeline.json> [--repo <path>] [--max-pairs 25] [--anchors 8] [--concurrency 2] [--cache dir] [--out dir]
@@ -165,20 +176,7 @@ async function main(): Promise<void> {
       throw new Error(`Failed to parse gap proposals JSON at "${fromPath}": ${detail}`);
     }
 
-    let proposals: unknown[];
-    if (Array.isArray(parsed)) {
-      proposals = parsed;
-    } else if (
-      parsed !== null &&
-      typeof parsed === 'object' &&
-      Array.isArray((parsed as Record<string, unknown>).proposals)
-    ) {
-      proposals = (parsed as { proposals: unknown[] }).proposals;
-    } else {
-      throw new Error(
-        `Invalid gap proposals payload in "${fromPath}": expected a JSON array or an object with a "proposals" array.`
-      );
-    }
+    const proposals = extractProposalsFromPayload(parsed, fromPath);
 
     const res = await ingestGapProposals({
       proposals,
@@ -318,7 +316,41 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (command === 'report-fp') {
+  if (command === 'bridge:sync') {
+    const syncArgs = expandEqualsFlags(rest);
+    const exchangeDir = parseExchangeDirFlag(syncArgs);
+    const wantJson = hasFlag(syncArgs, '--json');
+    const sources: string[] = [];
+    for (let i = 0; i < syncArgs.length; i += 1) {
+      if (syncArgs[i] === '--from') {
+        const next = syncArgs[i + 1];
+        if (!next || next.startsWith('--')) {
+          throw new Error('Usage: prodweld bridge:sync [--from <dir-or-file>]... [--exchange-dir <dir>] [--json]');
+        }
+        sources.push(path.resolve(next));
+        i += 1;
+      }
+    }
+    const res = await runBridgeKnowledgePass({
+      ...(exchangeDir ? { exchangeDir } : {}),
+      ...(sources.length > 0 ? { sources } : {}),
+      repoRoot: process.cwd()
+    });
+    if (wantJson) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    for (const warning of res.warnings) {
+      console.warn(warning);
+    }
+    console.log(`Bridge Knowledge Pass (${res.status}) in ${res.durationMs}ms:`);
+    for (const line of res.outputLines) {
+      console.log(`  ${line}`);
+    }
+    return;
+  }
+
+  if (command === 'report-fp' || command === 'fp:ingest') {
     const fpArgs = expandEqualsFlags(rest);
     if (!hasFlag(fpArgs, '--from')) {
       throw new Error('Usage: prodweld report-fp --from <path-to-fps.json> [--exchange-dir <dir>]');
@@ -338,26 +370,7 @@ async function main(): Promise<void> {
       throw new Error(`Failed to parse false-positive proposals JSON at "${fromPath}": ${detail}`);
     }
 
-    let proposals: unknown[];
-    if (Array.isArray(parsed)) {
-      proposals = parsed;
-    } else if (
-      parsed !== null &&
-      typeof parsed === 'object' &&
-      Array.isArray((parsed as Record<string, unknown>).proposals)
-    ) {
-      proposals = (parsed as { proposals: unknown[] }).proposals;
-    } else if (
-      parsed !== null &&
-      typeof parsed === 'object' &&
-      Array.isArray((parsed as Record<string, unknown>).fps)
-    ) {
-      proposals = (parsed as { fps: unknown[] }).fps;
-    } else {
-      throw new Error(
-        `Invalid false-positive proposals payload in "${fromPath}": expected a JSON array or an object with a "proposals" array.`
-      );
-    }
+    const proposals = extractFalsePositivesFromPayload(parsed, fromPath);
 
     const res = ingestFalsePositives({
       proposals,
@@ -611,6 +624,7 @@ async function main(): Promise<void> {
     const crawl = hasFlag(rest, '--crawl');
     const maxPages = parseMaxPagesFlag(rest);
     const publicMode = hasPublicModeFlag(rest);
+    const passiveOnly = hasFlag(rest, '--passive-only');
     const outDir = path.resolve(getFlag(rest, '--out') ?? path.join('out', 'prospect-batch'));
     const res = await runProspectBatch({
       entries,
@@ -619,7 +633,8 @@ async function main(): Promise<void> {
       renderPdf: !rest.includes('--no-pdf'),
       ...(crawl ? { crawl: true } : {}),
       ...(maxPages !== undefined ? { maxPages } : {}),
-      ...(publicMode ? { publicMode: true } : {})
+      ...(publicMode ? { publicMode: true } : {}),
+      ...(passiveOnly ? { passiveOnly: true } : {})
     });
     console.log(`\n=== ProdWeld Prospect Triage Board (${res.total} audited) ===`);
     for (const r of res.rows) {
@@ -826,6 +841,56 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === 'web:corpus' || command === 'web:grow') {
+    const wcArgs = expandEqualsFlags(rest);
+    const corpus = getFlag(wcArgs, '--corpus') ?? 'core';
+    const bucket = getFlag(wcArgs, '--bucket');
+    const rawLane = (getFlag(wcArgs, '--lane') ?? 'all').trim();
+    const lane =
+      rawLane === 'active-authorized' || rawLane === 'passive-polite' || rawLane === 'all'
+        ? rawLane
+        : 'all';
+    const includeLocalDocker = hasFlag(wcArgs, '--include-local-docker');
+    const rotateSliceRaw = getFlag(wcArgs, '--rotate-slice');
+    const offsetRaw = getFlag(wcArgs, '--offset');
+    const maxSitesRaw = getFlag(wcArgs, '--max-sites');
+    const hostDelayRaw = getFlag(wcArgs, '--host-delay-ms');
+    const urlTimeoutRaw = getFlag(wcArgs, '--url-timeout-ms');
+    const outDir = path.resolve(getFlag(wcArgs, '--out') ?? path.join('out', 'web-corpus'));
+    const exchangeDir = parseExchangeDirFlag(wcArgs);
+
+    const summary = await runWebCorpus({
+      corpus,
+      ...(bucket ? { bucket } : {}),
+      lane,
+      includeLocalDocker,
+      ...(rotateSliceRaw ? { rotateSlice: Number.parseInt(rotateSliceRaw, 10) } : {}),
+      ...(offsetRaw ? { offset: Number.parseInt(offsetRaw, 10) } : {}),
+      ...(maxSitesRaw ? { maxSites: Number.parseInt(maxSitesRaw, 10) } : {}),
+      concurrency: parseConcurrencyFlag(getFlag(wcArgs, '--concurrency')),
+      ...(hostDelayRaw ? { hostDelayMs: Number.parseInt(hostDelayRaw, 10) } : {}),
+      ...(urlTimeoutRaw ? { urlTimeoutMs: Number.parseInt(urlTimeoutRaw, 10) } : {}),
+      outDir,
+      ...(exchangeDir ? { exchangeDir } : {}),
+      fresh: hasFlag(wcArgs, '--fresh'),
+      triage: !hasFlag(wcArgs, '--no-triage'),
+      ingest: hasFlag(wcArgs, '--ingest'),
+      verifyUrls: hasFlag(wcArgs, '--verify-urls'),
+      online: hasFlag(wcArgs, '--online')
+    });
+
+    console.log(
+      `\n=== ProdWeld Web Corpus (${summary.corpusLabel}) ===\n` +
+        `  Selected: ${summary.totalSelected} | Attempted: ${summary.totalAttempted}\n` +
+        `  DONE: ${summary.counts.done} | WAF_BLOCKED: ${summary.counts.wafBlocked} | ROBOTS_DISALLOWED: ${summary.counts.robotsDisallowed} | SSRF_BLOCKED: ${summary.counts.ssrfBlocked} | TIMEOUT: ${summary.counts.timeout} | ERROR: ${summary.counts.error}\n` +
+        `  Clean-Control Drift: ${summary.cleanControlSummary.driftFindings.length} finding(s) across ${summary.cleanControlSummary.sitesWithP0OrP1}/${summary.cleanControlSummary.sitesScanned} site(s)\n` +
+        `  Health: ${summary.healthMarkdownPath}` +
+        (summary.triageMarkdownPath ? `\n  Triage: ${summary.triageMarkdownPath}` : '') +
+        '\n'
+    );
+    return;
+  }
+
   if (command === 'corpus-harvest') {
     const harvestArgs = expandEqualsFlags(rest);
     const maxRepos = Number.parseInt(getFlag(harvestArgs, '--max-repos') ?? '6', 10);
@@ -838,7 +903,12 @@ async function main(): Promise<void> {
     const shouldIngest = hasFlag(harvestArgs, '--ingest');
     const exchangeDir =
       parseExchangeDirFlag(harvestArgs) ?? (shouldIngest ? path.resolve('audit-exchange') : undefined);
-    const outDir = path.resolve(getFlag(harvestArgs, '--out') ?? 'calibration');
+    const outFlagValue = hasFlag(harvestArgs, '--out')
+      ? getRequiredFlagValue(harvestArgs, '--out')
+      : hasFlag(harvestArgs, '--out-dir')
+        ? getRequiredFlagValue(harvestArgs, '--out-dir')
+        : 'calibration';
+    const outDir = path.resolve(outFlagValue);
 
     const summary = await runCorpusHarvest({
       maxRepos: Number.isFinite(maxRepos) ? maxRepos : 6,
@@ -1101,17 +1171,29 @@ async function main(): Promise<void> {
 
   if (command === 'discovery:classify') {
     const classArgs = expandEqualsFlags(rest);
-    const exchangeDir = parseExchangeDirFlag(classArgs) ?? path.resolve('audit-exchange');
-    const corpusSummaryFlag = getFlag(classArgs, '--corpus-summary');
+    const defaultExchangeDir = path.resolve('audit-exchange');
+    const exchangeDir = parseExchangeDirFlag(classArgs) ?? defaultExchangeDir;
+    const normPath = (p: string): string => {
+      const resolved = path.resolve(p);
+      return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    };
+    const isIsolatedExchangeDir = normPath(exchangeDir) !== normPath(defaultExchangeDir);
+    const syncCalibration = hasFlag(classArgs, '--sync-calibration');
+    const corpusSummaryFlag = hasFlag(classArgs, '--corpus-summary')
+      ? getRequiredFlagValue(classArgs, '--corpus-summary')
+      : undefined;
     if (corpusSummaryFlag) {
       const srcPath = path.resolve(corpusSummaryFlag);
       if (fs.existsSync(srcPath)) {
-        const destDir = path.resolve('calibration');
+        const destDir =
+          !isIsolatedExchangeDir || syncCalibration ? path.resolve('calibration') : exchangeDir;
         fs.mkdirSync(destDir, { recursive: true });
         const destPath = path.join(destDir, 'corpusBenchmark.json');
-        if (srcPath !== destPath) {
+        if (normPath(srcPath) !== normPath(destPath)) {
           fs.copyFileSync(srcPath, destPath);
         }
+      } else {
+        console.warn(`[discovery:classify WARN] --corpus-summary file not found: ${srcPath}`);
       }
     }
     const { feed, jsonPath, digestPath } = await buildAndWriteDiscoveryFeed({ exchangeDir });
@@ -1151,10 +1233,15 @@ async function main(): Promise<void> {
     const shouldIngest = hasFlag(feedArgs, '--ingest');
     const exchangeDir = parseExchangeDirFlag(feedArgs) ?? path.resolve('audit-exchange');
     const kevStatePath = path.resolve(
-      getFlag(feedArgs, '--kev-state') ?? path.join(exchangeDir, 'cisa-kev-snapshot.json')
+      hasFlag(feedArgs, '--kev-state')
+        ? getRequiredFlagValue(feedArgs, '--kev-state')
+        : path.join(exchangeDir, 'cisa-kev-snapshot.json')
     );
 
     const ruleRes = await mineExternalRuleFeeds({ online });
+    for (const warning of ruleRes.warnings) {
+      console.warn(`[feed:mine WARN] ${warning}`);
+    }
     console.log(
       `Rule Feed Miner (${ruleRes.mode}): ${ruleRes.signals.length} in-scope web/JS/API signal(s), ${ruleRes.proposals.length} proposal(s), ${ruleRes.skippedOutOfScopeCount} out-of-scope skipped.`
     );
@@ -1229,6 +1316,43 @@ async function main(): Promise<void> {
           `CISA KEV Delta Watcher: total=${delta.totalCurrent}, added=${delta.addedCveIds.length}, webJsApiProposals=${kevProposals.length}, removed=${delta.removedCveIds.length}`
         );
       }
+
+      // Refresh live ArcBeacon v2 CWE trends & framework security releases when online
+      const beacon = await fetchArcBeaconSummary({ online: true });
+      if (beacon.available) {
+        const snapshotPath = saveArcBeaconSnapshot(exchangeDir, beacon);
+        console.log(
+          `ArcBeacon v2 refreshed (${beacon.topCwes.length} CWE clusters, ${beacon.recentReleases.length} framework releases) -> ${snapshotPath}`
+        );
+      } else {
+        console.log(
+          `ArcBeacon v2 skipped/unavailable: ${beacon.unavailableReason ?? 'offline'}`
+        );
+      }
+    }
+    return;
+  }
+
+  if (command === 'beacon:refresh') {
+    const bArgs = expandEqualsFlags(rest);
+    const online = hasFlag(bArgs, '--online');
+    const jsonMode = hasFlag(bArgs, '--json');
+    const exchangeDir = parseExchangeDirFlag(bArgs) ?? path.resolve('audit-exchange');
+    const beacon = await fetchArcBeaconSummary({ online });
+    let snapshotPath: string | undefined;
+    if (beacon.available) {
+      snapshotPath = saveArcBeaconSnapshot(exchangeDir, beacon);
+    }
+    if (jsonMode) {
+      console.log(JSON.stringify({ beacon, ...(snapshotPath ? { snapshotPath } : {}) }, null, 2));
+    } else if (beacon.available) {
+      console.log(
+        `ArcBeacon v2 refreshed (${beacon.topCwes.length} CWE clusters, ${beacon.recentReleases.length} framework releases) -> ${snapshotPath}`
+      );
+    } else {
+      console.log(
+        `ArcBeacon v2 offline/unavailable (${beacon.unavailableReason ?? 'pass --online to fetch live CWE trends & framework releases'}).`
+      );
     }
     return;
   }

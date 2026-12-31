@@ -1,6 +1,9 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { runAudit } from '../runner/runAudit.js';
+import type { Browser } from 'playwright';
+import { validatePublicWebUrl } from '../analysis/publicTargetGuard.js';
+import { launchBrowserSafe, runAudit } from '../runner/runAudit.js';
 import { clampMaxPages } from '../runner/routeCrawler.js';
 import { renderScorecardHtml } from '../report/htmlRenderer.js';
 import { renderOutreachBundle } from '../report/outreachRenderer.js';
@@ -48,14 +51,22 @@ export function parseProspectList(content: string): ProspectEntry[] {
   return entries;
 }
 
-function urlToSlug(rawUrl: string, idx: number): string {
+export function urlToSlug(rawUrl: string, idx: number): string {
   try {
     const parsed = new URL(rawUrl);
     const portSuffix = parsed.port ? `-${parsed.port}` : '';
-    const base = `${parsed.hostname}${portSuffix}`.replace(/[^a-z0-9-]+/gi, '-').toLowerCase();
-    return base || `prospect-${idx + 1}`;
+    const pathPart =
+      parsed.pathname && parsed.pathname !== '/'
+        ? `-${parsed.pathname.replace(/^\/+|\/+$/g, '').replace(/[^a-z0-9-]+/gi, '-')}`
+        : '';
+    const hostPart = `${parsed.hostname}${portSuffix}`.replace(/[^a-z0-9-]+/gi, '-').toLowerCase();
+    const base = `${hostPart}${pathPart.toLowerCase()}`.slice(0, 64).replace(/-+$/g, '');
+    const normalized = `${parsed.origin}${parsed.pathname}${parsed.search}`.toLowerCase();
+    const hash = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 8);
+    return base ? `${base}-${hash}` : `prospect-${idx + 1}-${hash}`;
   } catch {
-    return `prospect-${idx + 1}`;
+    const hash = crypto.createHash('sha256').update(String(rawUrl)).digest('hex').slice(0, 8);
+    return `prospect-${idx + 1}-${hash}`;
   }
 }
 
@@ -71,6 +82,9 @@ export async function runProspectBatch(opts: {
   crawl?: boolean;
   maxPages?: number;
   publicMode?: boolean;
+  passiveOnly?: boolean;
+  online?: boolean;
+  enforcePublicGuard?: boolean;
 }): Promise<ProspectBatchResult> {
   const outDir = path.resolve(opts.outDir);
   fs.mkdirSync(outDir, { recursive: true });
@@ -79,23 +93,67 @@ export async function runProspectBatch(opts: {
   const publicMode = Boolean(opts.publicMode);
   const clampedMaxPages = opts.maxPages !== undefined ? clampMaxPages(opts.maxPages) : undefined;
 
+  let sharedBrowser: Browser | undefined;
+  let browserPromise: Promise<Browser | undefined> | undefined;
+  const getSharedBrowser = async (): Promise<Browser | undefined> => {
+    if (sharedBrowser && sharedBrowser.isConnected()) {
+      return sharedBrowser;
+    }
+    if (!browserPromise) {
+      browserPromise = (async () => {
+        try {
+          const b = await launchBrowserSafe('chromium');
+          sharedBrowser = b;
+          return b;
+        } catch {
+          return undefined;
+        } finally {
+          browserPromise = undefined;
+        }
+      })();
+    }
+    return browserPromise;
+  };
+
   const collected: Array<Omit<ProspectTriageRow, 'rank'>> = [];
+  const usedSlugs = new Set<string>();
+  const allocateSlug = (rawUrl: string, idx: number): string => {
+    const base = urlToSlug(rawUrl, idx);
+    let candidate = base;
+    let suffix = 2;
+    while (usedSlugs.has(candidate)) {
+      candidate = `${base}-${suffix++}`;
+    }
+    usedSlugs.add(candidate);
+    return candidate;
+  };
   let nextIdx = 0;
 
+  try {
   const workers = Array.from({ length: workerCount }, async () => {
     while (true) {
       const i = nextIdx++;
       if (i >= opts.entries.length) break;
       const entry = opts.entries[i]!;
-      const slug = urlToSlug(entry.url, i);
+      const slug = allocateSlug(entry.url, i);
       const pOut = path.join(outDir, slug);
       fs.mkdirSync(pOut, { recursive: true });
 
       try {
+        if (opts.enforcePublicGuard) {
+          const guard = await validatePublicWebUrl(entry.url, { allowLoopback: false, resolveDns: true });
+          if (!guard.ok) {
+            throw new Error(`SSRF guard blocked target: ${guard.reason}`);
+          }
+        }
+        const browser = await getSharedBrowser();
         const rawReport = await runAudit({
           label: entry.clientName !== 'there' ? `${entry.clientName} (${slug})` : slug,
           tier: 'release',
           url: entry.url,
+          ...(browser ? { browser } : {}),
+          ...(opts.passiveOnly ? { passiveOnly: true } : {}),
+          ...(opts.online ? { online: true } : {}),
           ...(opts.crawl ? { crawl: true } : {}),
           ...(clampedMaxPages !== undefined ? { maxPages: clampedMaxPages } : {}),
           outDir: pOut
@@ -159,6 +217,11 @@ export async function runProspectBatch(opts: {
   });
 
   await Promise.all(workers);
+  } finally {
+    if (sharedBrowser) {
+      await sharedBrowser.close().catch(() => {});
+    }
+  }
 
   collected.sort((a, b) => b.urgencyScore - a.urgencyScore || a.score - b.score);
   const rows: ProspectTriageRow[] = collected.map((r, i) => ({ rank: i + 1, ...r }));

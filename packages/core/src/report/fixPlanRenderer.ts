@@ -79,9 +79,9 @@ function buildVerificationBlock(report: AuditReport): string {
     'Run these checks after applying each remediation batch:',
     '',
     '```bash',
-    `npm run prodweld -- check:release${args} --fix-plan`,
-    'npm run prodweld -- loop:finalize',
-    `# Or with the standalone bundle: node dist/prodweld.mjs check:release${args} --fix-plan`,
+    `npx -y prodweld check:release${args} --fix-plan`,
+    `npx -y prodweld check:fast${args}`,
+    `# Or with a local bundle: node dist/prodweld.mjs check:release${args} --fix-plan`,
     '```',
     ''
   ].join('\n');
@@ -100,11 +100,23 @@ export function renderCursorClaudeFixPlan(report: AuditReport): string {
     targetMeta.push(`**Repo:** \`${report.target.repoPath}\``);
   }
 
+  const subscoresLine = summary.categorySubscores
+    ? `- **Category Subscores:** ${[
+        summary.categorySubscores.security,
+        summary.categorySubscores.packagesReliability,
+        summary.categorySubscores.accessibilityMobile,
+        summary.categorySubscores.launchPerf
+      ]
+        .map((s) => `${s.label}: ${s.score}/100 (${s.grade})`)
+        .join(' · ')}`
+    : null;
+
   const header = [
     `# ${brand} Remediation Plan (Cursor & Claude Code)`,
     '',
     `- ${targetMeta.join(' | ')}`,
     `- **Score:** ${summary.score}/100 (Grade ${summary.grade}) | **Status:** ${summary.status} | **Tier:** ${report.tier.toUpperCase()}`,
+    ...(subscoresLine ? [subscoresLine] : []),
     `- **Findings:** ${summary.p0Count} P0 · ${summary.p1Count} P1 · ${summary.p2Count} P2 | **Checks Evaluated:** ${summary.totalChecksEvaluated} | **Auditors Run:** ${summary.auditorsRun}`,
     `- **Generated:** ${timestamp} UTC`,
     ''
@@ -228,7 +240,29 @@ export function renderCursorClaudeFixPlan(report: AuditReport): string {
     compoundChainSection = `${chainLines.join('\n')}\n`;
   }
 
+  const diagWarnings = report.diagnosticWarnings ?? [];
+  const covWarnings = report.coverageWarnings ?? [];
+  let advisoriesSection = '';
+  if (diagWarnings.length > 0 || covWarnings.length > 0) {
+    const advLines: string[] = [
+      `## Self-Check & Coverage Advisories (Non-Blocking) (${diagWarnings.length + covWarnings.length})`,
+      '',
+      'Review these advisories before editing — they flag potential surface contradictions, high-volume rule noise, or partial stack scope without hiding any finding:',
+      ''
+    ];
+    for (const w of diagWarnings) {
+      advLines.push(`- **[\`${w.code}\`]** ${w.message} — _${w.guidance}_`);
+    }
+    for (const w of covWarnings) {
+      advLines.push(
+        `- **[\`${w.code}\`]** ${w.message}${w.details.length > 0 ? ` (${w.details.join('; ')})` : ''}`
+      );
+    }
+    advLines.push('');
+    advisoriesSection = `${advLines.join('\n')}\n`;
+  }
+
   const virtualPatchSection = renderVirtualPatchMarkdownSection(buildVirtualPatchPlan(report));
   const virtualPatchSuffix = virtualPatchSection ? `\n${virtualPatchSection}\n` : '';
-  return `${header}\n${guardrails}\n${keystoneSection}${compoundChainSection}${body}\n${virtualPatchSuffix}${buildVerificationBlock(report)}`;
+  return `${header}\n${guardrails}\n${advisoriesSection}${keystoneSection}${compoundChainSection}${body}\n${virtualPatchSuffix}${buildVerificationBlock(report)}`;
 }

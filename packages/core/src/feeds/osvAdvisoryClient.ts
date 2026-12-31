@@ -10,6 +10,8 @@ export interface ParsedRepoDependency {
   version: string;
   ecosystem: OsvEcosystem;
   sourceFile: string;
+  /** True when every lockfile occurrence of this dependency is marked dev-only (`dev: true`). */
+  isDevOnly?: boolean;
 }
 
 export interface OsvAdvisory {
@@ -26,6 +28,7 @@ export interface OsvAdvisory {
   fixedIn?: string;
   fixAvailable: boolean;
   isMaliciousPackage?: boolean;
+  isDevOnly?: boolean;
   symbolHint?: OsvSymbolHint;
   advisoryUrl: string;
 }
@@ -125,13 +128,28 @@ function addUniqueDep(
   if (!name || !version) return;
   const normalizedName = dep.ecosystem === 'PyPI' ? name.toLowerCase() : name;
   const key = `${dep.ecosystem}::${normalizedName}::${version}`;
-  if (seen.has(key)) return;
+  if (seen.has(key)) {
+    // If a package appears as both dev and prod in the lockfile, production wins (never mark dev-only).
+    if (!dep.isDevOnly) {
+      const existing = out.find(
+        (d) =>
+          d.ecosystem === dep.ecosystem &&
+          (d.ecosystem === 'PyPI' ? d.name.toLowerCase() : d.name) === normalizedName &&
+          d.version === version
+      );
+      if (existing && existing.isDevOnly) {
+        delete existing.isDevOnly;
+      }
+    }
+    return;
+  }
   seen.add(key);
   out.push({
     name,
     version,
     ecosystem: dep.ecosystem,
-    sourceFile: dep.sourceFile
+    sourceFile: dep.sourceFile,
+    ...(dep.isDevOnly ? { isDevOnly: true } : {})
   });
 }
 
@@ -142,7 +160,7 @@ function parsePackageLockJson(
   seen: Set<string>
 ): void {
   let parsed: {
-    packages?: Record<string, { name?: string; version?: string; link?: boolean }>;
+    packages?: Record<string, { name?: string; version?: string; link?: boolean; dev?: boolean; devOptional?: boolean }>;
     dependencies?: Record<string, unknown>;
   };
   try {
@@ -171,7 +189,8 @@ function parsePackageLockJson(
         name,
         version,
         ecosystem: 'npm',
-        sourceFile: relPath
+        sourceFile: relPath,
+        ...(entry.dev === true || entry.devOptional === true ? { isDevOnly: true } : {})
       });
       addedFromPackages++;
     }
@@ -181,7 +200,7 @@ function parsePackageLockJson(
     const walkV1 = (depsObj: Record<string, unknown>): void => {
       for (const [name, rawEntry] of Object.entries(depsObj)) {
         if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue;
-        const entry = rawEntry as { version?: unknown; dependencies?: unknown };
+        const entry = rawEntry as { version?: unknown; dev?: unknown; dependencies?: unknown };
         if (typeof entry.version === 'string') {
           const ver = entry.version.trim();
           if (ver && !/^(?:file:|link:|workspace:|git\+|https?:)/i.test(ver)) {
@@ -189,7 +208,8 @@ function parsePackageLockJson(
               name,
               version: ver,
               ecosystem: 'npm',
-              sourceFile: relPath
+              sourceFile: relPath,
+              ...(entry.dev === true ? { isDevOnly: true } : {})
             });
           }
         }
@@ -804,9 +824,124 @@ function resolveAdvisorySeverity(vuln: RawOsvVuln): FindingSeverity {
   return 'P2';
 }
 
+interface SemverTuple {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string[];
+}
+
+function parseSemverTuple(raw: string): SemverTuple | null {
+  const cleaned = raw.trim().replace(/^v/i, '');
+  if (!cleaned) return null;
+  const plusIdx = cleaned.indexOf('+');
+  const withoutBuild = plusIdx >= 0 ? cleaned.slice(0, plusIdx) : cleaned;
+  const m = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?$/.exec(withoutBuild);
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: m[2] !== undefined ? Number(m[2]) : 0,
+    patch: m[3] !== undefined ? Number(m[3]) : 0,
+    prerelease: m[4] ? m[4].split('.').filter(Boolean) : []
+  };
+}
+
+export function compareSemverVersions(aRaw: string, bRaw: string): number | null {
+  const a = parseSemverTuple(aRaw);
+  const b = parseSemverTuple(bRaw);
+  if (!a || !b) return null;
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+  if (a.prerelease.length === 0 && b.prerelease.length === 0) return 0;
+  if (a.prerelease.length === 0) return 1;
+  if (b.prerelease.length === 0) return -1;
+  const len = Math.max(a.prerelease.length, b.prerelease.length);
+  for (let i = 0; i < len; i++) {
+    const ai = a.prerelease[i];
+    const bi = b.prerelease[i];
+    if (ai === undefined) return -1;
+    if (bi === undefined) return 1;
+    const aNum = /^\d+$/.test(ai);
+    const bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) {
+      const diff = Number(ai) - Number(bi);
+      if (diff !== 0) return diff;
+    } else if (aNum !== bNum) {
+      return aNum ? -1 : 1;
+    } else if (ai !== bi) {
+      return ai < bi ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+interface Pep440Tuple {
+  epoch: number;
+  release: number[];
+  stageRank: number; // -2=dev, -1=pre(a/b/rc), 0=final, 1=post
+  stageSubType: number; // a=0, b=1, rc=2
+  stageNum: number;
+}
+
+function parsePep440Tuple(raw: string): Pep440Tuple | null {
+  const cleaned = raw.trim().toLowerCase().replace(/^v/, '');
+  if (!cleaned) return null;
+  const withoutLocal = cleaned.split('+')[0] ?? cleaned;
+  const m =
+    /^(?:(\d+)!)?(\d+(?:\.\d+)*)(?:[._-]?(?:(a|alpha|b|beta|c|rc|pre)[._-]?(\d*)|(post|rev|r)[._-]?(\d*)|(dev)[._-]?(\d*)))?$/.exec(
+      withoutLocal
+    );
+  if (!m) return null;
+  const epoch = m[1] ? Number(m[1]) : 0;
+  const release = m[2]!.split('.').map((n) => Number(n));
+  let stageRank = 0;
+  let stageSubType = 0;
+  let stageNum = 0;
+  if (m[3]) {
+    stageRank = -1;
+    stageSubType = m[3].startsWith('a') ? 0 : m[3].startsWith('b') ? 1 : 2;
+    stageNum = m[4] ? Number(m[4]) : 0;
+  } else if (m[5]) {
+    stageRank = 1;
+    stageNum = m[6] ? Number(m[6]) : 0;
+  } else if (m[7]) {
+    stageRank = -2;
+    stageNum = m[8] ? Number(m[8]) : 0;
+  }
+  return { epoch, release, stageRank, stageSubType, stageNum };
+}
+
+function comparePep440Versions(aRaw: string, bRaw: string): number | null {
+  const a = parsePep440Tuple(aRaw);
+  const b = parsePep440Tuple(bRaw);
+  if (!a || !b) return null;
+  if (a.epoch !== b.epoch) return a.epoch - b.epoch;
+  const len = Math.max(a.release.length, b.release.length);
+  for (let i = 0; i < len; i++) {
+    const ai = a.release[i] ?? 0;
+    const bi = b.release[i] ?? 0;
+    if (ai !== bi) return ai - bi;
+  }
+  if (a.stageRank !== b.stageRank) return a.stageRank - b.stageRank;
+  if (a.stageRank === -1 && a.stageSubType !== b.stageSubType) {
+    return a.stageSubType - b.stageSubType;
+  }
+  return a.stageNum - b.stageNum;
+}
+
+function compareVersionsSafe(aRaw: string, bRaw: string): number | null {
+  return compareSemverVersions(aRaw, bRaw) ?? comparePep440Versions(aRaw, bRaw);
+}
+
 function extractFixedInVersion(vuln: RawOsvVuln, dep: ParsedRepoDependency): string | undefined {
   if (!Array.isArray(vuln.affected)) return undefined;
   const targetName = dep.name.toLowerCase();
+  const installedTuple = parseSemverTuple(dep.version);
+  const installedPep = installedTuple ? null : parsePep440Tuple(dep.version);
+
+  const containingRangeFixes: string[] = [];
+  const allFixes: string[] = [];
 
   for (const aff of vuln.affected) {
     if (aff.package) {
@@ -816,15 +951,76 @@ function extractFixedInVersion(vuln: RawOsvVuln, dep: ParsedRepoDependency): str
     if (!Array.isArray(aff.ranges)) continue;
     for (const range of aff.ranges) {
       if (!Array.isArray(range.events)) continue;
+      let currentIntroduced: string | undefined;
       for (const evt of range.events) {
+        if (typeof evt.introduced === 'string' && evt.introduced.trim().length > 0) {
+          currentIntroduced = evt.introduced.trim();
+        }
         if (typeof evt.fixed === 'string' && evt.fixed.trim().length > 0) {
-          return evt.fixed.trim();
+          const fixStr = evt.fixed.trim();
+          allFixes.push(fixStr);
+
+          if (installedTuple || installedPep) {
+            const cmpFix = compareVersionsSafe(fixStr, dep.version);
+            if (cmpFix !== null && cmpFix > 0) {
+              const introMatches =
+                !currentIntroduced ||
+                currentIntroduced === '0' ||
+                (() => {
+                  const cmpIntro = compareVersionsSafe(dep.version, currentIntroduced);
+                  return cmpIntro !== null && cmpIntro >= 0;
+                })();
+              if (introMatches) {
+                containingRangeFixes.push(fixStr);
+              }
+            }
+          }
+          currentIntroduced = undefined;
         }
       }
     }
   }
 
-  return undefined;
+  if (allFixes.length === 0) return undefined;
+
+  if (!installedTuple && !installedPep) {
+    // Truly opaque ecosystem version string: return first fix strictly different from installed version
+    return allFixes.find((f) => f !== dep.version);
+  }
+
+  const pickLowestCompatible = (candidates: readonly string[]): string | undefined => {
+    const valid = candidates
+      .filter((c) => {
+        const cmp = compareVersionsSafe(c, dep.version);
+        return cmp !== null && cmp > 0;
+      })
+      .sort((a, b) => compareVersionsSafe(a, b) ?? 0);
+    if (valid.length === 0) return undefined;
+
+    if (installedTuple) {
+      const installedIsStable = installedTuple.prerelease.length === 0;
+      const stableValid = installedIsStable
+        ? valid.filter((c) => {
+            const t = parseSemverTuple(c);
+            return t !== null && t.prerelease.length === 0;
+          })
+        : valid;
+      const pool = stableValid.length > 0 ? stableValid : valid;
+      // Prefer minimal upgrade on the same major release line to avoid breaking major jumps
+      const sameMajor = pool.find((c) => parseSemverTuple(c)?.major === installedTuple.major);
+      return sameMajor ?? pool[0];
+    }
+
+    // PEP 440 / numeric-release fallback (prefer non-pre/dev releases when installed is final/post)
+    const installedIsStablePep = (installedPep?.stageRank ?? 0) >= 0;
+    const stablePep = installedIsStablePep
+      ? valid.filter((c) => (parsePep440Tuple(c)?.stageRank ?? 0) >= 0)
+      : valid;
+    const pool = stablePep.length > 0 ? stablePep : valid;
+    return pool[0];
+  };
+
+  return pickLowestCompatible(containingRangeFixes) ?? pickLowestCompatible(allFixes);
 }
 
 function extractAdvisoryUrl(vuln: RawOsvVuln): string {
@@ -904,19 +1100,14 @@ export function resolveSymbolHintForAdvisory(
     }
   }
 
-  // Find matching curated seeds (exact advisory ID match first, then package+ecosystem fallback)
-  const exactSeeds = CURATED_SYMBOL_SEEDS.filter(
+  // Match curated seeds strictly by exact advisory ID (never fall back to package+ecosystem,
+  // which falsely attaches an unrelated CVE's vulnerable symbols to other advisories on the same package).
+  const pkgSeeds = CURATED_SYMBOL_SEEDS.filter(
     (s) =>
       s.ecosystem === dep.ecosystem &&
       s.packageName.toLowerCase() === depPkgLower &&
       allIds.has(s.advisoryId.toUpperCase())
   );
-  const pkgSeeds =
-    exactSeeds.length > 0
-      ? exactSeeds
-      : CURATED_SYMBOL_SEEDS.filter(
-          (s) => s.ecosystem === dep.ecosystem && s.packageName.toLowerCase() === depPkgLower
-        );
 
   const seedSymbols = new Set<string>();
   const seedSubpaths = new Set<string>();
@@ -1108,6 +1299,7 @@ export async function queryOsvBatch(
       ...(fixedIn ? { fixedIn } : {}),
       fixAvailable: Boolean(fixedIn),
       ...(isMalicious ? { isMaliciousPackage: true } : {}),
+      ...(dep.isDevOnly ? { isDevOnly: true } : {}),
       ...(symbolHint ? { symbolHint } : {}),
       advisoryUrl: extractAdvisoryUrl(vuln)
     });

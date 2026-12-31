@@ -92,13 +92,56 @@ function collectDeclaredFunctionBodies(stripped: string, normPath: string, astAv
   return map;
 }
 
+const MAX_VIEWPORT_FINDINGS_PER_REPO = 5;
+
 interface ParsedManifest {
   file: RepoFileEntry;
   normPath: string;
   data: Record<string, unknown>;
 }
 
-function tryParsePwaManifest(file: RepoFileEntry, normPath: string): ParsedManifest | null {
+type ClassifiedManifest =
+  | { kind: 'extension'; dir: string }
+  | { kind: 'pwa'; manifest: ParsedManifest };
+
+function getParentDir(normPath: string): string {
+  const idx = normPath.lastIndexOf('/');
+  return idx >= 0 ? normPath.slice(0, idx) : '';
+}
+
+function getPwaRootDir(manifestPath: string): string {
+  const dir = getParentDir(manifestPath);
+  if (dir === 'public' || dir === 'static') return '';
+  if (dir.endsWith('/public')) return dir.slice(0, -'/public'.length);
+  if (dir.endsWith('/static')) return dir.slice(0, -'/static'.length);
+  return dir;
+}
+
+function deepestMatchingDirDepth(normPath: string, dirs: ReadonlySet<string>): number {
+  if (dirs.size === 0) return -1;
+  let dir = getParentDir(normPath);
+  while (dir) {
+    if (dirs.has(dir)) return dir.split('/').length;
+    const idx = dir.lastIndexOf('/');
+    dir = idx >= 0 ? dir.slice(0, idx) : '';
+  }
+  return dirs.has('') ? 0 : -1;
+}
+
+function isUnderExtensionDir(
+  normPath: string,
+  extensionDirs: ReadonlySet<string>,
+  pwaRootDirs: ReadonlySet<string>
+): boolean {
+  const extDepth = deepestMatchingDirDepth(normPath, extensionDirs);
+  if (extDepth < 0) return false;
+  const pwaDepth = deepestMatchingDirDepth(normPath, pwaRootDirs);
+  // If a nested PWA manifest lives deeper than the enclosing extension manifest (e.g. root MV3 extension + web/public/manifest.webmanifest),
+  // let the closer PWA own its index.html files.
+  return extDepth >= pwaDepth;
+}
+
+function classifyManifestFile(file: RepoFileEntry, normPath: string): ClassifiedManifest | null {
   const isWebmanifest = WEBMANIFEST_RE.test(normPath);
   const isManifestJson = MANIFEST_JSON_RE.test(normPath);
   if (!isWebmanifest && !isManifestJson) return null;
@@ -110,7 +153,10 @@ function tryParsePwaManifest(file: RepoFileEntry, normPath: string): ParsedManif
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return isWebmanifest ? { file, normPath, data: {} } : null;
+    if (isManifestJson && /"manifest_version"\s*:\s*\d+/.test(raw)) {
+      return { kind: 'extension', dir: getParentDir(normPath) };
+    }
+    return isWebmanifest ? { kind: 'pwa', manifest: { file, normPath, data: {} } } : null;
   }
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -118,9 +164,9 @@ function tryParsePwaManifest(file: RepoFileEntry, normPath: string): ParsedManif
   }
 
   const data = parsed as Record<string, unknown>;
-  // Ignore browser extension manifests (Chrome/Firefox MV2/MV3)
+  // Ignore browser extension manifests (Chrome/Firefox MV2/MV3) and record their root dir
   if (typeof data.manifest_version === 'number') {
-    return null;
+    return { kind: 'extension', dir: getParentDir(normPath) };
   }
 
   const hasPwaSignal =
@@ -133,7 +179,7 @@ function tryParsePwaManifest(file: RepoFileEntry, normPath: string): ParsedManif
     return null;
   }
 
-  return { file, normPath, data };
+  return { kind: 'pwa', manifest: { file, normPath, data } };
 }
 
 function hasIconSize(icons: unknown[], requiredSize: string): boolean {
@@ -666,6 +712,7 @@ function checkManifest(manifest: ParsedManifest, findings: AuditFinding[]): numb
       detail: `Web App Manifest is missing required installability fields: ${missing.join(', ')}.`,
       evidence: `Missing: ${missing.join(', ')} in ${normPath}`,
       filePath: normPath,
+      line: 1,
       recommendation:
         'Provide name/short_name, start_url, display ("standalone"), and icons covering both 192x192 and 512x512 PNG sizes (plus optional maskable icon).'
     });
@@ -690,6 +737,7 @@ function checkViewportMeta(htmlFile: RepoFileEntry, normPath: string, findings: 
         'PWA entry HTML lacks a <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" /> declaration, causing mobile scaling and safe-area layout defects.',
       evidence: viewportTag ? `Incomplete viewport tag: ${viewportTag}` : 'No <meta name="viewport"> tag found',
       filePath: normPath,
+      line: 1,
       recommendation:
         'Add <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" /> inside <head>.'
     });
@@ -868,6 +916,7 @@ export const auditor: ProdWeldRepoAuditor = {
 
     const swFiles: Array<{ file: RepoFileEntry; normPath: string }> = [];
     const manifests: ParsedManifest[] = [];
+    const extensionDirs = new Set<string>();
     const indexHtmlFiles: Array<{ file: RepoFileEntry; normPath: string }> = [];
     const manifestLinkedHtmlFiles: Array<{ file: RepoFileEntry; normPath: string }> = [];
     let repoUsesCookieOrZeroTrustAuth = false;
@@ -881,9 +930,13 @@ export const auditor: ProdWeldRepoAuditor = {
         continue;
       }
 
-      const manifest = tryParsePwaManifest(file, normPath);
-      if (manifest) {
-        manifests.push(manifest);
+      const classifiedManifest = classifyManifestFile(file, normPath);
+      if (classifiedManifest) {
+        if (classifiedManifest.kind === 'extension') {
+          extensionDirs.add(classifiedManifest.dir);
+        } else {
+          manifests.push(classifiedManifest.manifest);
+        }
         continue;
       }
 
@@ -937,8 +990,23 @@ export const auditor: ProdWeldRepoAuditor = {
       checksEvaluated += checkManifest(manifest, findings);
     }
 
-    for (const html of indexHtmlFiles) {
-      checksEvaluated += checkViewportMeta(html.file, html.normPath, findings);
+    const pwaRootDirs = new Set<string>(manifests.map((m) => getPwaRootDir(m.normPath)));
+    const sortedIndexHtmlFiles = [...indexHtmlFiles].sort((a, b) => a.normPath.localeCompare(b.normPath));
+    const viewportFindings: AuditFinding[] = [];
+    for (const html of sortedIndexHtmlFiles) {
+      if (isUnderExtensionDir(html.normPath, extensionDirs, pwaRootDirs)) {
+        continue;
+      }
+      checksEvaluated += checkViewportMeta(html.file, html.normPath, viewportFindings);
+    }
+    if (viewportFindings.length > MAX_VIEWPORT_FINDINGS_PER_REPO) {
+      const omitted = viewportFindings.length - MAX_VIEWPORT_FINDINGS_PER_REPO;
+      const capped = viewportFindings.slice(0, MAX_VIEWPORT_FINDINGS_PER_REPO);
+      const last = capped[capped.length - 1]!;
+      last.evidence = `${last.evidence} (+${omitted} more index.html file${omitted === 1 ? '' : 's'} omitted)`;
+      findings.push(...capped);
+    } else {
+      findings.push(...viewportFindings);
     }
 
     if (repoUsesCookieOrZeroTrustAuth) {

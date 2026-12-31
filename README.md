@@ -2,7 +2,7 @@
 
 **Open-core, anti-false-green pre-deploy security, reliability, and compound exploit-chain auditing for modern web and AI-built applications.**
 
-- **Engine:** `38` deterministic auditors (`25` repo + `13` URL) covering `276` bug classes
+- **Engine:** `38` deterministic auditors (`25` repo + `13` URL) covering `285` bug classes
 - **Auto-Fix & MCP:** `36` deterministic codemods, `6` multi-file chain-breaker recipes, and an **18-tool local stdio MCP server** (plus slim `3`-tool `--profile agent`)
 - **License:** **MIT** for the full local CLI, core auditors, and local MCP server
 
@@ -52,7 +52,7 @@ npx prodweld init-hooks --ide <claude|cursor|windsurf|git> --write
 
 Published synthetic unit regression metrics on [prodweld.com](https://prodweld.com) include two-sided **95% Wilson confidence intervals**, SPDX-allowlisted manifests, and offline schema/digest verification:
 
-- **Synthetic unit regression suite (`WeldBench`):** `132` synthetic unit regression fixture pairs (`91` dev / `41` blind — **not** wild repositories) — **100.0% TPR** (95% CI `97.2%–100.0%`), **0.0% FPR** (95% CI `0.0%–2.8%`), **Youden J 1.00**. In the per-auditor matrix, `9/38` auditors currently meet `minSampleGate >= 5` while `29/38` report `N/A`. This is a deterministic unit regression suite, **not** an external wild-repo accuracy guarantee.
+- **Synthetic unit regression suite (`WeldBench`):** `292` synthetic unit regression fixture pairs (`191` dev / `101` blind — **not** wild repositories) — **100.0% TPR** (95% CI `98.7%–100.0%`), **0.0% FPR** (95% CI `0.0%–1.3%`), **Youden J 1.00**. In the per-auditor matrix, all `38/38` auditors meet `minSampleGate >= 5`. This is a deterministic unit regression suite, **not** an external wild-repo accuracy guarantee.
 - **OSS catalog queued for labeling (`WeldCorpus v2` manifest):** `120` SPDX-allowlisted OSS repos queued for labeling — tracked strictly as an unlabeled catalog, **not** a scored blind benchmark.
 
 Verify scorecard schema, SPDX allowlist, byte budget, and bundled manifest SHA-256 digest offline (**0 fixtures executed**; full fixture replay runs via `npm run bench:external` in the upstream monorepo):
@@ -67,7 +67,7 @@ npx prodweld bench:verify
 
 | Capability | License / Tier |
 | :--- | :--- |
-| Full `prodweld` CLI (`38` auditors, `276` bug classes, SARIF 2.1.0, CycloneDX SBOM, compound exploit chains) | **Free & MIT** (`npx prodweld`) |
+| Full `prodweld` CLI (`38` auditors, `285` bug classes, SARIF 2.1.0, CycloneDX SBOM, compound exploit chains) | **Free & MIT** (`npx prodweld`) |
 | 18-tool local stdio MCP server (plus `3`-tool `--profile agent`) + pre-ship hooks + `WeldBench v2` offline scorecard schema/digest check | **Free & MIT** (`npx prodweld mcp`) |
 | Hosted Cloud Console, GitHub App automated PR loops, continuous Drift Watch & done-for-you hardening sprints | **Proprietary / Paid** ([prodweld.com](https://prodweld.com)) |
 

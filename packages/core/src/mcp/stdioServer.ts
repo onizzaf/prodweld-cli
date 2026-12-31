@@ -728,8 +728,16 @@ function buildCompactHonestySummary(report: AuditReport): Record<string, unknown
       openFindings: c.openFindings,
       ...(c.scopeReason ? { scopeReason: c.scopeReason } : {})
     })),
+    ...(report.summary.categorySubscores ? { categorySubscores: report.summary.categorySubscores } : {}),
     ...(report.surfaceProfile ? { surfaceProfile: report.surfaceProfile } : {}),
+    ...(report.scopeCoverage ? { scopeCoverage: report.scopeCoverage } : {}),
     ...(report.edgeFingerprint ? { edgeFingerprint: report.edgeFingerprint } : {}),
+    ...(report.diagnosticWarnings && report.diagnosticWarnings.length > 0
+      ? { diagnosticWarnings: report.diagnosticWarnings }
+      : {}),
+    ...(report.coverageWarnings && report.coverageWarnings.length > 0
+      ? { coverageWarnings: report.coverageWarnings }
+      : {}),
     ...(report.aiCrawlerMatrix
       ? {
           aiCrawlerMatrix: {
@@ -977,12 +985,23 @@ export async function callMcpTool(
               ? 'pre-tool'
               : 'post-edit';
         const rawMode = asString(args.mode);
+        if (rawMode === 'auto-heal') {
+          return formatToolResult(
+            {
+              error:
+                'guard_edit is strictly read-only (readOnlyHint: true; allowed modes: "warn", "block"). Use fix_and_verify with apply: false to obtain planDigest, then apply: true to mutate files safely.'
+            },
+            true
+          );
+        }
+        if (rawMode !== undefined && rawMode !== 'warn' && rawMode !== 'suggest' && rawMode !== 'block') {
+          return formatToolResult(
+            { error: `Invalid guard_edit mode "${rawMode}". Allowed modes: "warn", "block".` },
+            true
+          );
+        }
         const mappedMode: GuardMode =
-          rawMode === 'warn' || rawMode === 'suggest'
-            ? 'suggest'
-            : rawMode === 'auto-heal'
-              ? 'auto-heal'
-              : 'block';
+          rawMode === 'warn' || rawMode === 'suggest' ? 'suggest' : 'block';
         const mappedFiles = asStringArray(args.files) ?? asStringArray(args.filePaths);
         return callMcpTool(
           'prodweld_guard_edit',
@@ -1563,7 +1582,8 @@ export async function callMcpTool(
         repoPath,
         brand: cfg.brand ?? 'ProdWeld',
         ignoreDirs: cfg.ignoreDirs,
-        ignoreFiles: cfg.ignoreFiles
+        ignoreFiles: cfg.ignoreFiles,
+        warmContext: warm
       });
 
       const evaluation = evaluateInvariants({
@@ -1649,7 +1669,8 @@ export async function callMcpTool(
         repoPath,
         brand: cfg.brand ?? 'ProdWeld',
         ignoreDirs: cfg.ignoreDirs,
-        ignoreFiles: cfg.ignoreFiles
+        ignoreFiles: cfg.ignoreFiles,
+        warmContext: warm
       });
 
       const simDiff = simulateKeystoneFix({

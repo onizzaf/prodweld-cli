@@ -6,10 +6,22 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   DETERMINISTIC_CODEMOD_CATALOG,
-  planDeterministicCodemods,
   type DeterministicCodemodId
 } from '../autofix/codemodRegistry.js';
-import { runVerifiedAutoFixWithChainZeroGate } from '../autofix/verifiedFixRunner.js';
+import {
+  MULTI_FILE_RECIPE_CATALOG,
+  MULTI_FILE_RECIPE_IDS,
+  resolveMultiFileRecipeIdsForBugClass,
+  type MultiFileRecipeId
+} from '../autofix/recipes/index.js';
+import { rollbackJournalById } from '../autofix/rollbackJournal.js';
+import {
+  planAutoFixBundle,
+  runVerifiedAutoFixWithChainZeroGate
+} from '../autofix/verifiedFixRunner.js';
+import { fetchArcBeaconSummary } from '../feeds/cweTrendFeed.js';
+import { loadOrRefreshWarmContext } from '../mcp/warmContextCache.js';
+import { runBridgeKnowledgePass } from '../exchange/bridgeSync.js';
 import { buildRuleCatalog, resolveRuleFamily } from '../exchange/catalog.js';
 import {
   buildAndWriteDiscoveryFeed,
@@ -49,12 +61,21 @@ import { evaluateTaxonomyCoverage } from '../exchange/taxonomyCoverage.js';
 import { runCorpusHarvest } from '../calibration/corpusHarvester.js';
 import { mineFusionProposalsFromDir } from '../calibration/fusionMiner.js';
 import { mineOssBugPatterns } from '../calibration/ossBugMiner.js';
-import { buildAutonomousLoopSummary } from '../loops/autonomousLoopSummary.js';
+import {
+  buildAutonomousLoopSummary,
+  saveArcBeaconSnapshot
+} from '../loops/autonomousLoopSummary.js';
 import {
   buildGapPromotionBatchPlan,
   verifyAndCloseImplementedGaps
 } from '../loops/promoteBatch.js';
-import { previewBlindSpotScaffold } from '../loops/blindSpotScaffold.js';
+import {
+  createUpgradeStarterScaffold,
+  previewBlindSpotScaffold,
+  previewUpgradeStarterScaffold,
+  scaffoldBlindSpotAuditor
+} from '../loops/blindSpotScaffold.js';
+import { FeedHarvestManager } from './feedHarvestManager.js';
 import {
   FORGE_MEGA_AUDITOR_DESCRIPTIONS,
   FORGE_MEGA_AUDITOR_MAP
@@ -95,7 +116,10 @@ import {
   type AutofixApplyResponse,
   type AutofixPreviewRequest,
   type AutofixPreviewResponse,
+  type AutofixRollbackRequest,
+  type AutofixRollbackResponse,
   type AutonomousLoopsResponse,
+  type IntelRefreshResponse,
   type CompanionSessionsResponse,
   type CreatePackRequest,
   type CreatePackResponse,
@@ -104,6 +128,10 @@ import {
   type DashboardServerOptions,
   type DiffRequest,
   type DiffResponse,
+  type CandidateActionResponse,
+  type FeedHarvestStartResponse,
+  type FeedHarvestStatusResponse,
+  type ScaffoldCreateResponse,
   type DiscoveryFeedResponse,
   type DiscoveryRunnerMode,
   type DiscoveryRunResponse,
@@ -472,6 +500,18 @@ export async function startDashboardServer(
     ...(workspaceRoot ? { workspaceRoot } : {}),
     exchangeDir
   });
+  const effectiveWorkspaceRoot = workspaceRoot ?? process.cwd();
+  const relExchangeFromWorkspace = path.relative(effectiveWorkspaceRoot, exchangeDir);
+  const exchangeOutsideWorkspace =
+    relExchangeFromWorkspace.startsWith('..') || path.isAbsolute(relExchangeFromWorkspace);
+  const feedHarvestManager =
+    options.feedHarvestManager ??
+    new FeedHarvestManager({
+      exchangeDir,
+      workspaceRoot: effectiveWorkspaceRoot,
+      runsDir: path.join(store.getDataDir(), 'runs'),
+      isolateCalibrationWrites: Boolean(options.exchangeDir) && exchangeOutsideWorkspace
+    });
   const sessions = new SessionStore(8);
   const pairingStore = new CompanionPairingStore();
   const unlockLimiter = new SlidingWindowRateLimiter(5, 60_000);
@@ -1040,23 +1080,47 @@ export async function startDashboardServer(
         throw new DashboardHttpError(400, 'Provide a valid local repoPath for WeldPatch preview.');
       }
       const validCodemodIds = new Set<string>(DETERMINISTIC_CODEMOD_CATALOG.map((c) => c.id));
+      const validRecipeIds = new Set<string>(MULTI_FILE_RECIPE_IDS);
       const requestedCodemodId =
         typeof body.codemodId === 'string' && body.codemodId.trim() ? body.codemodId.trim() : undefined;
+      const requestedRecipeId =
+        typeof body.recipeId === 'string' && body.recipeId.trim() ? body.recipeId.trim() : undefined;
       if (requestedCodemodId && !validCodemodIds.has(requestedCodemodId)) {
         throw new DashboardHttpError(400, `Unknown WeldPatch codemodId "${requestedCodemodId}".`);
+      }
+      if (requestedRecipeId && !validRecipeIds.has(requestedRecipeId)) {
+        throw new DashboardHttpError(400, `Unknown WeldPatch recipeId "${requestedRecipeId}".`);
       }
       const cfg = await loadProdWeldConfig(repoPath, { trustDeclarativeJson: true, tier: 'fast' });
       const ignoreDirs = cfg.ignoreDirs ?? DEFAULT_IGNORE_DIRS;
       const ignoreFiles = cfg.ignoreFiles ?? [];
-      const report = await runAudit({ tier: 'fast', repoPath, ignoreDirs, ignoreFiles });
-      const files = collectRepoFiles(repoPath, ignoreDirs, ignoreFiles);
-      let planned = planDeterministicCodemods({ repoRoot: repoPath, files, findings: report.findings });
-      if (requestedCodemodId) {
-        planned = planned.filter((p) => p.codemodId === requestedCodemodId);
-      }
-      if (typeof body.bugClass === 'string' && body.bugClass.trim()) {
-        planned = planned.filter((p) => p.bugClass === body.bugClass!.trim());
-      }
+      const warm = loadOrRefreshWarmContext(repoPath, { ignoreDirs, ignoreFiles });
+      const report = await runAudit({
+        tier: 'fast',
+        repoPath,
+        ignoreDirs,
+        ignoreFiles,
+        warmContext: warm
+      });
+      const files = warm.files;
+      const requestedBugClass =
+        typeof body.bugClass === 'string' && body.bugClass.trim() ? body.bugClass.trim() : undefined;
+
+      const bundle = await planAutoFixBundle({
+        repoRoot: repoPath,
+        files,
+        findings: report.findings,
+        appContext: warm.appContext,
+        ...(requestedBugClass ? { bugClass: requestedBugClass } : {}),
+        ...(requestedCodemodId
+          ? { codemodIds: [requestedCodemodId as DeterministicCodemodId] }
+          : {}),
+        ...(requestedRecipeId
+          ? { recipeIds: [requestedRecipeId as MultiFileRecipeId] }
+          : {})
+      });
+      const { proposals: planned, recipeResults, planDigest } = bundle;
+
       const buildFocusedDiff = (beforeText: string, afterText: string) => {
         const beforeLines = beforeText.split(/\r?\n/);
         const afterLines = afterText.split(/\r?\n/);
@@ -1093,19 +1157,46 @@ export async function startDashboardServer(
           diffSnippet: hunkLines.join('\n').slice(0, 1400)
         };
       };
-      const payload: AutofixPreviewResponse = {
-        proposals: planned.slice(0, 12).map((p) => {
-          const focused = buildFocusedDiff(p.beforeContent, p.afterContent);
+      const codemodDtos = planned.map((p) => {
+        const focused = buildFocusedDiff(p.beforeContent, p.afterContent);
+        return {
+          codemodId: p.codemodId,
+          kind: 'codemod' as const,
+          filePath: p.filePath,
+          bugClass: p.bugClass,
+          description: p.description,
+          beforeSnippet: focused.beforeSnippet,
+          afterSnippet: focused.afterSnippet,
+          diffSnippet: focused.diffSnippet
+        };
+      });
+      const recipeDtos = recipeResults.flatMap((rr) => {
+        const recipeBugClass =
+          requestedBugClass ??
+          MULTI_FILE_RECIPE_CATALOG.find((c) => c.id === rr.recipeId)?.bugClasses[0] ??
+          rr.recipeId;
+        return rr.edits.map((e) => {
+          const focused = buildFocusedDiff(e.beforeContent ?? '', e.afterContent);
           return {
-            codemodId: p.codemodId,
-            filePath: p.filePath,
-            bugClass: p.bugClass,
-            description: p.description,
+            codemodId: rr.recipeId,
+            kind: 'recipe' as const,
+            recipeId: rr.recipeId,
+            filePath: e.relPath,
+            bugClass: recipeBugClass,
+            description: e.description,
             beforeSnippet: focused.beforeSnippet,
             afterSnippet: focused.afterSnippet,
             diffSnippet: focused.diffSnippet
           };
-        })
+        });
+      });
+      const applicableRecipeIds = recipeResults
+        .filter((rr) => rr.status === 'APPLICABLE' && rr.appliedEditCount > 0)
+        .map((rr) => rr.recipeId);
+      const payload: AutofixPreviewResponse = {
+        proposals: [...codemodDtos, ...recipeDtos].slice(0, 16),
+        planDigest,
+        ...(applicableRecipeIds.length > 0 ? { recipeIds: applicableRecipeIds } : {})
       };
       sendJson(res, 200, payload);
       return;
@@ -1123,31 +1214,66 @@ export async function startDashboardServer(
         throw new DashboardHttpError(400, 'Provide a valid local repoPath for WeldPatch apply.');
       }
       const validCodemodIds = new Set<string>(DETERMINISTIC_CODEMOD_CATALOG.map((c) => c.id));
+      const validRecipeIds = new Set<string>(MULTI_FILE_RECIPE_IDS);
       let codemodIds: DeterministicCodemodId[] | undefined;
+      let recipeIds: MultiFileRecipeId[] | undefined;
+
+      if (Array.isArray(body.recipeIds) && body.recipeIds.length > 0) {
+        const cleaned: MultiFileRecipeId[] = [];
+        for (const rawId of body.recipeIds) {
+          const trimmed = typeof rawId === 'string' ? rawId.trim() : '';
+          if (!trimmed || !validRecipeIds.has(trimmed)) {
+            throw new DashboardHttpError(400, `Unknown WeldPatch recipeId "${String(rawId)}".`);
+          }
+          cleaned.push(trimmed as MultiFileRecipeId);
+        }
+        recipeIds = cleaned;
+      } else if (typeof body.recipeId === 'string' && body.recipeId.trim()) {
+        const trimmed = body.recipeId.trim();
+        if (!validRecipeIds.has(trimmed)) {
+          throw new DashboardHttpError(400, `Unknown WeldPatch recipeId "${trimmed}".`);
+        }
+        recipeIds = [trimmed as MultiFileRecipeId];
+      }
+
+      const requestedBugClass =
+        typeof body.bugClass === 'string' && body.bugClass.trim() ? body.bugClass.trim() : undefined;
+
       if (typeof body.codemodId === 'string' && body.codemodId.trim()) {
         const trimmedId = body.codemodId.trim();
         if (!validCodemodIds.has(trimmedId)) {
           throw new DashboardHttpError(400, `Unknown WeldPatch codemodId "${trimmedId}".`);
         }
         codemodIds = [trimmedId as DeterministicCodemodId];
-      } else if (typeof body.bugClass === 'string' && body.bugClass.trim()) {
-        const requestedBugClass = body.bugClass.trim();
-        const matching = DETERMINISTIC_CODEMOD_CATALOG.filter((c) =>
+      } else if (!recipeIds && requestedBugClass) {
+        const matchingCodemods = DETERMINISTIC_CODEMOD_CATALOG.filter((c) =>
           c.bugClasses.includes(requestedBugClass)
         ).map((c) => c.id);
-        if (matching.length === 0) {
+        const matchingRecipes = resolveMultiFileRecipeIdsForBugClass(requestedBugClass);
+        if (matchingCodemods.length === 0 && matchingRecipes.length === 0) {
           throw new DashboardHttpError(
             400,
-            `No deterministic WeldPatch codemod registered for bugClass "${requestedBugClass}".`
+            `No deterministic WeldPatch codemod or recipe registered for bugClass "${requestedBugClass}".`
           );
         }
-        codemodIds = matching;
       }
+
+      const planDigest =
+        typeof body.planDigest === 'string' && body.planDigest.trim()
+          ? body.planDigest.trim()
+          : undefined;
+      if (planDigest && !/^[a-f0-9]{64}$/i.test(planDigest)) {
+        throw new DashboardHttpError(400, 'Invalid planDigest format (expected 64-char SHA-256 hex).');
+      }
+
       const cfg = await loadProdWeldConfig(repoPath, { trustDeclarativeJson: true, tier: 'fast' });
       const resFix = await runVerifiedAutoFixWithChainZeroGate({
         repoPath,
         apply: true,
+        ...(requestedBugClass ? { bugClass: requestedBugClass } : {}),
         ...(codemodIds ? { codemodIds } : {}),
+        ...(recipeIds ? { recipeIds } : {}),
+        ...(planDigest ? { planDigest } : {}),
         ...(cfg.ignoreDirs ? { ignoreDirs: cfg.ignoreDirs } : {}),
         ...(cfg.ignoreFiles ? { ignoreFiles: cfg.ignoreFiles } : {})
       });
@@ -1155,6 +1281,12 @@ export async function startDashboardServer(
         accepted: resFix.accepted,
         appliedToTarget: resFix.appliedToTarget,
         rolledBack: resFix.rolledBack,
+        outcome: resFix.outcome,
+        ...(resFix.journalId ? { journalId: resFix.journalId } : {}),
+        planDigest: resFix.planDigest,
+        ...(resFix.appliedRecipeIds && resFix.appliedRecipeIds.length > 0
+          ? { appliedRecipeIds: resFix.appliedRecipeIds }
+          : {}),
         reason: resFix.reason,
         scoreBefore: resFix.scoreBefore,
         scoreAfter: resFix.scoreAfter,
@@ -1165,6 +1297,39 @@ export async function startDashboardServer(
         newRegressionsCount: resFix.newRegressionsCount
       };
       sendJson(res, 200, payload);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/autofix/rollback') {
+      const session = requireOperatorSession(req);
+      void session;
+      const body = await readJsonBodyWithinLimit<Partial<AutofixRollbackRequest>>(req);
+      const repoPath =
+        typeof body.repoPath === 'string' && body.repoPath.trim()
+          ? validateOperatorPath(body.repoPath, 'dir', workspaceRoot)
+          : workspaceRoot;
+      if (!repoPath) {
+        throw new DashboardHttpError(400, 'Provide a valid local repoPath for WeldPatch rollback.');
+      }
+      const journalId = typeof body.journalId === 'string' ? body.journalId.trim() : '';
+      if (!journalId || !/^[A-Za-z0-9._-]+$/.test(journalId) || journalId === '.' || journalId === '..') {
+        throw new DashboardHttpError(400, 'Provide a valid rollback journalId.');
+      }
+      const rb = rollbackJournalById({
+        repoRoot: repoPath,
+        journalId,
+        force: Boolean(body.force)
+      });
+      const payload: AutofixRollbackResponse = {
+        ok: rb.ok,
+        outcome: rb.outcome,
+        journalId: rb.journalId,
+        restoredFiles: rb.restoredFiles,
+        removedFiles: rb.removedFiles,
+        conflictedFiles: rb.conflictedFiles.map((c) => ({ relPath: c.relPath, hint: c.hint })),
+        reason: rb.reason
+      };
+      sendJson(res, rb.ok ? 200 : 409, payload);
       return;
     }
 
@@ -1694,6 +1859,35 @@ export async function startDashboardServer(
       return;
     }
 
+    // /api/exchange/intel/refresh (POST: explicit on-demand ArcBeacon v2 live fetch — zero auto-fetch on Dashboard open)
+    if (method === 'POST' && pathname === '/api/exchange/intel/refresh') {
+      const session = requireOperatorSession(req);
+      void session;
+      const beacon = await fetchArcBeaconSummary({
+        online: true,
+        ...(options.beaconFetchFn ? { fetchFn: options.beaconFetchFn } : {})
+      });
+      let persisted = false;
+      if (beacon.available) {
+        saveArcBeaconSnapshot(exchangeDir, beacon);
+        persisted = true;
+      }
+      const latestReport = findLatestCompletedReport();
+      const loops = buildAutonomousLoopSummary({
+        repoRoot: workspaceRoot ?? process.cwd(),
+        exchangeDir,
+        ...(latestReport ? { latestReport } : {}),
+        beacon
+      });
+      const payload: IntelRefreshResponse = {
+        beacon,
+        persisted,
+        loops
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
     // /api/exchange/overview
     if (method === 'GET' && pathname === '/api/exchange/overview') {
       const session = requireAuthenticatedSession(req, false);
@@ -2201,6 +2395,259 @@ export async function startDashboardServer(
       return;
     }
 
+    // /api/exchange/bridge/sync (POST: operator-only fast source-read-only partner bridge sweep)
+    if (method === 'POST' && pathname === '/api/exchange/bridge/sync') {
+      const session = requireOperatorSession(req);
+      void session;
+      const body = await readJsonBodyWithinLimit<{ sources?: string[] }>(req);
+      let sources: string[] | undefined;
+      if (body.sources !== undefined) {
+        if (!Array.isArray(body.sources) || body.sources.some((s) => typeof s !== 'string')) {
+          throw new DashboardHttpError(400, 'Invalid "sources" field. Expected an array of path strings.');
+        }
+        sources = body.sources.map((s) => s.trim()).filter((s) => s.length > 0);
+      }
+      const rootDir = workspaceRoot ?? process.cwd();
+      const result = await runBridgeKnowledgePass({
+        exchangeDir,
+        repoRoot: rootDir,
+        ...(sources && sources.length > 0 ? { sources } : {})
+      });
+      const payload: import('./contract.js').BridgeSyncResponse = {
+        ok: result.ok,
+        status: result.status,
+        ranAt: result.ranAt,
+        durationMs: result.durationMs,
+        sourcesScanned: result.sourcesScanned,
+        gaps: result.gaps,
+        fps: result.fps,
+        outputLines: result.outputLines,
+        feed: result.feed
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    // /api/exchange/feed-harvest/status (GET: authenticated)
+    if (method === 'GET' && pathname === '/api/exchange/feed-harvest/status') {
+      requireAuthenticatedSession(req, false);
+      const status: FeedHarvestStatusResponse = feedHarvestManager.getStatus();
+      sendJson(res, 200, status);
+      return;
+    }
+
+    // /api/exchange/feed-harvest/events (GET: authenticated SSE live step progress)
+    if (method === 'GET' && pathname === '/api/exchange/feed-harvest/events') {
+      requireAuthenticatedSession(req, false);
+      res.writeHead(
+        200,
+        buildSecurityHeaders({
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no'
+        })
+      );
+      res.flushHeaders();
+
+      const writeSse = (eventName: string, data: unknown): void => {
+        if (res.writableEnded) return;
+        res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+
+      const snapshot = feedHarvestManager.getStatus();
+      if (snapshot.job) {
+        writeSse('snapshot', snapshot.job);
+      }
+
+      if (!snapshot.activeJobId) {
+        writeSse('done', snapshot.job ?? { status: 'IDLE' });
+        if (!res.writableEnded) res.end();
+        return;
+      }
+
+      const heartbeat = setInterval(() => {
+        if (!res.writableEnded) {
+          res.write(': heartbeat\n\n');
+        }
+      }, SSE_HEARTBEAT_MS);
+
+      let cleanedUp = false;
+      let unsubscribe = (): void => {};
+      const cleanup = (): void => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        clearInterval(heartbeat);
+        unsubscribe();
+      };
+
+      unsubscribe = feedHarvestManager.subscribe((event) => {
+        if (event.type === 'step') {
+          writeSse('step', { job: event.job, step: event.step });
+        } else if (event.type === 'done') {
+          writeSse('done', event.job);
+          cleanup();
+          if (!res.writableEnded) res.end();
+        }
+      });
+
+      req.on('close', cleanup);
+      res.on('close', cleanup);
+      return;
+    }
+
+    // /api/exchange/feed-harvest (POST: operator-only 1-click bounded additive harvest with single-flight lock)
+    if (method === 'POST' && pathname === '/api/exchange/feed-harvest') {
+      requireOperatorSession(req);
+      let online = true;
+      try {
+        const body = await readJsonBodyWithinLimit<{ online?: boolean }>(req);
+        if (typeof body.online === 'boolean') {
+          online = body.online;
+        }
+      } catch (err) {
+        if (err instanceof DashboardHttpError && err.statusCode === 413) {
+          throw err;
+        }
+      }
+      const job = feedHarvestManager.startHarvest({ online });
+      const payload: FeedHarvestStartResponse = {
+        ok: true,
+        jobId: job.jobId,
+        status: 'RUNNING',
+        job
+      };
+      sendJson(res, 202, payload);
+      return;
+    }
+
+    // /api/exchange/candidates/:candidateId/queue & /dismiss (POST: operator-only 1-click Approve & Queue / Dismiss)
+    const candidateActionMatch = pathname.match(
+      /^\/api\/exchange\/candidates\/([^/]+)\/(queue|dismiss)$/
+    );
+    if (method === 'POST' && candidateActionMatch?.[1] && candidateActionMatch?.[2]) {
+      requireOperatorSession(req);
+      const candidateId = validateSafeGapId(safeDecodeSegment(candidateActionMatch[1]));
+      const action = candidateActionMatch[2] as 'queue' | 'dismiss';
+      const targetStatus: ExchangeGapStatus = action === 'queue' ? 'accepted' : 'wont-fix';
+      const rationale =
+        action === 'queue'
+          ? 'Approved and queued via Discovery Hub'
+          : 'Dismissed as out of scope via Discovery Hub';
+
+      const inbox = loadGapInbox(exchangeDir);
+      const feed = loadDiscoveryFeed(exchangeDir);
+      const findCandidateAndGap = (
+        id: string,
+        gaps: ReadonlyArray<import('../exchange/schema.js').RuleGapProposal>
+      ) => {
+        const ossSlug = /^oss-(?:gap-)?(.+)$/i.exec(id)?.[1]?.toLowerCase();
+        const ghsaCwe = /^ghsa-(?:gap-)?(cwe-\d+)$/i.exec(id)?.[1]?.toLowerCase();
+        const disc = feed?.items.find((i) => {
+          if (i.id === id || i.sourceId === id) return true;
+          if (ossSlug && i.sourceKind === 'oss-commit-pattern') {
+            return i.id.toLowerCase() === `oss-${ossSlug}` || i.sourceId.toLowerCase() === ossSlug;
+          }
+          if (ghsaCwe && i.sourceKind === 'ghsa-cluster') {
+            return i.id.toLowerCase() === `ghsa-${ghsaCwe}` || i.cweId?.toLowerCase() === ghsaCwe;
+          }
+          return false;
+        });
+        const discRuleFamily = disc?.ruleFamily?.trim().toLowerCase();
+        const discBugClass = disc?.suggestedBugClasses?.[0]?.trim().toLowerCase();
+        const matched = gaps.find((g) => {
+          const gIdLower = g.gapId.toLowerCase();
+          if (g.gapId === id) return true;
+          if (disc && (g.gapId === disc.sourceId || g.gapId === disc.id)) return true;
+          if (ossSlug && (gIdLower === `oss-${ossSlug}` || gIdLower === `oss-gap-${ossSlug}`)) return true;
+          if (ghsaCwe && (gIdLower === `ghsa-${ghsaCwe}` || gIdLower === `ghsa-gap-${ghsaCwe}`)) return true;
+          if (discRuleFamily && g.ruleFamily.trim().toLowerCase() === discRuleFamily) return true;
+          if (discBugClass && g.suggestedRuleId.trim().toLowerCase() === discBugClass) return true;
+          return false;
+        });
+        return { discItem: disc, matchedGap: matched };
+      };
+
+      const initialMatch = findCandidateAndGap(candidateId, inbox?.gaps ?? []);
+      const discItem = initialMatch.discItem;
+      let existingGap = initialMatch.matchedGap;
+
+      if (!existingGap) {
+        if (!discItem) {
+          throw new DashboardHttpError(404, `Discovery candidate "${candidateId}" not found.`);
+        }
+        const safeRuleSlug = (
+          discItem.suggestedBugClasses?.[0] ||
+          discItem.ruleFamily ||
+          candidateId
+        )
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, '-')
+          .replace(/^-+|-+$/g, '') || 'custom-gap-rule';
+        const sourceTool =
+          discItem.sourceKind === 'ghsa-cluster'
+            ? 'prodweld-ghsa-harvester'
+            : discItem.sourceKind === 'oss-commit-pattern'
+              ? 'prodweld-oss-quarry'
+              : 'prodweld-discovery-hub';
+
+        const ingested = await ingestGapProposals({
+          exchangeDir,
+          proposals: [
+            {
+              schemaVersion: AUDIT_EXCHANGE_SCHEMA_VERSION,
+              gapId: discItem.id,
+              sourceTool,
+              discoveredAt: discItem.discoveredAt || new Date().toISOString(),
+              ruleFamily: discItem.ruleFamily || safeRuleSlug,
+              severity: discItem.severity,
+              title: discItem.title,
+              genericPattern: discItem.sanitizedSummary || discItem.title,
+              whyMissed: discItem.reason || 'Surfaced by Discovery Hub harvest.',
+              sanitizedExample: `// Signal ${discItem.signalScore}/100 (${discItem.ruleFamily})`,
+              suggestedRuleId: safeRuleSlug,
+              generalizable: true,
+              status: 'proposed',
+              seenCount: Math.max(1, discItem.count)
+            }
+          ]
+        });
+        if (ingested.aliasedToCatalog > 0) {
+          throw new DashboardHttpError(
+            409,
+            `Candidate "${candidateId}" matched an existing live rule alias and was already covered.`
+          );
+        }
+        existingGap = findCandidateAndGap(candidateId, ingested.inbox.gaps).matchedGap;
+        if (!existingGap) {
+          throw new DashboardHttpError(
+            409,
+            `Candidate "${candidateId}" could not be persisted into gap-inbox.json.`
+          );
+        }
+      }
+
+      const updated = await updateGapStatus({
+        gapId: existingGap.gapId,
+        status: targetStatus,
+        triageRationale: rationale,
+        exchangeDir
+      });
+      const refreshed = await buildAndWriteDiscoveryFeed({ exchangeDir });
+      const payload: CandidateActionResponse = {
+        ok: true,
+        candidateId,
+        gapId: updated.gap.gapId,
+        status: updated.gap.status,
+        feed: refreshed.feed,
+        message:
+          action === 'queue'
+            ? `Queued "${updated.gap.title}" in GAP_BACKLOG and Approvals Hub.`
+            : `Dismissed "${updated.gap.title}" as out of scope.`
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
     // /api/exchange/gaps/:gapId/scaffold-preview (POST: operator-only dry-run, zero disk writes)
     const gapPreviewMatch = pathname.match(/^\/api\/exchange\/gaps\/([^/]+)\/scaffold-preview$/);
     if (method === 'POST' && gapPreviewMatch?.[1]) {
@@ -2209,21 +2656,61 @@ export async function startDashboardServer(
       const gapId = validateSafeGapId(safeDecodeSegment(gapPreviewMatch[1]));
       const inbox = loadGapInbox(exchangeDir);
       const feed = loadDiscoveryFeed(exchangeDir);
-      const gap = inbox?.gaps.find((g) => g.gapId === gapId);
-      const discItem = feed?.items.find((i) => i.id === gapId || i.sourceId === gapId);
+      const ossSlug = /^oss-(?:gap-)?(.+)$/i.exec(gapId)?.[1]?.toLowerCase();
+      const ghsaCwe = /^ghsa-(?:gap-)?(cwe-\d+)$/i.exec(gapId)?.[1]?.toLowerCase();
+      const discItem = feed?.items.find((i) => {
+        if (i.id === gapId || i.sourceId === gapId) return true;
+        if (ossSlug && i.sourceKind === 'oss-commit-pattern') {
+          return i.id.toLowerCase() === `oss-${ossSlug}` || i.sourceId.toLowerCase() === ossSlug;
+        }
+        if (ghsaCwe && i.sourceKind === 'ghsa-cluster') {
+          return i.id.toLowerCase() === `ghsa-${ghsaCwe}` || i.cweId?.toLowerCase() === ghsaCwe;
+        }
+        return false;
+      });
+      const gap = inbox?.gaps.find((g) => {
+        const gIdLower = g.gapId.toLowerCase();
+        if (g.gapId === gapId) return true;
+        if (discItem && (g.gapId === discItem.sourceId || g.gapId === discItem.id)) return true;
+        if (ossSlug && (gIdLower === `oss-${ossSlug}` || gIdLower === `oss-gap-${ossSlug}`)) return true;
+        if (ghsaCwe && (gIdLower === `ghsa-${ghsaCwe}` || gIdLower === `ghsa-gap-${ghsaCwe}`)) return true;
+        if (discItem?.ruleFamily && g.ruleFamily.toLowerCase() === discItem.ruleFamily.toLowerCase()) return true;
+        return false;
+      });
       if (!gap && !discItem) {
         throw new DashboardHttpError(404, `Gap or discovery candidate "${gapId}" not found.`);
       }
 
-      const rawId = gap
-        ? gap.suggestedRuleId || gap.gapId
-        : discItem?.suggestedAuditorId || discItem?.targetAuditorId || discItem?.ruleFamily || gapId;
+      const isUpgrade =
+        discItem?.bucket === 'EXISTING_AUDITOR_UPGRADE' && Boolean(discItem.targetAuditorId);
       const bugClass = gap
         ? gap.suggestedRuleId || gap.ruleFamily
         : discItem?.suggestedBugClasses?.[0] || discItem?.ruleFamily || gapId;
       const scope = discItem?.suggestedScope ?? 'repo';
       const tier = discItem?.suggestedTier ?? (gap?.severity === 'P0' ? 'fast' : 'push');
       const title = gap?.title ?? discItem?.title ?? gapId;
+
+      if (isUpgrade && discItem?.targetAuditorId) {
+        const preview = previewUpgradeStarterScaffold({
+          rootDir: workspaceRoot ?? process.cwd(),
+          exchangeDir,
+          targetAuditorId: discItem.targetAuditorId,
+          proprietaryName:
+            discItem.targetProprietaryName ??
+            mapAuditorIdToProprietaryName(discItem.targetAuditorId),
+          scope,
+          tier,
+          bugClass,
+          title,
+          summary: discItem.sanitizedSummary || gap?.genericPattern || title
+        });
+        sendJson(res, 200, preview);
+        return;
+      }
+
+      const rawId = gap
+        ? gap.suggestedRuleId || gap.gapId
+        : discItem?.suggestedAuditorId || discItem?.targetAuditorId || discItem?.ruleFamily || gapId;
 
       const preview = previewBlindSpotScaffold({
         rootDir: workspaceRoot ?? process.cwd(),
@@ -2236,6 +2723,124 @@ export async function startDashboardServer(
       });
       sendJson(res, 200, preview);
       return;
+    }
+
+    // /api/exchange/gaps/:gapId/scaffold-create (POST: operator-only starter file creation, zero git commits)
+    const gapCreateMatch = pathname.match(/^\/api\/exchange\/gaps\/([^/]+)\/scaffold-create$/);
+    if (method === 'POST' && gapCreateMatch?.[1]) {
+      requireOperatorSession(req);
+      const gapId = validateSafeGapId(safeDecodeSegment(gapCreateMatch[1]));
+      const inbox = loadGapInbox(exchangeDir);
+      const feed = loadDiscoveryFeed(exchangeDir);
+      const ossSlug = /^oss-(?:gap-)?(.+)$/i.exec(gapId)?.[1]?.toLowerCase();
+      const ghsaCwe = /^ghsa-(?:gap-)?(cwe-\d+)$/i.exec(gapId)?.[1]?.toLowerCase();
+      const discItem = feed?.items.find((i) => {
+        if (i.id === gapId || i.sourceId === gapId) return true;
+        if (ossSlug && i.sourceKind === 'oss-commit-pattern') {
+          return i.id.toLowerCase() === `oss-${ossSlug}` || i.sourceId.toLowerCase() === ossSlug;
+        }
+        if (ghsaCwe && i.sourceKind === 'ghsa-cluster') {
+          return i.id.toLowerCase() === `ghsa-${ghsaCwe}` || i.cweId?.toLowerCase() === ghsaCwe;
+        }
+        return false;
+      });
+      const gap = inbox?.gaps.find((g) => {
+        const gIdLower = g.gapId.toLowerCase();
+        if (g.gapId === gapId) return true;
+        if (discItem && (g.gapId === discItem.sourceId || g.gapId === discItem.id)) return true;
+        if (ossSlug && (gIdLower === `oss-${ossSlug}` || gIdLower === `oss-gap-${ossSlug}`)) return true;
+        if (ghsaCwe && (gIdLower === `ghsa-${ghsaCwe}` || gIdLower === `ghsa-gap-${ghsaCwe}`)) return true;
+        if (discItem?.ruleFamily && g.ruleFamily.toLowerCase() === discItem.ruleFamily.toLowerCase()) return true;
+        return false;
+      });
+      if (!gap && !discItem) {
+        throw new DashboardHttpError(404, `Gap or discovery candidate "${gapId}" not found.`);
+      }
+
+      const rootDir = workspaceRoot ?? process.cwd();
+      const isUpgrade =
+        discItem?.bucket === 'EXISTING_AUDITOR_UPGRADE' && Boolean(discItem.targetAuditorId);
+      const bugClass = (
+        gap
+          ? gap.suggestedRuleId || gap.ruleFamily
+          : discItem?.suggestedBugClasses?.[0] || discItem?.ruleFamily || gapId
+      )
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^-+|-+$/g, '') || 'custom-bug-class';
+      const scope = discItem?.suggestedScope ?? 'repo';
+      const tier = discItem?.suggestedTier ?? (gap?.severity === 'P0' ? 'fast' : 'push');
+      const title = gap?.title ?? discItem?.title ?? gapId;
+
+      try {
+        if (isUpgrade && discItem?.targetAuditorId) {
+          const created = createUpgradeStarterScaffold({
+            rootDir,
+            exchangeDir,
+            targetAuditorId: discItem.targetAuditorId,
+            proprietaryName:
+              discItem.targetProprietaryName ??
+              mapAuditorIdToProprietaryName(discItem.targetAuditorId),
+            scope,
+            tier,
+            bugClass,
+            title,
+            summary: discItem.sanitizedSummary || gap?.genericPattern || title
+          });
+          const payload: ScaffoldCreateResponse = {
+            ok: true,
+            mode: 'upgrade',
+            auditorId: created.targetAuditorId,
+            proprietaryName: created.proprietaryName,
+            bugClass: created.bugClass,
+            createdFiles: created.createdFiles.map((f) => path.relative(rootDir, f).replace(/\\/g, '/')),
+            gitCommitted: false,
+            message: `Created ${created.createdFiles.length} upgrade starter file(s) for ${created.proprietaryName} (no git commit made).`
+          };
+          sendJson(res, 200, payload);
+          return;
+        }
+
+        const safeId = (
+          gap
+            ? gap.suggestedRuleId || gap.gapId
+            : discItem?.suggestedAuditorId || discItem?.targetAuditorId || discItem?.ruleFamily || gapId
+        )
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, '-')
+          .replace(/^-+|-+$/g, '') || 'custom-blindspot';
+
+        const created = scaffoldBlindSpotAuditor({
+          rootDir,
+          id: safeId,
+          scope,
+          tier,
+          bugClass,
+          title,
+          proprietaryName: discItem?.suggestedProprietaryName,
+          dryRun: false
+        });
+        const payload: ScaffoldCreateResponse = {
+          ok: true,
+          mode: 'new-auditor',
+          auditorId: safeId,
+          proprietaryName: created.proprietaryName,
+          bugClass,
+          createdFiles: [created.auditorPath, created.testPath, created.ledgerPath].map((f) =>
+            path.relative(rootDir, f).replace(/\\/g, '/')
+          ),
+          gitCommitted: false,
+          message: `Created starter auditor + test files for ${created.proprietaryName} (no git commit made).`
+        };
+        sendJson(res, 200, payload);
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/already exist/i.test(msg)) {
+          throw new DashboardHttpError(409, msg);
+        }
+        throw new DashboardHttpError(400, msg);
+      }
     }
 
     // /api/exchange/gaps/batch-plan (POST: authenticated read-only plan generation, zero disk writes)

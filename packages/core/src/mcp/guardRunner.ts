@@ -77,32 +77,31 @@ export interface PreShipGuardResult {
     appliedToTarget: boolean;
     rolledBack: boolean;
     resolvedFindingsCount: number;
+    appliedRecipeIds?: string[];
+    journalId?: string;
     reason: string;
   };
 }
 
 // Sensitive files that AI coding tools should not read/write/commit directly without explicit human approval
 const SENSITIVE_FILE_RE =
-  /(?:^|\/)(?:\.env(?:\.(?:local|prod|production|staging|dev|development|secrets?))?|\.npmrc|\.pypirc|\.netrc|id_rsa|id_ed25519|id_ecdsa|credentials\.json|service[-_]?account.*\.json|.*\.pem|.*\.p12|.*\.pfx|.*\.key)$/i;
+  /(?:^|\/)(?:\.env(?:\.[A-Za-z0-9._-]+)?|\.npmrc|\.pypirc|\.netrc|id_rsa|id_ed25519|id_ecdsa|credentials\.json|service[-_]?account[^/]*\.json|[^/]*\.pem|[^/]*\.p12|[^/]*\.pfx|[^/]*\.key)$/i;
 
 const SAFE_ENV_EXAMPLE_RE =
   /(?:^|\/)\.env\.(?:example|sample|template|defaults|schema|test)$/i;
 
 const SENSITIVE_SHELL_COMMAND_RE =
-  /(?:\b(?:cat|type|head|tail|less|more|sed|awk|grep|printenv|env)\b[^\n]*(?:\.env\b|id_rsa|id_ed25519|\.pem\b|credentials\.json)|echo\s+["']?\$[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD))/i;
+  /(?:\b(?:cat|type|head|tail|less|more|sed|awk|grep|printenv|env|get-content|gc|select-string|sls)\b[^\n]*(?:(?:^|[\s"'/\\=])\.env(?!(?:\.(?:example|sample|template|defaults|schema|test))(?=$|[\s"'`;&|]))(?:\.[A-Za-z0-9._-]+)?(?=$|[\s"'`;&|])|id_rsa|id_ed25519|id_ecdsa|\.pem\b|credentials\.json|service[-_]?account[^\s"']*\.json|\.npmrc\b|\.pypirc\b|\.netrc\b)|\b(?:echo|write-output|write-host|printf)\s+["']?\$(?:env:)?[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD))/i;
 
 // Repo auditors that require whole-repo test/lockfile scans or heavy mutation checks and are skipped in <2s edit guard
-const SLOW_OR_WHOLE_REPO_ONLY_AUDITORS = new Set<string>([
-  'auditor-mutation-guard',
+export const SLOW_OR_WHOLE_REPO_ONLY_AUDITORS = new Set<string>([
   'false-green',
   'dependencies',
-  'semgrep',
-  'test-env-isolation',
-  'supply-chain-hygiene'
+  'semgrep'
 ]);
 
 function toPosix(p: string): string {
-  return p.split(path.sep).join('/');
+  return p.replace(/\\/g, '/');
 }
 
 export function isSensitiveSecretFile(filePath: string): boolean {
@@ -160,8 +159,10 @@ function matchesScopedFiles(
 
 /**
  * WeldMCP Zero-Touch AI-Agent Pre-Ship Firewall (<2s Sidecar Guard).
- * - `pre-tool` / `pre-commit` default to `mode: 'block'` (exitCode 2 on sensitive file / P0).
+ * - `pre-tool` defaults to `mode: 'block'` (fast-path exitCode 2 on sensitive files / secret-dump commands;
+ *   fast-path ALLOW on non-sensitive files so coding agents are never locked out of reading/editing broken files).
  * - `post-edit` defaults to `mode: 'suggest'` (exitCode 0 with structured diagnostic feedback).
+ * - `pre-commit` defaults to `mode: 'block'` (exitCode 2 on sensitive files, P0 defects, or enforced invariants).
  * - `mode: 'auto-heal'` is strictly opt-in and gated by isolated `verifiedFixRunner`.
  */
 export async function runPreShipGuard(
@@ -223,27 +224,55 @@ export async function runPreShipGuard(
     });
   }
 
-  if (sensitiveHits.length > 0 && phase === 'pre-tool') {
+  if (phase === 'pre-tool') {
     const durationMs = Date.now() - start;
-    const shouldBlock = mode === 'block';
+    const normalizedTargets = rawPaths.map((p) => normalizeForMatch(repoRoot, p));
+    if (sensitiveHits.length > 0) {
+      const shouldBlock = mode === 'block';
+      return {
+        decision: shouldBlock ? 'BLOCK' : 'WARN',
+        blocked: shouldBlock,
+        exitCode: shouldBlock ? 2 : 0,
+        phase,
+        mode,
+        cacheHit: 'fast-path',
+        durationMs,
+        budgetMs,
+        budgetExceeded: false,
+        targetFiles: normalizedTargets,
+        oneHopImporters: [],
+        auditorsRun: 0,
+        findings: sensitiveHits,
+        p0Count: sensitiveHits.length,
+        p1Count: 0,
+        p2Count: 0,
+        blockedReasons,
+        diagnosticFeedback: blockedReasons.join(' ')
+      };
+    }
+
     return {
-      decision: shouldBlock ? 'BLOCK' : 'WARN',
-      exitCode: shouldBlock ? 2 : 0,
+      decision: 'ALLOW',
+      blocked: false,
+      exitCode: 0,
       phase,
       mode,
       cacheHit: 'fast-path',
       durationMs,
       budgetMs,
       budgetExceeded: false,
-      targetFiles: rawPaths.map((p) => normalizeForMatch(repoRoot, p)),
+      targetFiles: normalizedTargets,
       oneHopImporters: [],
       auditorsRun: 0,
-      findings: sensitiveHits,
-      p0Count: sensitiveHits.length,
+      findings: [],
+      p0Count: 0,
       p1Count: 0,
       p2Count: 0,
-      blockedReasons,
-      diagnosticFeedback: blockedReasons.join(' ')
+      blockedReasons: [],
+      diagnosticFeedback:
+        normalizedTargets.length === 0
+          ? 'WeldMCP Guard (pre-tool): no sensitive files or secret-dump commands detected — ALLOW.'
+          : `WeldMCP Guard (pre-tool): no sensitive files or secret-dump commands in ${normalizedTargets.length} target(s) (${durationMs}ms, fast-path) — ALLOW.`
     };
   }
 
@@ -273,7 +302,7 @@ export async function runPreShipGuard(
   // Dual-layer warm context load (in-memory Map for MCP, os.tmpdir() disk cache for CLI)
   const ignoreDirs = options.ignoreDirs ?? DEFAULT_IGNORE_DIRS;
   const ignoreFiles = options.ignoreFiles ?? [];
-  const warm = loadOrRefreshWarmContext(repoRoot, {
+  let warm = loadOrRefreshWarmContext(repoRoot, {
     ignoreDirs,
     ignoreFiles,
     hintFiles: rawPaths,
@@ -351,45 +380,8 @@ export async function runPreShipGuard(
   let autoHealSummary: PreShipGuardResult['autoHeal'] | undefined;
   let effectiveFindings = findings;
 
-  // Strictly opt-in auto-heal gated by verifiedFixRunner (isolated sandbox + rollback)
-  if (mode === 'auto-heal' && findings.length > 0) {
-    let healRes: VerifiedAutoFixResult;
-    try {
-      healRes = await runVerifiedAutoFixWithChainZeroGate({
-        repoPath: repoRoot,
-        apply: true,
-        ignoreDirs,
-        ignoreFiles
-      });
-      autoHealSummary = {
-        attempted: true,
-        accepted: healRes.accepted,
-        appliedToTarget: healRes.appliedToTarget,
-        rolledBack: healRes.rolledBack,
-        resolvedFindingsCount: healRes.resolvedFindingsCount,
-        reason: healRes.reason
-      };
-      if (healRes.accepted && healRes.appliedToTarget && healRes.resolvedFindingsCount > 0) {
-        const remainingIds = new Set(
-          healRes.diff.remainingFindings.map((f) => `${f.bugClass}::${f.filePath ?? ''}`)
-        );
-        effectiveFindings = findings.filter(
-          (f) => remainingIds.has(`${f.bugClass}::${f.filePath ?? ''}`)
-        );
-      }
-    } catch (err) {
-      autoHealSummary = {
-        attempted: true,
-        accepted: false,
-        appliedToTarget: false,
-        rolledBack: true,
-        resolvedFindingsCount: 0,
-        reason: err instanceof Error ? err.message : String(err)
-      };
-    }
-  }
-
-  // Apply governed suppressions (file + inline) so guard mode mirrors runAudit and feeds no-new-suppression invariants
+  // Apply governed suppressions (file + inline) BEFORE auto-heal so guard mode mirrors runAudit,
+  // never attempts to auto-heal already-governed suppressed findings, and feeds no-new-suppression invariants.
   let suppressedFindings: SuppressedFindingRecord[] | undefined;
   const suppressedSeverities: Record<string, 'P0' | 'P1' | 'P2'> = {};
   {
@@ -409,6 +401,58 @@ export async function runPreShipGuard(
           if (sev) suppressedSeverities[s.findingId] = sev;
         }
       }
+    }
+  }
+
+  // Strictly opt-in auto-heal gated by verifiedFixRunner (isolated sandbox + rollback + auto-selected multi-file recipes)
+  if (mode === 'auto-heal' && effectiveFindings.length > 0) {
+    let healRes: VerifiedAutoFixResult;
+    try {
+      healRes = await runVerifiedAutoFixWithChainZeroGate({
+        repoPath: repoRoot,
+        apply: true,
+        ignoreDirs,
+        ignoreFiles,
+        warmContext: warm
+      });
+      autoHealSummary = {
+        attempted: true,
+        accepted: healRes.accepted,
+        appliedToTarget: healRes.appliedToTarget,
+        rolledBack: healRes.rolledBack,
+        resolvedFindingsCount: healRes.resolvedFindingsCount,
+        ...(healRes.appliedRecipeIds && healRes.appliedRecipeIds.length > 0
+          ? { appliedRecipeIds: healRes.appliedRecipeIds }
+          : {}),
+        ...(healRes.journalId ? { journalId: healRes.journalId } : {}),
+        reason: healRes.reason
+      };
+      if (healRes.accepted && healRes.appliedToTarget) {
+        // Refresh warm context after auto-heal mutates files so invariants evaluation sees post-heal state
+        warm = loadOrRefreshWarmContext(repoRoot, {
+          ignoreDirs,
+          ignoreFiles,
+          hintFiles: rawPaths,
+          cacheDir: options.cacheDir
+        });
+        if (healRes.resolvedFindingsCount > 0) {
+          const remainingIds = new Set(
+            healRes.diff.remainingFindings.map((f) => `${f.bugClass}::${f.filePath ?? ''}`)
+          );
+          effectiveFindings = effectiveFindings.filter(
+            (f) => remainingIds.has(`${f.bugClass}::${f.filePath ?? ''}`)
+          );
+        }
+      }
+    } catch (err) {
+      autoHealSummary = {
+        attempted: true,
+        accepted: false,
+        appliedToTarget: false,
+        rolledBack: true,
+        resolvedFindingsCount: 0,
+        reason: err instanceof Error ? err.message : String(err)
+      };
     }
   }
 

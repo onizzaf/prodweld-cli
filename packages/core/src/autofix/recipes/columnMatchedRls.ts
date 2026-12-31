@@ -64,6 +64,7 @@ export function planColumnMatchedRlsRecipe(params: {
   const { files, findings, appContext } = params;
   const rlsFindings = findings.filter(
     (f) =>
+      f.bugClass === 'missing-rls' ||
       f.bugClass === 'schema-rls-operation-drift' ||
       f.bugClass === 'supabase-missing-rls' ||
       f.bugClass === 'rls-disabled'

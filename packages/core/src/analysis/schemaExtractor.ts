@@ -430,6 +430,18 @@ function isPublicOrAnonRoles(roles: readonly string[]): boolean {
   return roles.some((r) => r === 'public' || r === 'anon');
 }
 
+function isClientCallableRoles(roles: readonly string[]): boolean {
+  if (roles.length === 0) return true; // PostgreSQL CREATE POLICY defaults to PUBLIC (includes anon & authenticated)
+  return roles.some((r) => r === 'public' || r === 'anon' || r === 'authenticated');
+}
+
+const RAW_ADMIN_OR_SERVICE_PREDICATE_RE =
+  /\b(?:service_role|is_admin|is_superadmin|has_role|admin_users)\b|\brole\s*(?:=|in\s*\([^)]*)\s*'(?:admin|owner|superadmin|service_role)'/i;
+
+function hasAdminOrServiceRolePredicate(rawSql: string): boolean {
+  return RAW_ADMIN_OR_SERVICE_PREDICATE_RE.test(rawSql);
+}
+
 function parsePrismaModels(
   file: RepoFileEntry,
   tables: Record<string, DbTableSchema>
@@ -811,7 +823,11 @@ export function extractDbSchemaGraph(files: readonly RepoFileEntry[]): DbSchemaG
             ((rawUsing !== undefined && isPermissiveTrueExpr(rawUsing)) ||
               (rawWithCheck !== undefined && isPermissiveTrueExpr(rawWithCheck))),
           referencesAuthUid: hasAuthUidCheck(combinedRaw),
-          targetsPublicOrAnon: isPublicOrAnonRoles(roles)
+          targetsPublicOrAnon: isPublicOrAnonRoles(roles),
+          targetsClientRole: isClientCallableRoles(roles),
+          ...(roles.length > 0 ? { roles } : {}),
+          ...(isRestrictive ? { isRestrictive: true } : {}),
+          ...(hasAdminOrServiceRolePredicate(combinedRaw) ? { isAdminGated: true } : {})
         };
 
         // Replace existing policy if same name recreated after drop, or push
@@ -841,11 +857,33 @@ export function extractDbSchemaGraph(files: readonly RepoFileEntry[]): DbSchemaG
           const rawWithCheck = extractClauseExpr(tail, 'WITH CHECK');
           if (rawUsing !== undefined) existing.usingExpr = scrubSqlExpr(rawUsing);
           if (rawWithCheck !== undefined) existing.withCheckExpr = scrubSqlExpr(rawWithCheck);
-          if (roles.length > 0) existing.targetsPublicOrAnon = isPublicOrAnonRoles(roles);
+          if (roles.length > 0) {
+            existing.targetsPublicOrAnon = isPublicOrAnonRoles(roles);
+            existing.targetsClientRole = isClientCallableRoles(roles);
+            existing.roles = roles;
+          }
+          if (rawUsing !== undefined || rawWithCheck !== undefined) {
+            const rawCombined = `${rawUsing ?? ''} ${rawWithCheck ?? ''}`;
+            const untouchedClause =
+              rawUsing === undefined
+                ? existing.usingExpr
+                : rawWithCheck === undefined
+                  ? (existing.withCheckExpr ?? '')
+                  : '';
+            const updatedAdminGate =
+              hasAdminOrServiceRolePredicate(rawCombined) ||
+              (untouchedClause.length > 0 && hasAdminOrServiceRolePredicate(untouchedClause));
+            if (updatedAdminGate) {
+              existing.isAdminGated = true;
+            } else {
+              delete existing.isAdminGated;
+            }
+          }
           const combined = `${existing.usingExpr} ${existing.withCheckExpr ?? ''}`;
           existing.isPermissiveTrue =
-            isPermissiveTrueExpr(existing.usingExpr) ||
-            (existing.withCheckExpr !== undefined && isPermissiveTrueExpr(existing.withCheckExpr));
+            !existing.isRestrictive &&
+            (isPermissiveTrueExpr(existing.usingExpr) ||
+              (existing.withCheckExpr !== undefined && isPermissiveTrueExpr(existing.withCheckExpr)));
           existing.referencesAuthUid = hasAuthUidCheck(combined);
           existing.filePath = rel;
           existing.line = stmt.line;

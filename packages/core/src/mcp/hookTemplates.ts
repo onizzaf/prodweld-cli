@@ -24,10 +24,119 @@ export interface ParsedStdinHookPayload {
   commandText?: string;
 }
 
-export function renderClaudeCodeHooksTemplate(opts?: {
+export interface HookTemplateRenderOptions {
+  /**
+   * Opt in to Claude Code `type: "mcp_tool"` PostToolUse hook instead of standard `type: "command"`.
+   * Defaults to `false` so templates work across all Claude Code versions.
+   */
   useMcpToolPostEdit?: boolean;
-}): HookTemplateBundle {
-  const useMcpToolPostEdit = opts?.useMcpToolPostEdit ?? true;
+  /**
+   * Cross-platform CLI command prefix invoked before `guard ...`.
+   * Static previews default to `npx --no-install prodweld` (no POSIX-only `command -v`,
+   * no `npx -y` network fetches). `init-hooks --write` resolves a concrete local Node launcher
+   * path when available for minimal per-hook latency.
+   */
+  guardCommandPrefix?: string;
+}
+
+export const DEFAULT_GUARD_COMMAND_PREFIX = 'npx --no-install prodweld';
+
+const PRODWELD_GUARD_COMMAND_RE =
+  /(?:^|[\s"'/\\])prodweld(?:-ops)?(?:@[A-Za-z0-9._-]+|\.(?:mjs|cjs|js|cmd|exe))?["']?\s+guard\b/i;
+
+function normalizeGuardCommandPrefix(prefix?: string): string {
+  const trimmed = typeof prefix === 'string' ? prefix.trim() : '';
+  return trimmed.length > 0 ? trimmed : DEFAULT_GUARD_COMMAND_PREFIX;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+export function isProdWeldHookEntry(entry: unknown): boolean {
+  if (!isPlainRecord(entry)) return false;
+  if (typeof entry.command === 'string' && PRODWELD_GUARD_COMMAND_RE.test(entry.command)) {
+    return true;
+  }
+  if (
+    entry.type === 'mcp_tool' &&
+    (entry.tool === 'prodweld_guard_edit' || entry.server === 'prodweld')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function stripStaleProdWeldHookItems(items: readonly unknown[]): unknown[] {
+  const preserved: unknown[] = [];
+  for (const item of items) {
+    if (isProdWeldHookEntry(item)) {
+      continue;
+    }
+    if (isPlainRecord(item) && Array.isArray(item.hooks)) {
+      const remainingNested = item.hooks.filter((nested) => !isProdWeldHookEntry(nested));
+      if (remainingNested.length === item.hooks.length) {
+        preserved.push(item);
+      } else if (remainingNested.length > 0) {
+        preserved.push({ ...item, hooks: remainingNested });
+      }
+      // If all nested hooks in this matcher were stale ProdWeld entries, drop the stale matcher.
+      continue;
+    }
+    preserved.push(item);
+  }
+  return preserved;
+}
+
+/**
+ * Pure JSON hook merger for `init-hooks --write`.
+ * Replaces stale ProdWeld entries (`prodweld guard` / `prodweld_guard_edit`) per event
+ * while preserving all non-ProdWeld user hooks and top-level settings untouched.
+ */
+export function mergeIdeHooksJson(
+  existing: Record<string, unknown>,
+  incoming: Record<string, unknown>
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...existing, ...incoming };
+  if (isPlainRecord(existing.hooks) && isPlainRecord(incoming.hooks)) {
+    const mergedHooks: Record<string, unknown> = { ...existing.hooks };
+    for (const [eventKey, incomingVal] of Object.entries(incoming.hooks)) {
+      const existingVal = existing.hooks[eventKey];
+      if (Array.isArray(existingVal) && Array.isArray(incomingVal)) {
+        const cleanedExisting = stripStaleProdWeldHookItems(existingVal);
+        const seen = new Set(cleanedExisting.map((item) => JSON.stringify(item)));
+        const combined = [...cleanedExisting];
+        for (const item of incomingVal) {
+          const key = JSON.stringify(item);
+          if (!seen.has(key)) {
+            combined.push(item);
+            seen.add(key);
+          }
+        }
+        mergedHooks[eventKey] = combined;
+      } else {
+        mergedHooks[eventKey] = incomingVal;
+      }
+    }
+    merged.hooks = mergedHooks;
+  }
+  if (isPlainRecord(existing.mcpServers) && isPlainRecord(incoming.mcpServers)) {
+    merged.mcpServers = {
+      ...existing.mcpServers,
+      ...incoming.mcpServers
+    };
+  }
+  return merged;
+}
+
+export function renderClaudeCodeHooksTemplate(
+  opts?: HookTemplateRenderOptions
+): HookTemplateBundle {
+  const useMcpToolPostEdit = opts?.useMcpToolPostEdit ?? false;
+  const guardPrefix = normalizeGuardCommandPrefix(opts?.guardCommandPrefix);
+  const preToolCommand = `${guardPrefix} guard --stdin-hook claude --phase pre-tool --json`;
+  const postEditCommand = `${guardPrefix} guard --stdin-hook claude --phase post-edit --json`;
+
   const postEditHook = useMcpToolPostEdit
     ? {
         type: 'mcp_tool',
@@ -38,18 +147,18 @@ export function renderClaudeCodeHooksTemplate(opts?: {
       }
     : {
         type: 'command',
-        command: 'prodweld guard --stdin-hook claude --phase post-edit --json'
+        command: postEditCommand
       };
 
   const config = {
     hooks: {
       PreToolUse: [
         {
-          matcher: 'Edit|Write|Bash',
+          matcher: 'Read|Edit|Write|Bash',
           hooks: [
             {
               type: 'command',
-              command: 'prodweld guard --stdin-hook claude --phase pre-tool --json'
+              command: preToolCommand
             }
           ]
         }
@@ -71,24 +180,28 @@ export function renderClaudeCodeHooksTemplate(opts?: {
     content: `${JSON.stringify(config, null, 2)}\n`,
     installCommand: 'npx prodweld init-hooks --ide claude --write',
     description:
-      'Blocks .env/secret leaks before Edit/Write/Bash via exit 2 (PreToolUse) and runs warm <300ms WeldMCP PostToolUse checks.',
-    fallbackNote:
-      'If your Claude Code version does not yet support type: "mcp_tool" hooks, replace the PostToolUse entry with { "type": "command", "command": "prodweld guard --stdin-hook claude --phase post-edit --json" }.'
+      'Blocks .env/secret leaks before Read/Edit/Write/Bash via exit 2 (PreToolUse) and runs warm-cached PostToolUse checks after Edit/Write.',
+    fallbackNote: useMcpToolPostEdit
+      ? `If your Claude Code version does not support type: "mcp_tool" hooks, re-run without --mcp-tool to emit { "type": "command", "command": "${postEditCommand}" }. Run "npx prodweld init-hooks --ide claude --write" to resolve a local Node launcher path automatically, or install locally ("npm i -D prodweld") / globally ("npm i -g prodweld") for offline "npx --no-install prodweld" execution.`
+      : 'Run "npx prodweld init-hooks --ide claude --write" to resolve a low-latency local Node launcher path automatically on Windows/macOS/Linux, or install locally ("npm i -D prodweld") / globally ("npm i -g prodweld") so "npx --no-install prodweld" runs offline without registry fetches. Pass --mcp-tool if your Claude Code version supports type: "mcp_tool" PostToolUse hooks.'
   };
 }
 
-export function renderCursorHooksTemplate(): HookTemplateBundle {
+export function renderCursorHooksTemplate(
+  opts?: Pick<HookTemplateRenderOptions, 'guardCommandPrefix'>
+): HookTemplateBundle {
+  const guardPrefix = normalizeGuardCommandPrefix(opts?.guardCommandPrefix);
   const config = {
     version: 1,
     hooks: {
       beforeReadFile: [
         {
-          command: 'prodweld guard --stdin-hook cursor --phase pre-tool --json'
+          command: `${guardPrefix} guard --stdin-hook cursor --phase pre-tool --json`
         }
       ],
       afterFileEdit: [
         {
-          command: 'prodweld guard --stdin-hook cursor --phase post-edit --json'
+          command: `${guardPrefix} guard --stdin-hook cursor --phase post-edit --json`
         }
       ]
     }
@@ -102,7 +215,9 @@ export function renderCursorHooksTemplate(): HookTemplateBundle {
     content: `${JSON.stringify(config, null, 2)}\n`,
     installCommand: 'npx prodweld init-hooks --ide cursor --write',
     description:
-      'Blocks agent reads of .env/private keys via exit 2 (beforeReadFile) and returns fast cached diagnostics after every file edit (afterFileEdit).'
+      'Blocks agent reads of .env/private keys via exit 2 (beforeReadFile) and returns fast cached diagnostics after every file edit (afterFileEdit).',
+    fallbackNote:
+      'Run "npx prodweld init-hooks --ide cursor --write" to resolve a low-latency local Node launcher path automatically on Windows/macOS/Linux, or install locally ("npm i -D prodweld") / globally ("npm i -g prodweld") so "npx --no-install prodweld" runs offline without registry fetches.'
   };
 }
 
@@ -179,12 +294,15 @@ export function renderGitPreCommitHookTemplate(): HookTemplateBundle {
   };
 }
 
-export function getHookTemplate(ide: IdeHookTarget): HookTemplateBundle {
+export function getHookTemplate(
+  ide: IdeHookTarget,
+  opts?: HookTemplateRenderOptions
+): HookTemplateBundle {
   switch (ide) {
     case 'claude':
-      return renderClaudeCodeHooksTemplate();
+      return renderClaudeCodeHooksTemplate(opts);
     case 'cursor':
-      return renderCursorHooksTemplate();
+      return renderCursorHooksTemplate(opts);
     case 'windsurf':
       return renderWindsurfHooksTemplate();
     case 'antigravity':

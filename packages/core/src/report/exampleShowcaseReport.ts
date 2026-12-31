@@ -381,7 +381,7 @@ function buildAuditorResults(findings: readonly AuditFinding[], clean: boolean):
 
   return [
     {
-      auditorId: 'oauth-session-security',
+      auditorId: 'auth-crypto',
       displayName: 'ArcLatch — OAuth 2.0, JWT & Session Cookie Auditor',
       scope: 'repo',
       tier: 'fast',

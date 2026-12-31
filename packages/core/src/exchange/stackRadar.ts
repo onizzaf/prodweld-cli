@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { AUDITOR_PROPRIETARY_REGISTRY } from '../report/sanitization.js';
+import { AUDITOR_PROPRIETARY_REGISTRY, resolveCanonicalAuditorId } from '../report/sanitization.js';
 import { BUG_CLASS_FAMILY_MAP } from './catalog.js';
 import {
   AUDIT_EXCHANGE_SCHEMA_VERSION,
@@ -58,11 +58,11 @@ interface StackRuleSpec {
   recommendation: string;
 }
 
-const STACK_COVERAGE_SPECS: Readonly<Record<string, StackRuleSpec>> = {
+export const STACK_COVERAGE_SPECS: Readonly<Record<string, StackRuleSpec>> = {
   electron: {
     stack: 'electron',
     severity: 'P1',
-    fullAuditors: ['desktop-companion-security', 'electron-security', 'desktop-security'],
+    fullAuditors: ['desktop-companion-security'],
     partialAuditors: ['hygiene', 'secrets'],
     catalogTokens: ['electron', 'electron-insecure-webpreferences', 'electron-unvalidated-ipc-or-shell', 'context-isolation', 'node-integration'],
     recommendation: 'Add dedicated Electron security checks (contextIsolation, nodeIntegration, sandbox, webSecurity, IPC validation).'
@@ -70,7 +70,7 @@ const STACK_COVERAGE_SPECS: Readonly<Record<string, StackRuleSpec>> = {
   tauri: {
     stack: 'tauri',
     severity: 'P1',
-    fullAuditors: ['desktop-companion-security', 'tauri-security', 'desktop-security'],
+    fullAuditors: ['desktop-companion-security'],
     partialAuditors: ['hygiene'],
     catalogTokens: ['tauri', 'tauri-csp', 'tauri-allowlist'],
     recommendation: 'Add dedicated Tauri capability/allowlist and CSP security checks.'
@@ -78,7 +78,7 @@ const STACK_COVERAGE_SPECS: Readonly<Record<string, StackRuleSpec>> = {
   ws: {
     stack: 'ws',
     severity: 'P1',
-    fullAuditors: ['websocket-security', 'realtime-security'],
+    fullAuditors: ['websocket-security'],
     partialAuditors: ['api-abuse-cors'],
     catalogTokens: ['websocket', 'websocket-missing-origin-check', 'websocket-unauthenticated-connection', 'websocket-missing-payload-limit', 'ws-origin', 'ws-auth'],
     recommendation: 'Add WebSocket origin verification, authentication handshake, and message rate-limit checks.'
@@ -86,7 +86,7 @@ const STACK_COVERAGE_SPECS: Readonly<Record<string, StackRuleSpec>> = {
   'socket.io': {
     stack: 'socket.io',
     severity: 'P1',
-    fullAuditors: ['websocket-security', 'realtime-security'],
+    fullAuditors: ['websocket-security'],
     partialAuditors: ['api-abuse-cors'],
     catalogTokens: ['socket-io', 'socketio', 'websocket', 'websocket-missing-origin-check', 'websocket-unauthenticated-connection'],
     recommendation: 'Add Socket.IO CORS origin checks, middleware auth verification, and room authorization checks.'
@@ -94,7 +94,7 @@ const STACK_COVERAGE_SPECS: Readonly<Record<string, StackRuleSpec>> = {
   hono: {
     stack: 'hono',
     severity: 'P1',
-    fullAuditors: ['vibe-code-structural', 'hono-security', 'edge-framework-security'],
+    fullAuditors: ['vibe-code-structural'],
     partialAuditors: ['api-framework-security', 'api-abuse-cors'],
     catalogTokens: ['hono', 'modern-framework-security-gap'],
     recommendation: 'Add Hono-specific middleware ordering, CORS, secureHeaders, and route validation checks.'
@@ -102,7 +102,7 @@ const STACK_COVERAGE_SPECS: Readonly<Record<string, StackRuleSpec>> = {
   'drizzle-orm': {
     stack: 'drizzle-orm',
     severity: 'P2',
-    fullAuditors: ['vibe-code-structural', 'drizzle-security'],
+    fullAuditors: ['vibe-code-structural'],
     partialAuditors: ['db-migration-safety', 'injection-and-upload'],
     catalogTokens: ['drizzle', 'orm-n-plus-one-loop', 'modern-framework-security-gap'],
     recommendation: 'Add Drizzle ORM sql.raw interpolation and migration safety checks.'
@@ -110,7 +110,7 @@ const STACK_COVERAGE_SPECS: Readonly<Record<string, StackRuleSpec>> = {
   prisma: {
     stack: 'prisma',
     severity: 'P2',
-    fullAuditors: ['vibe-code-structural', 'prisma-security'],
+    fullAuditors: ['vibe-code-structural'],
     partialAuditors: ['db-migration-safety', 'injection-and-upload'],
     catalogTokens: ['prisma', 'orm-n-plus-one-loop', 'non-atomic-balance-race'],
     recommendation: 'Add Prisma $queryRawUnsafe and schema migration drift checks.'
@@ -118,7 +118,7 @@ const STACK_COVERAGE_SPECS: Readonly<Record<string, StackRuleSpec>> = {
   bullmq: {
     stack: 'bullmq',
     severity: 'P1',
-    fullAuditors: ['vibe-code-structural', 'queue-worker-security', 'bullmq-security'],
+    fullAuditors: ['vibe-code-structural'],
     partialAuditors: ['injection-and-upload'],
     catalogTokens: ['bullmq', 'job-queue', 'modern-framework-security-gap'],
     recommendation: 'Add BullMQ job payload validation, Redis TLS/auth checks, and idempotent retry guards.'
@@ -126,15 +126,15 @@ const STACK_COVERAGE_SPECS: Readonly<Record<string, StackRuleSpec>> = {
   'cloudflare-workers': {
     stack: 'cloudflare-workers',
     severity: 'P1',
-    fullAuditors: ['cloudflare-workers-security', 'edge-workers-security'],
-    partialAuditors: ['secrets', 'infra-config'],
-    catalogTokens: ['cloudflare-worker', 'wrangler'],
-    recommendation: 'Add Cloudflare Workers wrangler config hardening, binding isolation, and secret hygiene checks.'
+    fullAuditors: ['infra-config', 'edge-cache-and-resilience'],
+    partialAuditors: ['secrets'],
+    catalogTokens: ['iac-placeholder-binding-id', 'edge-optional-binding-no-fallback', 'edge-cache-auth-leak'],
+    recommendation: 'Verify Cloudflare Workers wrangler config hardening, non-placeholder binding IDs, and edge cache isolation.'
   },
   svelte: {
     stack: 'svelte',
     severity: 'P2',
-    fullAuditors: ['vibe-code-structural', 'svelte-security'],
+    fullAuditors: ['vibe-code-structural'],
     partialAuditors: ['hygiene'],
     catalogTokens: ['svelte', 'html-tag-xss', 'modern-framework-security-gap'],
     recommendation: 'Add Svelte {@html} XSS sink and SvelteKit form action CSRF/auth checks.'
@@ -142,7 +142,7 @@ const STACK_COVERAGE_SPECS: Readonly<Record<string, StackRuleSpec>> = {
   astro: {
     stack: 'astro',
     severity: 'P2',
-    fullAuditors: ['vibe-code-structural', 'astro-security'],
+    fullAuditors: ['vibe-code-structural'],
     partialAuditors: ['hygiene', 'artifact-sync'],
     catalogTokens: ['astro', 'set-html-xss', 'modern-framework-security-gap'],
     recommendation: 'Add Astro set:html XSS sink, SSR endpoint auth, and security header checks.'
@@ -150,7 +150,7 @@ const STACK_COVERAGE_SPECS: Readonly<Record<string, StackRuleSpec>> = {
   'service-worker': {
     stack: 'service-worker',
     severity: 'P2',
-    fullAuditors: ['pwa-service-worker', 'service-worker-pwa', 'pwa-security'],
+    fullAuditors: ['pwa-service-worker'],
     partialAuditors: ['security-perf'],
     catalogTokens: ['service-worker', 'sw-caches-sensitive-api-or-token', 'sw-cache'],
     recommendation: 'Add Service Worker cache-poisoning, authenticated API caching, and update lifecycle checks.'
@@ -158,7 +158,7 @@ const STACK_COVERAGE_SPECS: Readonly<Record<string, StackRuleSpec>> = {
   pwa: {
     stack: 'pwa',
     severity: 'P2',
-    fullAuditors: ['pwa-service-worker', 'service-worker-pwa', 'pwa-security'],
+    fullAuditors: ['pwa-service-worker'],
     partialAuditors: ['launch-exposure', 'security-perf'],
     catalogTokens: ['pwa', 'pwa-incomplete-manifest-or-icons', 'pwa-missing-mobile-viewport-meta', 'webmanifest'],
     recommendation: 'Add PWA manifest integrity, icon coverage, and offline cache boundary checks.'
@@ -166,15 +166,15 @@ const STACK_COVERAGE_SPECS: Readonly<Record<string, StackRuleSpec>> = {
   'desktop-win': {
     stack: 'desktop-win',
     severity: 'P1',
-    fullAuditors: ['desktop-companion-security', 'desktop-win-security', 'desktop-security'],
-    partialAuditors: ['supply-chain-hygiene'],
+    fullAuditors: ['desktop-companion-security'],
+    partialAuditors: ['dependencies'],
     catalogTokens: ['desktop-win', 'local-server-non-loopback-bind', 'local-server-missing-host-or-token-guard', 'windows-installer', 'code-signing'],
     recommendation: 'Add Windows packaging integrity, installer privilege, and updater signing checks.'
   },
   'github-actions': {
     stack: 'github-actions',
     severity: 'P1',
-    fullAuditors: ['github-actions-security', 'ci-actions-security'],
+    fullAuditors: ['github-actions-security'],
     partialAuditors: ['dependencies', 'false-green'],
     catalogTokens: ['github-actions', 'workflow-permissions', 'action-sha-pin'],
     recommendation: 'Add GitHub Actions SHA pinning, least-privilege permissions blocks, and script-injection checks.'
@@ -182,8 +182,8 @@ const STACK_COVERAGE_SPECS: Readonly<Record<string, StackRuleSpec>> = {
   terraform: {
     stack: 'terraform',
     severity: 'P1',
-    fullAuditors: ['iac-cloud-exposure', 'terraform-security', 'iac-security'],
-    partialAuditors: ['secrets', 'infra-config'],
+    fullAuditors: ['infra-config'],
+    partialAuditors: ['secrets'],
     catalogTokens: ['terraform', 'iac-public-ingress-or-bucket', 'iac-hardcoded-wildcard-iam', 'iac-'],
     recommendation: 'Add Terraform state encryption, open ingress CIDR, and IAM wildcard policy checks.'
   },
@@ -199,15 +199,15 @@ const STACK_COVERAGE_SPECS: Readonly<Record<string, StackRuleSpec>> = {
     stack: 'browser-extension',
     severity: 'P1',
     fullAuditors: ['browser-extension-security'],
-    partialAuditors: ['hygiene', 'postmessage-origin'],
+    partialAuditors: ['hygiene'],
     catalogTokens: ['browser-extension', 'mv3-overbroad-host-permissions', 'mv3-wildcard-externally-connectable', 'mv3-content-script-unsafe-dom', 'mv3-weak-extension-csp'],
     recommendation: 'Audit Chrome/WebExtension manifest permissions, externally_connectable wildcards, extension CSP, and content-script DOM sinks.'
   },
   kubernetes: {
     stack: 'kubernetes',
     severity: 'P1',
-    fullAuditors: ['iac-cloud-exposure', 'kubernetes-security', 'iac-security'],
-    partialAuditors: ['infra-config'],
+    fullAuditors: ['infra-config'],
+    partialAuditors: ['secrets'],
     catalogTokens: ['kubernetes', 'k8s-privileged-container', 'k8s-', 'pod-security'],
     recommendation: 'Add Kubernetes securityContext, runAsNonRoot, privilege escalation, and network policy checks.'
   },
@@ -246,7 +246,7 @@ const STACK_COVERAGE_SPECS: Readonly<Record<string, StackRuleSpec>> = {
   stripe: {
     stack: 'stripe',
     severity: 'P0',
-    fullAuditors: ['stripe-auth', 'billing-webhook-replay'],
+    fullAuditors: ['stripe-auth'],
     partialAuditors: ['payment-readiness'],
     catalogTokens: ['stripe-', 'webhook-'],
     recommendation: 'Maintain Stripe webhook signature, replay, and checkout integrity coverage.'
@@ -270,7 +270,7 @@ const STACK_COVERAGE_SPECS: Readonly<Record<string, StackRuleSpec>> = {
   graphql: {
     stack: 'graphql',
     severity: 'P1',
-    fullAuditors: ['graphql-trpc-security', 'api-framework-security'],
+    fullAuditors: ['api-framework-security'],
     partialAuditors: [],
     catalogTokens: ['graphql-'],
     recommendation: 'Maintain GraphQL introspection, depth, batching, and resolver auth checks.'
@@ -278,7 +278,7 @@ const STACK_COVERAGE_SPECS: Readonly<Record<string, StackRuleSpec>> = {
   trpc: {
     stack: 'trpc',
     severity: 'P1',
-    fullAuditors: ['graphql-trpc-security', 'api-framework-security'],
+    fullAuditors: ['api-framework-security'],
     partialAuditors: [],
     catalogTokens: ['trpc-'],
     recommendation: 'Maintain tRPC input validation, auth middleware, and ownership checks.'
@@ -310,8 +310,8 @@ const STACK_COVERAGE_SPECS: Readonly<Record<string, StackRuleSpec>> = {
   'cloudflare-access-zero-trust': {
     stack: 'cloudflare-access-zero-trust',
     severity: 'P0',
-    fullAuditors: ['live-bundle-api-probe', 'billing-webhook-replay'],
-    partialAuditors: ['oauth-session-security'],
+    fullAuditors: ['live-bundle-api-probe', 'stripe-auth'],
+    partialAuditors: ['auth-crypto'],
     catalogTokens: ['live-webhook-auth-redirect-trap', 'webhook-zero-trust-bypass-undocumented'],
     recommendation: 'Verify Cloudflare Access Bypass policies exist for machine webhook/callback/bridge endpoints and never return 302 login redirects to POST probes.'
   },
@@ -858,11 +858,12 @@ export function runStackRadar(input: RunStackRadarInput): StackRadarReport {
   const hasExplicitCatalog = input.ruleCatalog !== undefined;
 
   const auditorSet = new Set<string>(
-    hasExplicitAuditors
+    (hasExplicitAuditors
       ? input.auditorIds!
       : hasExplicitCatalog
         ? []
         : Object.keys(AUDITOR_PROPRIETARY_REGISTRY)
+    ).map((id) => resolveCanonicalAuditorId(id))
   );
 
   const catalogTokensAvailable: string[] = hasExplicitCatalog

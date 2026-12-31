@@ -435,11 +435,42 @@ function buildOfflineReportBeaconFallback(
   };
 }
 
+export const ARC_BEACON_SNAPSHOT_FILE = 'arc-beacon-snapshot.json';
+
+export function loadArcBeaconSnapshot(exchangeDir: string): ArcBeaconSummary | undefined {
+  const filePath = path.join(exchangeDir, ARC_BEACON_SNAPSHOT_FILE);
+  const parsed = readJsonSafe(filePath) as Partial<ArcBeaconSummary> | null;
+  if (!parsed || typeof parsed !== 'object') return undefined;
+  if (!Array.isArray(parsed.topCwes) || !Array.isArray(parsed.recentReleases)) return undefined;
+  return {
+    available: Boolean(parsed.available),
+    ...(typeof parsed.windowDays === 'number' ? { windowDays: parsed.windowDays } : {}),
+    ...(typeof parsed.fetchedAt === 'string' ? { fetchedAt: parsed.fetchedAt } : {}),
+    topCwes: parsed.topCwes,
+    recentReleases: parsed.recentReleases,
+    ...(typeof parsed.unavailableReason === 'string'
+      ? { unavailableReason: parsed.unavailableReason }
+      : {})
+  };
+}
+
+export function saveArcBeaconSnapshot(
+  exchangeDir: string,
+  summary: ArcBeaconSummary
+): string {
+  fs.mkdirSync(exchangeDir, { recursive: true });
+  const filePath = path.join(exchangeDir, ARC_BEACON_SNAPSHOT_FILE);
+  fs.writeFileSync(filePath, `${JSON.stringify(summary, null, 2)}\n`, 'utf8');
+  return filePath;
+}
+
 export function buildAutonomousLoopSummary(
   opts: BuildAutonomousLoopSummaryOptions = {}
 ): AutonomousLoopSummary {
   const now = opts.now ?? (() => new Date().toISOString());
   const repoRoot = opts.repoRoot ?? process.cwd();
+  const exchangeDir = opts.exchangeDir ?? path.join(repoRoot, 'audit-exchange');
+  const cachedBeacon = opts.beacon ? undefined : loadArcBeaconSnapshot(exchangeDir);
 
   return {
     generatedAt: now(),
@@ -449,6 +480,6 @@ export function buildAutonomousLoopSummary(
     fuzz: summarizeFuzz(opts.latestReport),
     patches: summarizePatches(repoRoot, opts.latestReport),
     evolutionSchedule: summarizeEvolutionSchedule(repoRoot),
-    beacon: opts.beacon ?? buildOfflineReportBeaconFallback(opts.latestReport, now)
+    beacon: opts.beacon ?? cachedBeacon ?? buildOfflineReportBeaconFallback(opts.latestReport, now)
   };
 }

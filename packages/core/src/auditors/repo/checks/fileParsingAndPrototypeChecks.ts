@@ -1,3 +1,4 @@
+import { parseSourceFile, walkAst } from '../../../analysis/astHelper.js';
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../../types.js';
 import { extractEnclosingScope, findLineNumber, getStrippedCode } from '../lexingHelpers.js';
 import { getProductionFiles } from '../../../runner/posixPathUtils.js';
@@ -32,9 +33,969 @@ const PY_UNSAFE_XML_RE =
   /(?:from\s+xml\.(?:etree\.ElementTree|dom\.minidom|sax)|import\s+xml\.(?:etree\.ElementTree|dom\.minidom|sax))/;
 const PY_DEFUSED_XML_RE = /\bdefusedxml\b/;
 
-// 4. ReDoS catastrophic nested quantifier (CWE-1333)
-const REDOS_PATTERN_RE =
-  /\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)\s*[+*]|\(\.\*\+\)|\(\.\+\*\)|\(\.\*[^)]{1,12}\)\s*\{\s*[2-9]\d*,?\s*\}/;
+// 4. ReDoS linear-time balanced-group quantifier & overlapping alternation analyzer (CWE-1333)
+const BIT_DIGIT = 1;
+const BIT_LOWER = 2;
+const BIT_UPPER = 4;
+const BIT_UNDER = 8;
+const BIT_HWS = 16;
+const BIT_NL = 32;
+const BIT_OTHER = 64;
+const BIT_WORD = BIT_DIGIT | BIT_LOWER | BIT_UPPER | BIT_UNDER;
+const BIT_WS = BIT_HWS | BIT_NL;
+const BIT_ALL = 127;
+const BIT_DOT = BIT_ALL & ~BIT_NL;
+
+interface CharSummary {
+  exact: Set<string> | null;
+  mask: number;
+  extraExactChars?: Set<string>;
+  excludedChars?: Set<string>;
+}
+
+function charToMaskBit(ch: string): number {
+  const code = ch.charCodeAt(0);
+  if (code >= 48 && code <= 57) return BIT_DIGIT;
+  if (code >= 97 && code <= 122) return BIT_LOWER;
+  if (code >= 65 && code <= 90) return BIT_UPPER;
+  if (code === 95) return BIT_UNDER;
+  if (code === 10 || code === 13) return BIT_NL;
+  if (code === 32 || code === 9 || code === 12 || code === 11) return BIT_HWS;
+  return BIT_OTHER;
+}
+
+function exactCharSummary(ch: string): CharSummary {
+  return { exact: new Set([ch]), mask: 0 };
+}
+
+function broadCharSummary(mask: number): CharSummary {
+  return { exact: null, mask };
+}
+
+function summaryToMask(s: CharSummary): number {
+  if (!s.exact) return s.mask;
+  let mask = 0;
+  for (const ch of s.exact) mask |= charToMaskBit(ch);
+  return mask;
+}
+
+function summariesOverlap(a: CharSummary, b: CharSummary): boolean {
+  if (a.exact && b.exact) {
+    for (const ch of a.exact) {
+      if (b.exact.has(ch)) return true;
+    }
+    return false;
+  }
+  if (a.exact && !b.exact) {
+    for (const ch of a.exact) {
+      if (b.excludedChars?.has(ch)) continue;
+      if (b.extraExactChars?.has(ch)) return true;
+      if ((charToMaskBit(ch) & b.mask) !== 0) return true;
+    }
+    return false;
+  }
+  if (!a.exact && b.exact) {
+    for (const ch of b.exact) {
+      if (a.excludedChars?.has(ch)) continue;
+      if (a.extraExactChars?.has(ch)) return true;
+      if ((charToMaskBit(ch) & a.mask) !== 0) return true;
+    }
+    return false;
+  }
+  if ((a.mask & b.mask) !== 0) return true;
+  if (a.extraExactChars && b.extraExactChars) {
+    for (const ch of a.extraExactChars) {
+      if (b.extraExactChars.has(ch)) return true;
+    }
+  }
+  if (a.extraExactChars) {
+    for (const ch of a.extraExactChars) {
+      if (!b.excludedChars?.has(ch) && (charToMaskBit(ch) & b.mask) !== 0) return true;
+    }
+  }
+  if (b.extraExactChars) {
+    for (const ch of b.extraExactChars) {
+      if (!a.excludedChars?.has(ch) && (charToMaskBit(ch) & a.mask) !== 0) return true;
+    }
+  }
+  return false;
+}
+
+function mergeSummaries(a: CharSummary | null, b: CharSummary | null): CharSummary | null {
+  if (!a) return b;
+  if (!b) return a;
+  if (a.exact && b.exact && a.exact.size + b.exact.size <= 16) {
+    return { exact: new Set([...a.exact, ...b.exact]), mask: 0 };
+  }
+  let mask = 0;
+  const extra = new Set<string>();
+  for (const s of [a, b]) {
+    if (s.exact) {
+      for (const ch of s.exact) {
+        const bit = charToMaskBit(ch);
+        if (bit === BIT_OTHER) extra.add(ch);
+        else mask |= bit;
+      }
+    } else {
+      mask |= s.mask;
+      if (s.extraExactChars) {
+        for (const ch of s.extraExactChars) extra.add(ch);
+      }
+    }
+  }
+  return {
+    exact: null,
+    mask,
+    ...(extra.size > 0 && !(mask & BIT_OTHER) ? { extraExactChars: extra } : {})
+  };
+}
+
+function parseTrailingQuantifier(
+  pattern: string,
+  pos: number
+): { unbounded: boolean; hasQuant: boolean; nextPos: number } {
+  if (pos >= pattern.length) return { unbounded: false, hasQuant: false, nextPos: pos };
+  const ch = pattern[pos]!;
+  if (ch === '*' || ch === '+') {
+    let next = pos + 1;
+    if (next < pattern.length && pattern[next] === '?') next++;
+    return { unbounded: true, hasQuant: true, nextPos: next };
+  }
+  if (ch === '?') {
+    let next = pos + 1;
+    if (next < pattern.length && pattern[next] === '?') next++;
+    return { unbounded: false, hasQuant: true, nextPos: next };
+  }
+  if (ch === '{') {
+    let j = pos + 1;
+    const minStart = j;
+    while (j < pattern.length && pattern.charCodeAt(j) >= 48 && pattern.charCodeAt(j) <= 57) j++;
+    if (j > minStart && j < pattern.length) {
+      if (pattern[j] === '}') {
+        let next = j + 1;
+        if (next < pattern.length && pattern[next] === '?') next++;
+        return { unbounded: false, hasQuant: true, nextPos: next };
+      }
+      if (pattern[j] === ',') {
+        j++;
+        const maxStart = j;
+        while (j < pattern.length && pattern.charCodeAt(j) >= 48 && pattern.charCodeAt(j) <= 57) j++;
+        if (j < pattern.length && pattern[j] === '}') {
+          const isUnbounded = j === maxStart;
+          let next = j + 1;
+          if (next < pattern.length && pattern[next] === '?') next++;
+          return { unbounded: isUnbounded, hasQuant: true, nextPos: next };
+        }
+      }
+    }
+  }
+  return { unbounded: false, hasQuant: false, nextPos: pos };
+}
+
+function parseEscapeAtom(pattern: string, pos: number): { summary: CharSummary | null; nextPos: number } {
+  if (pos + 1 >= pattern.length) return { summary: null, nextPos: pattern.length };
+  const esc = pattern[pos + 1]!;
+  switch (esc) {
+    case 'b':
+    case 'B':
+      return { summary: null, nextPos: pos + 2 };
+    case 'd':
+      return { summary: broadCharSummary(BIT_DIGIT), nextPos: pos + 2 };
+    case 'D':
+      return { summary: broadCharSummary(BIT_ALL & ~BIT_DIGIT), nextPos: pos + 2 };
+    case 'w':
+      return { summary: broadCharSummary(BIT_WORD), nextPos: pos + 2 };
+    case 'W':
+      return { summary: broadCharSummary(BIT_ALL & ~BIT_WORD), nextPos: pos + 2 };
+    case 's':
+      return { summary: broadCharSummary(BIT_WS), nextPos: pos + 2 };
+    case 'S':
+      return { summary: broadCharSummary(BIT_ALL & ~BIT_WS), nextPos: pos + 2 };
+    case 'n':
+      return { summary: exactCharSummary('\n'), nextPos: pos + 2 };
+    case 'r':
+      return { summary: exactCharSummary('\r'), nextPos: pos + 2 };
+    case 't':
+      return { summary: exactCharSummary('\t'), nextPos: pos + 2 };
+    case 'f':
+      return { summary: exactCharSummary('\f'), nextPos: pos + 2 };
+    case 'v':
+      return { summary: exactCharSummary('\v'), nextPos: pos + 2 };
+    case 'p':
+    case 'P': {
+      if (pattern[pos + 2] === '{') {
+        const close = pattern.indexOf('}', pos + 3);
+        if (close !== -1) {
+          if (esc === 'p') {
+            const prop = pattern.slice(pos + 3, close).trim();
+            if (/^(?:White_Space|Space|Z|Zs|Zl|Zp|Separator|Space_Separator)$/i.test(prop)) {
+              return { summary: broadCharSummary(BIT_WS), nextPos: close + 1 };
+            }
+            if (/^(?:N|Nd|Number|Decimal_Number)$/i.test(prop)) {
+              return { summary: broadCharSummary(BIT_DIGIT | BIT_OTHER), nextPos: close + 1 };
+            }
+            if (/^(?:L|Lu|Ll|Lt|Lm|Lo|Letter|Alphabetic|ID_Start|ID_Continue|Script=.+)$/i.test(prop)) {
+              return { summary: broadCharSummary(BIT_LOWER | BIT_UPPER | BIT_OTHER), nextPos: close + 1 };
+            }
+            if (/^(?:Emoji_Presentation|Extended_Pictographic)$/i.test(prop)) {
+              return {
+                summary: {
+                  exact: null,
+                  mask: BIT_OTHER,
+                  excludedChars: new Set(['\uFE0E', '\uFE0F', '\u200D'])
+                },
+                nextPos: close + 1
+              };
+            }
+            if (
+              /^(?:Emoji|Symbol|S|So|Sm|Sc|Sk|Punctuation|P|Pc|Pd|Ps|Pe|Pi|Pf|Po)$/i.test(
+                prop
+              )
+            ) {
+              return { summary: broadCharSummary(BIT_OTHER), nextPos: close + 1 };
+            }
+          }
+          return { summary: broadCharSummary(BIT_ALL), nextPos: close + 1 };
+        }
+      }
+      return { summary: exactCharSummary(esc), nextPos: pos + 2 };
+    }
+    case 'u': {
+      if (pattern[pos + 2] === '{') {
+        const close = pattern.indexOf('}', pos + 3);
+        if (close !== -1) {
+          return { summary: broadCharSummary(BIT_OTHER), nextPos: close + 1 };
+        }
+      }
+      if (pos + 6 <= pattern.length) {
+        const hex = pattern.slice(pos + 2, pos + 6);
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          return { summary: exactCharSummary(String.fromCharCode(parseInt(hex, 16))), nextPos: pos + 6 };
+        }
+      }
+      return { summary: exactCharSummary('u'), nextPos: pos + 2 };
+    }
+    case 'x': {
+      if (pos + 4 <= pattern.length) {
+        const hex = pattern.slice(pos + 2, pos + 4);
+        if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+          return { summary: exactCharSummary(String.fromCharCode(parseInt(hex, 16))), nextPos: pos + 4 };
+        }
+      }
+      return { summary: exactCharSummary('x'), nextPos: pos + 2 };
+    }
+    default:
+      return { summary: exactCharSummary(esc), nextPos: pos + 2 };
+  }
+}
+
+function parseCharClass(pattern: string, pos: number): { summary: CharSummary; nextPos: number } {
+  let i = pos + 1;
+  let negated = false;
+  if (i < pattern.length && pattern[i] === '^') {
+    negated = true;
+    i++;
+  }
+  const exactChars = new Set<string>();
+  const extraOtherChars = new Set<string>();
+  let mask = 0;
+  let isBroad = false;
+  let firstInClass = true;
+
+  while (i < pattern.length) {
+    const ch = pattern[i]!;
+    if (ch === ']' && !firstInClass) {
+      i++;
+      break;
+    }
+    firstInClass = false;
+    if (ch === '\\' && i + 1 < pattern.length) {
+      const esc = parseEscapeAtom(pattern, i);
+      if (esc.summary) {
+        if (esc.summary.exact) {
+          for (const c of esc.summary.exact) {
+            exactChars.add(c);
+            const bit = charToMaskBit(c);
+            if (bit === BIT_OTHER) extraOtherChars.add(c);
+            else mask |= bit;
+          }
+        } else {
+          isBroad = true;
+          mask |= esc.summary.mask;
+        }
+      }
+      i = esc.nextPos;
+      continue;
+    }
+    // Check character range like a-z, A-Z, 0-9
+    if (i + 2 < pattern.length && pattern[i + 1] === '-' && pattern[i + 2] !== ']') {
+      const startCh = ch;
+      const endCh = pattern[i + 2]!;
+      const startCode = startCh.charCodeAt(0);
+      const endCode = endCh.charCodeAt(0);
+      if (startCode <= endCode) {
+        if (endCode - startCode <= 4 && !negated) {
+          for (let c = startCode; c <= endCode; c++) {
+            const s = String.fromCharCode(c);
+            exactChars.add(s);
+            const bit = charToMaskBit(s);
+            if (bit === BIT_OTHER) extraOtherChars.add(s);
+            else mask |= bit;
+          }
+        } else {
+          isBroad = true;
+          if (startCode <= 57 && endCode >= 48) mask |= BIT_DIGIT;
+          if (startCode <= 122 && endCode >= 97) mask |= BIT_LOWER;
+          if (startCode <= 90 && endCode >= 65) mask |= BIT_UPPER;
+          if (startCode <= 95 && endCode >= 95) mask |= BIT_UNDER;
+          if (startCode < 48 || endCode > 122 || (startCode <= 64 && endCode >= 58)) mask |= BIT_OTHER;
+        }
+      }
+      i += 3;
+      continue;
+    }
+    exactChars.add(ch);
+    const bit = charToMaskBit(ch);
+    if (bit === BIT_OTHER) extraOtherChars.add(ch);
+    else mask |= bit;
+    i++;
+  }
+
+  if (negated) {
+    // Negated class [^...] matches broadly; preserve explicitly excluded exact chars so
+    // escaped-string patterns like (?:[^"\\]|\\.)* or (?:\\.|[^\\)])* are provably disjoint.
+    let negMask = BIT_ALL;
+    if (exactChars.size === 1) {
+      const only = [...exactChars][0]!;
+      if (only === '\n' || only === '\r') negMask = BIT_DOT;
+    } else if (isBroad && mask !== 0 && mask !== BIT_ALL) {
+      negMask = BIT_ALL & ~mask;
+      if (negMask === 0) negMask = BIT_ALL;
+    }
+    return {
+      summary: {
+        exact: null,
+        mask: negMask,
+        ...(exactChars.size > 0 ? { excludedChars: exactChars } : {})
+      },
+      nextPos: i
+    };
+  }
+  if (!isBroad && exactChars.size > 0 && exactChars.size <= 12) {
+    return { summary: { exact: exactChars, mask: 0 }, nextPos: i };
+  }
+  return {
+    summary: {
+      exact: null,
+      mask: mask || (extraOtherChars.size > 0 ? 0 : BIT_OTHER),
+      ...(extraOtherChars.size > 0 && !(mask & BIT_OTHER) ? { extraExactChars: extraOtherChars } : {})
+    },
+    nextPos: i
+  };
+}
+
+interface RecordedAtom {
+  summary: CharSummary;
+  unbounded: boolean;
+  optional: boolean;
+  flexible: boolean;
+  canBeEmpty?: boolean;
+  hasFlexibleQuantifier?: boolean;
+  ambiguousInner?: boolean;
+}
+
+interface AltState {
+  hasUnbounded: boolean;
+  unboundedCount: number;
+  unboundedAtomSummary: CharSummary | null;
+  mandatoryAtoms: CharSummary[];
+  firstAtom: CharSummary | null;
+  atoms: RecordedAtom[];
+  overflowedAtoms: boolean;
+}
+
+interface GroupFrame {
+  isLookaround: boolean;
+  alternatives: AltState[];
+}
+
+function makeEmptyAlt(): AltState {
+  return {
+    hasUnbounded: false,
+    unboundedCount: 0,
+    unboundedAtomSummary: null,
+    mandatoryAtoms: [],
+    firstAtom: null,
+    atoms: [],
+    overflowedAtoms: false
+  };
+}
+
+function recordAltAtom(
+  alt: AltState,
+  summary: CharSummary,
+  q: { unbounded: boolean; hasQuant: boolean; isOptional: boolean }
+): void {
+  if (!alt.firstAtom) alt.firstAtom = summary;
+  if (alt.atoms.length < 32) {
+    alt.atoms.push({
+      summary,
+      unbounded: q.unbounded,
+      optional: q.isOptional,
+      flexible: q.hasQuant,
+      canBeEmpty: q.isOptional,
+      hasFlexibleQuantifier: q.hasQuant
+    });
+  } else {
+    alt.overflowedAtoms = true;
+  }
+  if (q.unbounded) {
+    alt.hasUnbounded = true;
+    alt.unboundedCount++;
+    alt.unboundedAtomSummary = mergeSummaries(alt.unboundedAtomSummary, summary);
+  } else if (!q.isOptional) {
+    if (alt.mandatoryAtoms.length < 16) {
+      alt.mandatoryAtoms.push(summary);
+    }
+  }
+}
+
+function alternativesOverlap(a: AltState, b: AltState): boolean {
+  if (a.atoms.length === 0 || b.atoms.length === 0) return false;
+  const minLen = Math.min(a.atoms.length, b.atoms.length);
+  for (let k = 0; k < minLen; k++) {
+    const atomA = a.atoms[k]!;
+    const atomB = b.atoms[k]!;
+    if (!summariesOverlap(atomA.summary, atomB.summary)) {
+      if (!atomA.optional && !atomB.optional) {
+        return false;
+      }
+      return true;
+    }
+    if (atomA.flexible || atomB.flexible) {
+      return true;
+    }
+  }
+  return true;
+}
+
+function altCanBeEmpty(alt: AltState): boolean {
+  return alt.atoms.length === 0 || alt.atoms.every((a) => a.optional || a.canBeEmpty === true);
+}
+
+function passesCyclicDisjointBarrier(atoms: RecordedAtom[]): boolean {
+  const n = atoms.length;
+  if (n < 2) return false;
+  for (let idx = 0; idx < n; idx++) {
+    const atom = atoms[idx]!;
+    if (!(atom.unbounded || atom.optional || atom.flexible || atom.hasFlexibleQuantifier)) {
+      continue;
+    }
+    let reachedBarrier = false;
+    for (let step = 1; step < n; step++) {
+      const next = atoms[(idx + step) % n]!;
+      if (summariesOverlap(atom.summary, next.summary)) {
+        return false;
+      }
+      const nextIsNonEmpty = !next.optional && next.canBeEmpty !== true;
+      const nextIsBarrier = nextIsNonEmpty && (!next.hasFlexibleQuantifier || next.unbounded);
+      if (nextIsBarrier) {
+        reachedBarrier = true;
+        break;
+      }
+    }
+    if (!reachedBarrier) return false;
+  }
+  return true;
+}
+
+function isNegatedVsDelimitedSafePair(a: AltState, b: AltState): boolean {
+  const check = (neg: AltState, delim: AltState): boolean => {
+    if (neg.atoms.length !== 1 || delim.overflowedAtoms || delim.atoms.length < 2) return false;
+    const negAtom = neg.atoms[0]!;
+    if (negAtom.unbounded || negAtom.optional || negAtom.canBeEmpty === true) return false;
+    const excluded = negAtom.summary.excludedChars;
+    if (!excluded || excluded.size === 0) return false;
+    if (delim.atoms.some((at) => at.ambiguousInner)) return false;
+
+    const first = delim.atoms[0]!;
+    const last = delim.atoms[delim.atoms.length - 1]!;
+    const isFixedMandatory = (at: RecordedAtom): boolean =>
+      !at.unbounded &&
+      !at.optional &&
+      !at.flexible &&
+      at.canBeEmpty !== true &&
+      !at.hasFlexibleQuantifier;
+    if (!isFixedMandatory(first) || !isFixedMandatory(last)) return false;
+    if (!last.summary.exact || last.summary.exact.size === 0) return false;
+    for (const ch of last.summary.exact) {
+      if (!excluded.has(ch)) return false;
+    }
+    for (let i = 0; i < delim.atoms.length - 1; i++) {
+      if (summariesOverlap(delim.atoms[i]!.summary, last.summary)) return false;
+    }
+    for (let i = 1; i < delim.atoms.length; i++) {
+      if (summariesOverlap(delim.atoms[i]!.summary, first.summary)) return false;
+    }
+    if (delim.hasUnbounded && !isDisjointDelimitedSafeAlt(delim)) {
+      return false;
+    }
+    return true;
+  };
+  return check(a, b) || check(b, a);
+}
+
+function isDisjointDelimitedSafeAlt(alt: AltState): boolean {
+  if (!alt.unboundedAtomSummary || alt.mandatoryAtoms.length === 0) {
+    return false;
+  }
+  if (alt.atoms.some((a) => a.ambiguousInner)) {
+    return false;
+  }
+  // 1) Safe single-quantifier separator pattern (e.g. (?:\.[A-Z0-9-]+)*, (?:\s+●)*):
+  if (alt.unboundedCount === 1) {
+    if (!alt.mandatoryAtoms.some((delim) => !summariesOverlap(delim, alt.unboundedAtomSummary!))) {
+      return false;
+    }
+    if (alt.overflowedAtoms) return true;
+    return passesCyclicDisjointBarrier(alt.atoms);
+  }
+  // 2) Safe anchored multi-quantifier delimited tuple:
+  if (!alt.overflowedAtoms && alt.unboundedCount >= 2 && alt.atoms.length >= 4) {
+    const first = alt.atoms[0]!;
+    const last = alt.atoms[alt.atoms.length - 1]!;
+    const isFixedAnchor = (at: RecordedAtom): boolean =>
+      !at.unbounded &&
+      !at.optional &&
+      at.canBeEmpty !== true &&
+      !at.hasFlexibleQuantifier;
+
+    // 2a) Both ends mandatory non-quantified anchors (e.g. (?:,\s*[A-Z]\(\d+,\s*\d+\))*):
+    if (isFixedAnchor(first) && isFixedAnchor(last)) {
+      const unboundedDisjointFromEnds = alt.atoms.every(
+        (atom) =>
+          !atom.unbounded ||
+          (!summariesOverlap(atom.summary, first.summary) &&
+            !summariesOverlap(atom.summary, last.summary))
+      );
+      if (unboundedDisjointFromEnds) {
+        let strictNextOk = true;
+        for (let idx = 0; idx < alt.atoms.length; idx++) {
+          const atom = alt.atoms[idx]!;
+          if (!atom.unbounded) continue;
+          let reachedMandatory = false;
+          for (let k = idx + 1; k < alt.atoms.length; k++) {
+            const next = alt.atoms[k]!;
+            if (summariesOverlap(atom.summary, next.summary)) {
+              strictNextOk = false;
+              break;
+            }
+            if (!next.optional && next.canBeEmpty !== true) {
+              reachedMandatory = true;
+              break;
+            }
+          }
+          if (!strictNextOk || !reachedMandatory) {
+            strictNextOk = false;
+            break;
+          }
+        }
+        if (strictNextOk) return true;
+      }
+    }
+
+    // 2b) Unique leading start anchor with optional trailing delimiter (e.g. (?:\(\d+,\s*\d+\)(?:,\s*)?)+):
+    if (isFixedAnchor(first)) {
+      let startAnchorUnique = true;
+      for (let idx = 1; idx < alt.atoms.length; idx++) {
+        if (summariesOverlap(alt.atoms[idx]!.summary, first.summary)) {
+          startAnchorUnique = false;
+          break;
+        }
+      }
+      if (startAnchorUnique) {
+        let ok = true;
+        for (let idx = 0; idx < alt.atoms.length; idx++) {
+          const atom = alt.atoms[idx]!;
+          if (!atom.unbounded) continue;
+          if (summariesOverlap(atom.summary, first.summary)) {
+            ok = false;
+            break;
+          }
+          for (let k = idx + 1; k < alt.atoms.length; k++) {
+            const next = alt.atoms[k]!;
+            if (summariesOverlap(atom.summary, next.summary)) {
+              ok = false;
+              break;
+            }
+            if (!next.optional && next.canBeEmpty !== true) break;
+          }
+          if (!ok) break;
+        }
+        if (ok) return true;
+      }
+    }
+
+    // 2c) Paired-delimiter token with optional disjoint trailing separator (e.g. ("([^"]*)"(?:,\s*)?)*):
+    if (isFixedAnchor(first) && !first.flexible && first.summary.exact?.size === 1) {
+      const openChar = [...first.summary.exact][0]!;
+      let closeIdx = -1;
+      for (let idx = 2; idx < alt.atoms.length; idx++) {
+        const cand = alt.atoms[idx]!;
+        if (
+          isFixedAnchor(cand) &&
+          !cand.flexible &&
+          cand.summary.exact?.size === 1 &&
+          cand.summary.exact.has(openChar)
+        ) {
+          closeIdx = idx;
+          break;
+        }
+      }
+      if (closeIdx >= 2) {
+        let innerOk = true;
+        let innerUnboundedCount = 0;
+        let lastInnerUnboundedIdx = -1;
+        for (let idx = 1; idx < closeIdx; idx++) {
+          const innerAtom = alt.atoms[idx]!;
+          if (summariesOverlap(innerAtom.summary, first.summary)) {
+            innerOk = false;
+            break;
+          }
+          if (innerAtom.unbounded) {
+            innerUnboundedCount++;
+            if (innerUnboundedCount > 1 && lastInnerUnboundedIdx >= 0) {
+              let hasDisjointSep = false;
+              for (let s = lastInnerUnboundedIdx + 1; s < idx; s++) {
+                const sep = alt.atoms[s]!;
+                if (
+                  !sep.optional &&
+                  sep.canBeEmpty !== true &&
+                  !summariesOverlap(sep.summary, innerAtom.summary) &&
+                  !summariesOverlap(sep.summary, alt.atoms[lastInnerUnboundedIdx]!.summary)
+                ) {
+                  hasDisjointSep = true;
+                  break;
+                }
+              }
+              if (!hasDisjointSep) {
+                innerOk = false;
+                break;
+              }
+            }
+            lastInnerUnboundedIdx = idx;
+          }
+        }
+        let trailingOk = innerOk;
+        for (let idx = closeIdx + 1; idx < alt.atoms.length && trailingOk; idx++) {
+          const trailAtom = alt.atoms[idx]!;
+          if (summariesOverlap(trailAtom.summary, first.summary)) {
+            trailingOk = false;
+            break;
+          }
+          if (idx > closeIdx + 1) {
+            const prevTrail = alt.atoms[idx - 1]!;
+            if (
+              prevTrail.unbounded &&
+              trailAtom.unbounded &&
+              summariesOverlap(prevTrail.summary, trailAtom.summary)
+            ) {
+              trailingOk = false;
+              break;
+            }
+          }
+        }
+        if (trailingOk) return true;
+      }
+    }
+
+    // 2d) Safe delimited tuple with at least one non-unbounded end anchor and mandatory separator
+    // (excludes first.unbounded && last.unbounded such as /(?:[a-z0-9]+\s*,\s*)+$/):
+    const hasNonUnboundedEnd = !first.unbounded || isFixedAnchor(last);
+    const hasMandatorySep = alt.atoms.some(isFixedAnchor);
+    if (hasNonUnboundedEnd && hasMandatorySep && passesCyclicDisjointBarrier(alt.atoms)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasCatastrophicBacktracking(pattern: string): boolean {
+  if (!pattern || pattern.length < 4 || pattern.length > 8000) return false;
+
+  const stack: GroupFrame[] = [
+    { isLookaround: false, alternatives: [makeEmptyAlt()] }
+  ];
+  let i = 0;
+
+  while (i < pattern.length) {
+    const ch = pattern[i]!;
+    const frame = stack[stack.length - 1]!;
+    const curAlt = frame.alternatives[frame.alternatives.length - 1]!;
+
+    if (ch === '\\') {
+      const esc = parseEscapeAtom(pattern, i);
+      const q = parseTrailingQuantifier(pattern, esc.nextPos);
+      const isOptional = pattern[esc.nextPos] === '?' || pattern[esc.nextPos] === '*' || pattern.startsWith('{0,', esc.nextPos);
+      if (esc.summary) {
+        recordAltAtom(curAlt, esc.summary, { ...q, isOptional });
+      }
+      i = q.nextPos;
+      continue;
+    }
+
+    if (ch === '[') {
+      const cls = parseCharClass(pattern, i);
+      const q = parseTrailingQuantifier(pattern, cls.nextPos);
+      const isOptional = pattern[cls.nextPos] === '?' || pattern[cls.nextPos] === '*' || pattern.startsWith('{0,', cls.nextPos);
+      recordAltAtom(curAlt, cls.summary, { ...q, isOptional });
+      i = q.nextPos;
+      continue;
+    }
+
+    if (ch === '(') {
+      let isLookaround = false;
+      let nextIdx = i + 1;
+      if (nextIdx < pattern.length && pattern[nextIdx] === '?') {
+        const c2 = pattern[nextIdx + 1];
+        if (c2 === ':') {
+          nextIdx += 2;
+        } else if (c2 === '=' || c2 === '!') {
+          isLookaround = true;
+          nextIdx += 2;
+        } else if (c2 === '<') {
+          const c3 = pattern[nextIdx + 2];
+          if (c3 === '=' || c3 === '!') {
+            isLookaround = true;
+            nextIdx += 3;
+          } else {
+            const closeName = pattern.indexOf('>', nextIdx + 2);
+            nextIdx = closeName !== -1 ? closeName + 1 : nextIdx + 2;
+          }
+        } else {
+          // Inline modifier group like (?i:...)
+          const colon = pattern.indexOf(':', nextIdx + 1);
+          if (colon !== -1 && colon - nextIdx <= 8) nextIdx = colon + 1;
+        }
+      }
+      stack.push({
+        isLookaround,
+        alternatives: [makeEmptyAlt()]
+      });
+      i = nextIdx;
+      continue;
+    }
+
+    if (ch === '|') {
+      frame.alternatives.push(makeEmptyAlt());
+      i++;
+      continue;
+    }
+
+    if (ch === ')') {
+      if (stack.length <= 1) {
+        i++;
+        continue;
+      }
+      const closed = stack.pop()!;
+      const q = parseTrailingQuantifier(pattern, i + 1);
+      const isOptional = pattern[i + 1] === '?' || pattern[i + 1] === '*' || pattern.startsWith('{0,', i + 1);
+      const innerHasUnbounded = closed.alternatives.some((a) => a.hasUnbounded);
+
+      if (!closed.isLookaround && q.unbounded) {
+        // 1) Nested unbounded quantifier: (a+)+, ((a+))+, ([a-z]{1,})+, (\w+){2,}, (?:[a-z0-9]+\s*,\s*)+
+        // Exclude provably linear single-quantifier separator patterns like (?:\.[A-Z0-9-]+)* or (?:\s+●)*.
+        const hasAmbiguousInnerUnbounded = closed.alternatives.some(
+          (a) => a.hasUnbounded && !isDisjointDelimitedSafeAlt(a)
+        );
+        if (hasAmbiguousInnerUnbounded) return true;
+
+        // 2) Repeated overlapping alternations: (a|aa)+, (\w|\d)+ (ignoring diverging multi-char literals like (?:POST|PUT)+)
+        const alts = closed.alternatives;
+        if (alts.length >= 2 && alts.length <= 32) {
+          for (let aIdx = 0; aIdx < alts.length; aIdx++) {
+            for (let bIdx = aIdx + 1; bIdx < alts.length; bIdx++) {
+              if (
+                alternativesOverlap(alts[aIdx]!, alts[bIdx]!) &&
+                !isNegatedVsDelimitedSafePair(alts[aIdx]!, alts[bIdx]!)
+              ) {
+                return true;
+              }
+            }
+          }
+        }
+      }
+
+      const parentFrame = stack[stack.length - 1]!;
+      const parentAlt = parentFrame.alternatives[parentFrame.alternatives.length - 1]!;
+      if (!closed.isLookaround) {
+        const singleAlt =
+          closed.alternatives.length === 1 && !q.hasQuant ? closed.alternatives[0]! : null;
+        if (
+          singleAlt &&
+          !singleAlt.overflowedAtoms &&
+          parentAlt.atoms.length + singleAlt.atoms.length <= 32
+        ) {
+          for (const childAtom of singleAlt.atoms) {
+            parentAlt.atoms.push(childAtom);
+          }
+          for (const mand of singleAlt.mandatoryAtoms) {
+            if (parentAlt.mandatoryAtoms.length < 16) {
+              parentAlt.mandatoryAtoms.push(mand);
+            }
+          }
+          if (singleAlt.hasUnbounded) {
+            parentAlt.hasUnbounded = true;
+            parentAlt.unboundedCount += singleAlt.unboundedCount;
+            parentAlt.unboundedAtomSummary = mergeSummaries(
+              parentAlt.unboundedAtomSummary,
+              singleAlt.unboundedAtomSummary
+            );
+          }
+          if (!parentAlt.firstAtom && singleAlt.firstAtom) {
+            parentAlt.firstAtom = singleAlt.firstAtom;
+          }
+          i = q.nextPos;
+          continue;
+        }
+
+        let mergedFirst: CharSummary | null = null;
+        let mergedAll: CharSummary | null = null;
+        let mergedUnbounded: CharSummary | null = null;
+        let maxInnerUnboundedCount = 0;
+        let childAltsSafe = true;
+        let childCanBeEmpty = false;
+        let childHasFlexibleQuant = false;
+        for (const alt of closed.alternatives) {
+          mergedFirst = mergeSummaries(mergedFirst, alt.firstAtom);
+          mergedUnbounded = mergeSummaries(mergedUnbounded, alt.unboundedAtomSummary);
+          if (altCanBeEmpty(alt)) childCanBeEmpty = true;
+          for (const a of alt.atoms) {
+            mergedAll = mergeSummaries(mergedAll, a.summary);
+            if (a.flexible || a.optional || a.hasFlexibleQuantifier) {
+              childHasFlexibleQuant = true;
+            }
+          }
+          if (alt.hasUnbounded && !isDisjointDelimitedSafeAlt(alt)) {
+            childAltsSafe = false;
+          }
+          if (alt.unboundedCount > maxInnerUnboundedCount) {
+            maxInnerUnboundedCount = alt.unboundedCount;
+          }
+        }
+        const groupCanBeEmpty = isOptional || childCanBeEmpty;
+        const groupHasFlexibleQuantifier = q.hasQuant || childHasFlexibleQuant;
+        const collapsedSummary = mergedAll ?? mergedUnbounded ?? mergedFirst;
+        if (collapsedSummary) {
+          if (parentAlt.atoms.length < 32) {
+            parentAlt.atoms.push({
+              summary: q.unbounded ? (mergedFirst ?? collapsedSummary) : collapsedSummary,
+              unbounded: q.unbounded || innerHasUnbounded,
+              optional: groupCanBeEmpty,
+              canBeEmpty: groupCanBeEmpty,
+              hasFlexibleQuantifier: groupHasFlexibleQuantifier,
+              flexible: groupHasFlexibleQuantifier || closed.alternatives.length > 1,
+              ambiguousInner: q.unbounded || (innerHasUnbounded && !childAltsSafe)
+            });
+          } else {
+            parentAlt.overflowedAtoms = true;
+          }
+        }
+        if (q.unbounded || innerHasUnbounded) {
+          parentAlt.hasUnbounded = true;
+          parentAlt.unboundedCount += q.unbounded ? 1 : maxInnerUnboundedCount;
+          const groupAtomSummary = q.unbounded ? mergedFirst : mergedUnbounded;
+          if (groupAtomSummary) {
+            parentAlt.unboundedAtomSummary = mergeSummaries(
+              parentAlt.unboundedAtomSummary,
+              groupAtomSummary
+            );
+          }
+        } else if (!groupCanBeEmpty && mergedFirst) {
+          if (parentAlt.mandatoryAtoms.length < 16) {
+            parentAlt.mandatoryAtoms.push(mergedFirst);
+          }
+        }
+        if (!parentAlt.firstAtom && mergedFirst) {
+          parentAlt.firstAtom = mergedFirst;
+        }
+      }
+      i = q.nextPos;
+      continue;
+    }
+
+    if (ch === '^' || ch === '$') {
+      i++;
+      continue;
+    }
+
+    const atomSummary = ch === '.' ? broadCharSummary(BIT_DOT) : exactCharSummary(ch);
+    const q = parseTrailingQuantifier(pattern, i + 1);
+    const isOptional = pattern[i + 1] === '?' || pattern[i + 1] === '*' || pattern.startsWith('{0,', i + 1);
+    recordAltAtom(curAlt, atomSummary, { ...q, isOptional });
+    i = q.nextPos;
+  }
+
+  return false;
+}
+
+function detectCatastrophicRegexInFile(
+  raw: string,
+  normPath: string,
+  isPy: boolean
+): { line: number; pattern: string } | null {
+  if (!isPy) {
+    const parsed = parseSourceFile(normPath, raw);
+    if (parsed) {
+      const { ts, sourceFile } = parsed;
+      let hit: { line: number; pattern: string } | null = null;
+      walkAst(ts, sourceFile, (node) => {
+        if (hit) return 'stop';
+
+        if (ts.isRegularExpressionLiteral(node)) {
+          const text: string = node.text ?? node.getText(sourceFile);
+          const lastSlash = text.lastIndexOf('/');
+          if (text.startsWith('/') && lastSlash > 1) {
+            const pattern = text.slice(1, lastSlash);
+            if (hasCatastrophicBacktracking(pattern)) {
+              const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+              hit = { line, pattern };
+              return 'stop';
+            }
+          }
+        } else if (
+          (ts.isNewExpression(node) || ts.isCallExpression(node)) &&
+          ts.isIdentifier(node.expression) &&
+          node.expression.text === 'RegExp' &&
+          node.arguments &&
+          node.arguments.length >= 1
+        ) {
+          const arg0 = node.arguments[0];
+          if (ts.isStringLiteral(arg0) || ts.isNoSubstitutionTemplateLiteral(arg0)) {
+            const pattern: string = arg0.text;
+            if (hasCatastrophicBacktracking(pattern)) {
+              const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+              hit = { line, pattern };
+              return 'stop';
+            }
+          }
+        }
+      });
+      return hit;
+    }
+  }
+
+  // Fallback for Python or when TS AST is unavailable
+  const ctorRe = /\b(?:new\s+RegExp|re\.compile)\s*\(\s*r?(['"`])((?:\\.|(?!\1).)+)\1/g;
+  let rm: RegExpExecArray | null;
+  while ((rm = ctorRe.exec(raw)) !== null) {
+    const pattern = rm[2] ?? '';
+    if (hasCatastrophicBacktracking(pattern)) {
+      return { line: findLineNumber(raw, rm.index), pattern };
+    }
+  }
+  return null;
+}
 
 // 5. Blind comma stripping in numeric parsers
 const BLIND_COMMA_STRIP_RE =
@@ -295,28 +1256,26 @@ export const fileParsingAndPrototypeChecks: ProdWeldRepoAuditor = {
         });
       }
 
-      // 4. ReDoS nested quantifiers in new RegExp(...) or literals (skip pure comment/auditor regex strings)
-      const regExpCtorRe = /\bnew\s+RegExp\s*\(\s*(['"`])((?:\\.|(?!\1).)+)\1/g;
-      let rm: RegExpExecArray | null;
-      while ((rm = regExpCtorRe.exec(code)) !== null) {
-        const pattern = rm[2] ?? '';
-        if (REDOS_PATTERN_RE.test(pattern)) {
-          const line = findLineNumber(raw, rm.index);
-          findings.push({
-            id: `${BUG_REDOS}-${normPath}-${line}`,
-            auditorId: AUDITOR_ID,
-            bugClass: BUG_REDOS,
-            severity: 'P1',
-            title: `Catastrophic backtracking (ReDoS) regex in ${normPath}`,
-            detail:
-              'Nested quantifiers such as (a+)+ or ([a-z]+)* can cause exponential CPU stalls on crafted input strings (CWE-1333).',
-            evidence: pattern.slice(0, 100),
-            filePath: normPath,
-            line,
-            recommendation: 'Rewrite the pattern to remove nested quantifiers, use atomic/possessive alternatives, or enforce bounded input lengths.'
-          });
-          break;
-        }
+      // 4. ReDoS catastrophic backtracking in regex literals (TS AST) and new RegExp(...)
+      const redosHit =
+        code.includes('/') || code.includes('RegExp') || (isPy && code.includes('re.compile'))
+          ? detectCatastrophicRegexInFile(raw, normPath, isPy)
+          : null;
+      if (redosHit) {
+        findings.push({
+          id: `${BUG_REDOS}-${normPath}-${redosHit.line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: BUG_REDOS,
+          severity: 'P1',
+          title: `Catastrophic backtracking (ReDoS) regex in ${normPath}`,
+          detail:
+            'Nested unbounded quantifiers (e.g. ((a+))+, ([a-z]{1,})+, (\\w+){2,}) or repeated overlapping alternations (e.g. (a|aa)+, (\\w|\\d)+) can cause exponential CPU stalls on crafted inputs (CWE-1333).',
+          evidence: redosHit.pattern.slice(0, 100),
+          filePath: normPath,
+          line: redosHit.line,
+          recommendation:
+            'Rewrite the pattern to remove nested unbounded quantifiers or overlapping alternations, or enforce bounded input lengths.'
+        });
       }
 
       // 5. Blind comma stripping in JS/TS numeric parsers (call-scoped guard check; P1 reliability/data-parsing defect)

@@ -128,6 +128,7 @@ const FAMILY_TO_WELD_FAULT: Readonly<Record<string, WeldFaultKey>> = {
   'edge-cache-control': 'porosity',
   'service-worker-cache-boundary': 'porosity',
   'third-party-privacy': 'porosity',
+  'live-third-party-runtime-detection': 'porosity',
   'build-env-hygiene': 'porosity',
 
   // 2. Cold Lap — Auth & Access Gaps
@@ -213,6 +214,8 @@ const FAMILY_TO_WELD_FAULT: Readonly<Record<string, WeldFaultKey>> = {
   'mcp-transport-pinning': 'undercut',
   'server-error-hygiene': 'undercut',
   'edge-header-canary-coverage': 'undercut',
+  'live-canary-url-integrity': 'undercut',
+  'live-csp-policy-strength': 'undercut',
   'api-error-cache-control': 'undercut',
 
   // 6. Slag Inclusion — Supply Chain & CI Hygiene
@@ -231,7 +234,7 @@ const FAMILY_TO_WELD_FAULT: Readonly<Record<string, WeldFaultKey>> = {
   'cross-os-determinism': 'slag-inclusion',
   'auditor-regex-coverage': 'slag-inclusion',
   'ci-workflow-security': 'slag-inclusion',
-  'suppression-governance': 'slag-inclusion',
+  'supply-chain-ci-hardening': 'slag-inclusion',
 
   // 7. Stress Crack — Runtime & Resource Stability
   'console-warnings': 'stress-crack',
@@ -251,6 +254,7 @@ const FAMILY_TO_WELD_FAULT: Readonly<Record<string, WeldFaultKey>> = {
   'resource-exhaustion-timeout': 'stress-crack',
   'resource-handle-leak': 'stress-crack',
   'edge-binding-resilience': 'stress-crack',
+  'edge-cache-and-resilience': 'stress-crack',
   'database-migration-safety': 'stress-crack',
   'document-export-integrity': 'stress-crack',
   'routing-asset-integrity': 'stress-crack',
@@ -258,6 +262,7 @@ const FAMILY_TO_WELD_FAULT: Readonly<Record<string, WeldFaultKey>> = {
   'numeric-input-locale-integrity': 'stress-crack',
   'numeric-input-validation': 'stress-crack',
   'api-response-content-validation': 'stress-crack',
+  'live-canary-antibot-classification': 'stress-crack',
   'lazy-chunk-resilience': 'stress-crack',
   'rate-limit-dos-resilience': 'stress-crack',
   'orm-query-performance': 'stress-crack',
@@ -296,8 +301,7 @@ const FAMILY_TO_WELD_FAULT: Readonly<Record<string, WeldFaultKey>> = {
   'security-disclosure': 'scale-drift',
   'permissions-policy-deprecation': 'scale-drift',
   'web-platform-deprecation': 'scale-drift',
-  'pwa-manifest-integrity': 'scale-drift',
-  'ai-crawler-contradiction': 'scale-drift'
+  'pwa-manifest-integrity': 'scale-drift'
 };
 
 function inferWeldFaultByKeyword(token: string): WeldFaultKey {
@@ -317,13 +321,13 @@ function inferWeldFaultByKeyword(token: string): WeldFaultKey {
   if (/(?:cors|csp|hsts|header|tls|ssl|cert|host|rebind|origin|postmessage|websocket|iac|k8s|ingress|corp|spf|dmarc|tabnab)/.test(s)) {
     return 'undercut';
   }
-  if (/(?:dep|cve|lockfile|supply|ci|test|false-green|docker|container|hygiene|semgrep|sast|crlf|placeholder|pin)/.test(s)) {
+  if (/(?:dep|cve|lockfile|supply|ci|test|false-green|docker|container|hygiene|semgrep|sast|crlf|placeholder|pin|suppression)/.test(s)) {
     return 'slag-inclusion';
   }
   if (/(?:wcag|a11y|contrast|alt|caption|aria|focus|keyboard|tap|touch|mobile|responsive|overflow|scroll|button|modal|occlusion|canvas|motion|dom-or-svg|dead-or-cosmetic)/.test(s)) {
     return 'misalignment';
   }
-  if (/(?:seo|llms|sitemap|robots|security-txt|deprecat|legacy|manifest|og|meta)/.test(s)) {
+  if (/(?:seo|llms|sitemap|robots|crawler|security-txt|deprecat|legacy|manifest|og|meta)/.test(s)) {
     return 'scale-drift';
   }
   if (/(?:rate-limit|dos|redos|timeout|crash|console|exception|network|perf|vitals|memory|leak|migration|ddl|fuzz|payload|handle|spawn|route|404)/.test(s)) {

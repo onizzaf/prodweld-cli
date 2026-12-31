@@ -52,9 +52,10 @@ export const auditor: ProdWeldRepoAuditor = {
     for (const mf of manifestFiles) {
       const normPath = mf.relPath.replace(/\\/g, '/');
       checksEvaluated++;
+      const rawText = mf.readText();
       let manifest: Record<string, any>;
       try {
-        manifest = JSON.parse(mf.readText()) as Record<string, any>;
+        manifest = JSON.parse(rawText) as Record<string, any>;
       } catch {
         continue;
       }
@@ -66,6 +67,14 @@ export const auditor: ProdWeldRepoAuditor = {
       ].filter((v): v is string => typeof v === 'string');
       const badHost = hostList.find((h) => OVERBROAD_HOST_RE.test(h.trim()));
       if (badHost) {
+        const hostCandidates = [
+          rawText.indexOf(JSON.stringify(badHost)),
+          rawText.indexOf(badHost),
+          rawText.indexOf('"host_permissions"'),
+          rawText.indexOf('"permissions"')
+        ];
+        const hostIdx = hostCandidates.find((idx) => idx >= 0) ?? 0;
+        const hostLine = findLineNumber(rawText, hostIdx);
         findings.push({
           id: `${BUG_HOST_PERMS}-${normPath}`,
           auditorId: AUDITOR_ID,
@@ -76,6 +85,7 @@ export const auditor: ProdWeldRepoAuditor = {
             'Requesting <all_urls> or wildcard host access exposes every visited site to extension script compromise (CWE-250).',
           evidence: badHost,
           filePath: normPath,
+          line: hostLine,
           recommendation: 'Scope host_permissions strictly to the exact domains required (or use optional_host_permissions / activeTab).'
         });
       }
@@ -87,6 +97,10 @@ export const auditor: ProdWeldRepoAuditor = {
         const ids = Array.isArray(extConn.ids) ? extConn.ids : [];
         const badMatch = matches.find((m: unknown) => typeof m === 'string' && OVERBROAD_HOST_RE.test(m.trim()));
         if (badMatch || ids.includes('*')) {
+          const extIdx = Math.max(0, rawText.indexOf('"externally_connectable"'));
+          const extTarget = badMatch ? JSON.stringify(badMatch) : '"*"';
+          const extMatchIdx = rawText.indexOf(extTarget, extIdx);
+          const extLine = findLineNumber(rawText, extMatchIdx >= 0 ? extMatchIdx : extIdx);
           findings.push({
             id: `${BUG_EXT_CONN}-${normPath}`,
             auditorId: AUDITOR_ID,
@@ -97,6 +111,7 @@ export const auditor: ProdWeldRepoAuditor = {
               'Allowing any website or any extension ID to message your extension enables unauthorized privilege invocation (CWE-942).',
             evidence: badMatch ? `matches: ${String(badMatch)}` : 'ids: ["*"]',
             filePath: normPath,
+            line: extLine,
             recommendation: 'Restrict externally_connectable.matches to exact HTTPS origins you control and enumerate specific extension IDs.'
           });
         }
@@ -112,8 +127,18 @@ export const auditor: ProdWeldRepoAuditor = {
           if (typeof v === 'string') cspStrings.push(v);
         }
       }
+      const weakCspRe =
+        /(?<![a-z0-9_-])unsafe-eval(?![a-z0-9_-])|(?<![a-z0-9_-])unsafe-inline(?![a-z0-9_-])|http:\/\//i;
       for (const policy of cspStrings) {
-        if (/unsafe-eval|unsafe-inline|http:\/\//i.test(policy)) {
+        const cspMatch = weakCspRe.exec(policy);
+        if (cspMatch) {
+          const cspIdx = Math.max(0, rawText.indexOf('"content_security_policy"'));
+          const tokenIdx = rawText.indexOf(cspMatch[0], cspIdx);
+          const policySnippetIdx = rawText.indexOf(policy.slice(0, 40), cspIdx);
+          const cspLine = findLineNumber(
+            rawText,
+            tokenIdx >= 0 ? tokenIdx : policySnippetIdx >= 0 ? policySnippetIdx : cspIdx
+          );
           findings.push({
             id: `${BUG_WEAK_CSP}-${normPath}`,
             auditorId: AUDITOR_ID,
@@ -124,6 +149,7 @@ export const auditor: ProdWeldRepoAuditor = {
               'Allowing unsafe-eval, unsafe-inline, or insecure http:// origins in extension CSP undermines WebExtension script isolation (CWE-693).',
             evidence: policy.slice(0, 140),
             filePath: normPath,
+            line: cspLine,
             recommendation: "Use \"script-src 'self'; object-src 'self'\" without unsafe-eval, unsafe-inline, or remote http:// script sources."
           });
           break;

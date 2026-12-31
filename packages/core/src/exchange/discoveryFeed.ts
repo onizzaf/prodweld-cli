@@ -8,6 +8,7 @@ import {
 } from '../calibration/discoveryClassifier.js';
 import { CWE_RULE_TOKENS, type GhsaCweCluster } from '../calibration/ghsaHarvester.js';
 import type { MinedBugCluster } from '../calibration/ossBugMiner.js';
+import { AUDITOR_PROPRIETARY_REGISTRY } from '../report/sanitization.js';
 import { buildRuleCatalog } from './catalog.js';
 import { loadGapInbox, loadRuleAliases } from './gapQueue.js';
 import type { RuleGapProposal } from './schema.js';
@@ -62,6 +63,7 @@ export async function buildAndWriteDiscoveryFeed(
   const inputs: DiscoveryCandidateInput[] = [];
   const byId = new Map<string, DiscoveryCandidateInput>();
   const byGhsaCwe = new Map<string, DiscoveryCandidateInput>();
+  const byOssPattern = new Map<string, DiscoveryCandidateInput>();
   const SEV_ORDER: Record<DiscoveryCandidateInput['severity'], number> = { P0: 0, P1: 1, P2: 2 };
 
   const extractGhsaCweKey = (item: DiscoveryCandidateInput): string | undefined => {
@@ -70,6 +72,12 @@ export async function buildAndWriteDiscoveryFeed(
     if (explicit && /^CWE-\d+$/.test(explicit)) return explicit;
     const idMatch = /^ghsa-(?:gap-)?(cwe-\d+)$/i.exec(item.id.trim());
     return idMatch?.[1]?.toUpperCase();
+  };
+
+  const extractOssPatternKey = (item: DiscoveryCandidateInput): string | undefined => {
+    if (item.sourceKind !== 'oss-commit-pattern') return undefined;
+    const idMatch = /^oss-(?:gap-)?(.+)$/i.exec(item.id.trim());
+    return idMatch?.[1] ? idMatch[1].toLowerCase() : undefined;
   };
 
   const mergeIntoExisting = (existing: DiscoveryCandidateInput, incoming: DiscoveryCandidateInput) => {
@@ -93,13 +101,19 @@ export async function buildAndWriteDiscoveryFeed(
 
   const pushUnique = (rawItem: DiscoveryCandidateInput) => {
     const ghsaCwe = extractGhsaCweKey(rawItem);
+    const ossKey = !ghsaCwe ? extractOssPatternKey(rawItem) : undefined;
     const item: DiscoveryCandidateInput = ghsaCwe
       ? {
           ...rawItem,
           id: `ghsa-${ghsaCwe.toLowerCase()}`,
           cweId: ghsaCwe
         }
-      : { ...rawItem };
+      : ossKey
+        ? {
+            ...rawItem,
+            id: `oss-${ossKey}`
+          }
+        : { ...rawItem };
 
     if (ghsaCwe) {
       const existingCwe = byGhsaCwe.get(ghsaCwe);
@@ -108,6 +122,15 @@ export async function buildAndWriteDiscoveryFeed(
         return;
       }
       byGhsaCwe.set(ghsaCwe, item);
+    }
+
+    if (ossKey) {
+      const existingOss = byOssPattern.get(ossKey);
+      if (existingOss) {
+        mergeIntoExisting(existingOss, item);
+        return;
+      }
+      byOssPattern.set(ossKey, item);
     }
 
     const existingId = byId.get(item.id);
@@ -175,7 +198,9 @@ export async function buildAndWriteDiscoveryFeed(
       suggestedRuleId: gap.suggestedRuleId,
       evidenceBadges: [gap.sourceTool, ...(gap.seenCount > 1 ? [`×${gap.seenCount}`] : [])],
       status: gap.status,
-      discoveredAt: gap.discoveredAt
+      discoveredAt: gap.discoveredAt,
+      whyMissed: gap.whyMissed,
+      generalizable: gap.generalizable
     });
   }
 
@@ -203,10 +228,18 @@ export async function buildAndWriteDiscoveryFeed(
     });
   }
 
-  const catalogRuleIds = catalog.map((e) => ({
-    ruleId: e.ruleId,
-    ruleFamily: e.ruleFamily
-  }));
+  const catalogRuleIds = catalog.map((e) => {
+    const m = /^((?:Arc|Weld)[A-Z][A-Za-z0-9]*)\s+[—-]/.exec((e.description ?? '').trim());
+    const propName = m?.[1];
+    const auditorId = propName
+      ? Object.entries(AUDITOR_PROPRIETARY_REGISTRY).find(([, meta]) => meta.name === propName)?.[0]
+      : undefined;
+    return {
+      ruleId: e.ruleId,
+      ruleFamily: e.ruleFamily,
+      ...(auditorId ? { auditorId } : {})
+    };
+  });
 
   const feed = classifyDiscoveryFeed(
     inputs,

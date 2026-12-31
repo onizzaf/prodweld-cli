@@ -34,12 +34,18 @@ const UNTRUSTED_ORIGIN = 'https://untrusted-origin.invalid';
 const STRIPE_LIVE_PREFIX = ['sk', 'live'].join('_');
 const GH_PAT_PREFIX = ['gh', 'p'].join('_');
 const AWS_KEY_PREFIX = ['AK', 'IA'].join('');
+const SUPABASE_SECRET_PREFIX = ['sb', 'secret'].join('_');
 
 const BUNDLE_SECRET_PATTERNS: ReadonlyArray<{ name: string; regex: RegExp; hint: string }> = [
   {
     name: 'Stripe Live Secret Key',
     regex: new RegExp(`${STRIPE_LIVE_PREFIX}_[0-9A-Za-z]{20,}`),
     hint: 'Move Stripe secret operations strictly to server-side endpoints and rotate the exposed key.'
+  },
+  {
+    name: 'Supabase Secret Key',
+    regex: new RegExp(`${SUPABASE_SECRET_PREFIX}_[A-Za-z0-9_-]{24,}`),
+    hint: 'Rotate this Supabase secret key immediately and move privileged database operations to server-side endpoints.'
   },
   {
     name: 'Google/Gemini API Key',
@@ -115,6 +121,7 @@ export interface LiveBundleAndApiProbeOptions {
   scanSalt?: Buffer;
   manifestPaths?: readonly string[];
   originProbeCache?: Map<string, Promise<unknown>>;
+  passiveOnly?: boolean;
 }
 
 export interface LiveBundleAndApiProbeResult {
@@ -409,11 +416,15 @@ export async function runLiveBundleAndApiProbe(
   // 1a. Fetch main HTML for RSC Flight / Astro / SvelteKit / Remix hydration payloads & lazy-chunk manifest discovery
   const discoveredLazyUrls: string[] = [];
   checksEvaluated++;
-  const mainHtmlRes = await fetchWithTimeout(fetchFn, targetUrl, { method: 'GET' }, timeoutMs);
-  if (mainHtmlRes && mainHtmlRes.ok) {
-    const ct = (mainHtmlRes.headers.get('content-type') ?? '').toLowerCase();
+  const mainHtmlRes = await getOrRunOriginProbe(
+    probeCache,
+    `${origin}::live-bundle-route-html::${targetUrl}`,
+    () => fetchSnapshotWithTimeout(fetchFn, targetUrl, { method: 'GET' }, timeoutMs, 'follow', MAX_SCRIPT_BYTES)
+  );
+  if (mainHtmlRes && mainHtmlRes.ok && !mainHtmlRes.bodyError) {
+    const ct = (mainHtmlRes.headers['content-type'] ?? '').toLowerCase();
     if (ct.includes('text/html') || ct === '') {
-      const html = (await mainHtmlRes.text().catch(() => '')).slice(0, MAX_SCRIPT_BYTES);
+      const html = mainHtmlRes.body;
       for (const relChunk of extractLazyChunkPathsFromHtml(html)) {
         try {
           const u = new URL(relChunk, origin);
@@ -586,6 +597,7 @@ export async function runLiveBundleAndApiProbe(
         auditorId: 'live-bundle-api-probe',
         bugClass: 'live-bundle-secret-leak',
         severity: 'P0',
+        findingScope: 'origin',
         title: `Live JS bundle exposes a privileged service_role JWT (${new URL(scriptUrl).pathname})`,
         detail: 'A shipped browser script contains a JWT whose decoded payload grants role="service_role", bypassing database Row-Level Security.',
         evidence: `JWT with role="service_role" found in ${new URL(scriptUrl).pathname}`,
@@ -601,6 +613,7 @@ export async function runLiveBundleAndApiProbe(
         auditorId: 'live-bundle-api-probe',
         bugClass: 'live-bundle-secret-leak',
         severity: 'P0',
+        findingScope: 'origin',
         title: `LIVE-CONFIRMED secret in lazy/shipped bundle (${new URL(scriptUrl).pathname}, ${bundleHmacHit.redactedHint})`,
         detail: `Per-scan salted HMAC fingerprint matched static secret finding ${bundleHmacHit.findingId} inside ${new URL(scriptUrl).pathname}.`,
         evidence: `Matched ephemeral fingerprint for ${bundleHmacHit.redactedHint}`,
@@ -617,6 +630,7 @@ export async function runLiveBundleAndApiProbe(
           auditorId: 'live-bundle-api-probe',
           bugClass: 'live-bundle-secret-leak',
           severity: 'P0',
+          findingScope: 'origin',
           title: `Live JS bundle exposes ${pattern.name} (${new URL(scriptUrl).pathname})`,
           detail: `A public same-origin JavaScript asset served to every visitor contains what matches a ${pattern.name}.`,
           evidence: `${pattern.name}: ${redactEvidence(hit[0])}`,
@@ -628,6 +642,7 @@ export async function runLiveBundleAndApiProbe(
   }
 
   // 2. Live CORS origin-reflection probe (target root + up to 3 observed same-origin API URLs)
+  if (!opts.passiveOnly) {
   const corsTargets: string[] = [targetUrl];
   const seenCors = new Set<string>([targetUrl]);
   for (const rec of networkRecords) {
@@ -673,6 +688,7 @@ export async function runLiveBundleAndApiProbe(
         auditorId: 'live-bundle-api-probe',
         bugClass: 'live-cors-origin-reflection',
         severity: 'P0',
+        findingScope: 'origin',
         title: `Live endpoint reflects untrusted CORS Origin (${new URL(probeUrl).pathname})`,
         detail: acac === 'true'
           ? 'The server reflects an arbitrary untrusted Origin with Access-Control-Allow-Credentials: true, allowing any malicious site to read authenticated responses.'
@@ -687,6 +703,7 @@ export async function runLiveBundleAndApiProbe(
         auditorId: 'live-bundle-api-probe',
         bugClass: 'live-cors-origin-reflection',
         severity: 'P2',
+        findingScope: 'origin',
         title: `CORS response missing Vary: Origin header (${new URL(probeUrl).pathname})`,
         detail:
           'Endpoint returned a specific Access-Control-Allow-Origin header without Vary: Origin, exposing shared caches/CDNs to cross-origin CORS header poisoning.',
@@ -714,6 +731,7 @@ export async function runLiveBundleAndApiProbe(
         auditorId: 'live-bundle-api-probe',
         bugClass: 'live-exposed-api-docs-or-admin',
         severity: 'P1',
+        findingScope: 'origin',
         title: `Unauthenticated ${probe.label} exposed at ${probe.path}`,
         detail: `The live production host returned HTTP 200 with a verified ${probe.label} signature at ${probe.path}, mapping internal routes or runtime internals publicly.`,
         evidence: `HTTP 200 ${probe.path} matched ${probe.label} signature`,
@@ -766,6 +784,7 @@ export async function runLiveBundleAndApiProbe(
         auditorId: 'live-bundle-api-probe',
         bugClass: 'live-pwa-manifest-auth-redirect',
         severity: 'P1',
+        findingScope: 'origin',
         title: `PWA manifest intercepted by auth/login redirect (${new URL(manifestUrl).pathname})`,
         detail:
           'Fetching the Web App Manifest returned an HTTP 3xx redirect to an authentication/Zero-Trust login host instead of HTTP 200 valid JSON, breaking mobile PWA installation.',
@@ -799,6 +818,7 @@ export async function runLiveBundleAndApiProbe(
           auditorId: 'live-bundle-api-probe',
           bugClass: 'live-pwa-manifest-auth-redirect',
           severity: 'P1',
+          findingScope: 'origin',
           title: `PWA manifest returned ${isHtml ? 'HTML' : 'invalid JSON'} instead of Web App Manifest JSON (${new URL(manifestUrl).pathname})`,
           detail:
             'The Web App Manifest endpoint returned non-JSON or login HTML with HTTP 200 instead of a valid manifest JSON object, preventing mobile home-screen installation.',
@@ -903,6 +923,7 @@ export async function runLiveBundleAndApiProbe(
         auditorId: 'live-bundle-api-probe',
         bugClass: 'live-webhook-auth-redirect-trap',
         severity: 'P0',
+        findingScope: 'origin',
         title: `Machine webhook/callback endpoint swallowed by Zero-Trust/SSO redirect (${pathname})`,
         detail:
           'An unauthenticated POST probe to a machine callback/webhook endpoint returned an HTTP 3xx redirect to an SSO/Access login host instead of a 400/401/403/405 JSON rejection. Automated HMAC callbacks (GitHub Actions, Stripe, bridges) cannot complete interactive login flows and will silently fail.',
@@ -917,6 +938,7 @@ export async function runLiveBundleAndApiProbe(
         auditorId: 'live-bundle-api-probe',
         bugClass: 'live-webhook-auth-redirect-trap',
         severity: 'P0',
+        findingScope: 'origin',
         title: `Machine webhook/callback endpoint returned interactive SSO login HTML (${pathname})`,
         detail:
           'An unauthenticated POST probe to a machine callback/webhook endpoint returned an interactive login HTML page instead of a 400/401/403/405 JSON error.',
@@ -960,6 +982,7 @@ export async function runLiveBundleAndApiProbe(
         }
       }
     }
+  }
   }
 
   return {
@@ -1010,13 +1033,23 @@ export const auditor: ProdWeldUrlAuditor = {
         ...(extCtx.ephemeralHints ? { ephemeralHints: extCtx.ephemeralHints } : {}),
         ...(extCtx.scanSalt ? { scanSalt: extCtx.scanSalt } : {}),
         ...(filteredManifestPaths.length > 0 ? { manifestPaths: filteredManifestPaths } : {}),
-        ...(ctx.originProbeCache ? { originProbeCache: ctx.originProbeCache } : {})
+        ...(ctx.originProbeCache ? { originProbeCache: ctx.originProbeCache } : {}),
+        ...(ctx.passiveOnly ? { passiveOnly: true } : {})
       }
     );
     const hasFail = findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
+    const skippedBugClasses = ctx.passiveOnly
+      ? [
+          'live-cors-origin-reflection',
+          'live-exposed-api-docs-or-admin',
+          'live-pwa-manifest-auth-redirect',
+          'live-webhook-auth-redirect-trap'
+        ]
+      : undefined;
     return {
       status: hasFail ? 'FAIL' : 'PASS',
       checksEvaluated,
+      ...(skippedBugClasses ? { skippedBugClasses } : {}),
       findings
     };
   }

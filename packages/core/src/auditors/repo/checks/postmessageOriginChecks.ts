@@ -18,8 +18,67 @@ const SKIP_PATH_RE =
   /(?:^|\/)(?:node_modules|\.git|dist|out|coverage|fixtures|\.next|playwright-report|test-results|__tests__|packages\/core\/src\/auditors)\/|\.(?:test|spec)\.[a-z]+$|\.auditor\.[a-z]+$|\.d\.ts$/i;
 const SOURCE_FILE_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|mts)$/i;
 
+const BROADCAST_TARGET_HINT_RE = /\b(?:channel|bc|broadcastChannel)\b/i;
+
 const NON_WINDOW_TARGET_RE =
-  /\b(?:worker|port\d*|channel|bc|socket|ws|eventsource|sse|process|parentPort|child|childProcess|messagePort|sharedWorker|serviceWorker|broadcastChannel|webSocket)\b/i;
+  /\b(?:worker|port\d*|channel|bc|socket|ws|eventsource|sse|process|parentPort|child|childProcess|messagePort|sharedWorker|serviceWorker|broadcastChannel|webSocket|transport|server|client|cluster|emitter)\b/i;
+
+const EXPLICIT_WINDOW_PROP_RE = /(?:^|\.)(?:contentWindow|defaultView|opener)$/;
+const WINDOW_FRAMES_RE =
+  /^(?:(?:window|self|globalThis|top|parent|opener)\.)?frames(?:\[[^\]]+\])?$/;
+const MESSAGE_EVENT_SOURCE_RE = /^(?:e|ev|evt|event|msg|message)\.source$/;
+
+const WINDOW_TARGET_ALLOWLIST_RE =
+  /^(?:window|self|globalThis|global|top|parent|opener|frame|iframe|popup|frames(?:\[[^\]]+\])?)$|(?:^|\.)(?:contentWindow|defaultView|window|opener|top|parent)$|(?:^|\.)(?:[A-Za-z_$][\w$]*(?:Window|Win|Frame|Iframe|Popup)|(?:window|frame|iframe|popup)[A-Z_][\w$]*)$/i;
+
+const BROWSER_VIEW_TARGET_RE = /(?:^|\.)[A-Za-z_$][\w$]*View$/;
+const BROWSER_WINDOW_CONTEXT_RE =
+  /\b(?:HTMLIFrameElement|contentWindow|window\.open|document\.defaultView)\b|:\s*Window\b|\bwindow\.(?:addEventListener|onmessage|postMessage|location)\b/;
+
+function findWindowTypedTargets(code: string): Set<string> {
+  const names = new Set<string>();
+  const typedParamRe = /\b([A-Za-z_$][\w$]*)\s*\??:\s*Window\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = typedParamRe.exec(code)) !== null) {
+    if (m[1]) names.add(m[1]);
+  }
+  const windowAssignRe =
+    /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:window\.open\s*\(|document\.defaultView(?![\w$.[])|[\w$.]+\.contentWindow(?![\w$.[])|(?:window|self|globalThis|top|parent|opener)(?![\w$.[]))/g;
+  while ((m = windowAssignRe.exec(code)) !== null) {
+    if (m[1]) names.add(m[1]);
+  }
+  return names;
+}
+
+function isWindowMessageTarget(
+  target: string,
+  windowTypedTargets: ReadonlySet<string>,
+  hasBrowserWindowContext: boolean,
+  options?: { isPostMessageCall?: boolean }
+): boolean {
+  const trimmed = target.trim();
+  if (!trimmed) return false;
+  if (EXPLICIT_WINDOW_PROP_RE.test(trimmed) || WINDOW_FRAMES_RE.test(trimmed)) {
+    return true;
+  }
+  if (options?.isPostMessageCall && MESSAGE_EVENT_SOURCE_RE.test(trimmed)) {
+    return true;
+  }
+  if (WINDOW_TARGET_ALLOWLIST_RE.test(trimmed)) {
+    return !NON_WINDOW_TARGET_RE.test(trimmed);
+  }
+  if (windowTypedTargets.has(trimmed)) {
+    return true;
+  }
+  if (
+    hasBrowserWindowContext &&
+    BROWSER_VIEW_TARGET_RE.test(trimmed) &&
+    !NON_WINDOW_TARGET_RE.test(trimmed)
+  ) {
+    return true;
+  }
+  return false;
+}
 
 function findEventSourceTargets(code: string): Set<string> {
   const names = new Set<string>();
@@ -150,6 +209,8 @@ export const postmessageOriginChecks: ProdWeldRepoAuditor = {
       const hasBroadcastChannel = /\bnew\s+BroadcastChannel\s*\(/.test(stripped);
       const eventSourceTargets = findEventSourceTargets(stripped);
       const broadcastChannelTargets = findBroadcastChannelTargets(stripped);
+      const windowTypedTargets = findWindowTypedTargets(stripped);
+      const hasBrowserWindowContext = BROWSER_WINDOW_CONTEXT_RE.test(stripped);
 
       // 1. Cross-window `message` listeners missing event.origin validation
       const messageListeners = findEventListeners(stripped, ['message'], normPath);
@@ -159,7 +220,7 @@ export const postmessageOriginChecks: ProdWeldRepoAuditor = {
         }
         const isBroadcastTarget =
           broadcastChannelTargets.has(listener.target) ||
-          (hasBroadcastChannel && NON_WINDOW_TARGET_RE.test(listener.target));
+          (hasBroadcastChannel && BROADCAST_TARGET_HINT_RE.test(listener.target));
         if (isBroadcastTarget) {
           checksEvaluated++;
           const body = listener.handlerText;
@@ -181,7 +242,7 @@ export const postmessageOriginChecks: ProdWeldRepoAuditor = {
           }
           continue;
         }
-        if (NON_WINDOW_TARGET_RE.test(listener.target)) {
+        if (!isWindowMessageTarget(listener.target, windowTypedTargets, hasBrowserWindowContext)) {
           continue;
         }
 
@@ -221,7 +282,7 @@ export const postmessageOriginChecks: ProdWeldRepoAuditor = {
 
           const isBroadcastTarget =
             broadcastChannelTargets.has(assign.target) ||
-            (hasBroadcastChannel && NON_WINDOW_TARGET_RE.test(assign.target));
+            (hasBroadcastChannel && BROADCAST_TARGET_HINT_RE.test(assign.target));
 
           if (isBroadcastTarget) {
             checksEvaluated++;
@@ -244,7 +305,9 @@ export const postmessageOriginChecks: ProdWeldRepoAuditor = {
             continue;
           }
 
-          if (NON_WINDOW_TARGET_RE.test(assign.target)) continue;
+          if (!isWindowMessageTarget(assign.target, windowTypedTargets, hasBrowserWindowContext)) {
+            continue;
+          }
 
           checksEvaluated++;
           if (!hasStrictOriginCheck(assign.handlerText)) {
@@ -277,7 +340,8 @@ export const postmessageOriginChecks: ProdWeldRepoAuditor = {
       const postCalls = findCallExpressions(stripped, ['postMessage'], normPath);
       for (const call of postCalls) {
         if (call.argCount < 2) continue;
-        if (NON_WINDOW_TARGET_RE.test(call.callee)) continue;
+        const postReceiver = call.callee === 'postMessage' ? 'window' : call.callee.replace(/\.postMessage$/, '');
+        if (!isWindowMessageTarget(postReceiver, windowTypedTargets, hasBrowserWindowContext, { isPostMessageCall: true })) continue;
 
         checksEvaluated++;
         const targetOriginArg = call.argsText[1]?.trim() ?? '';

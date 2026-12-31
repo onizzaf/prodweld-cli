@@ -37,6 +37,7 @@ export interface GhsaHarvestOptions {
 export interface GhsaHarvestResult {
   mode: 'offline-fixtures' | 'online-ghsa' | 'offline-skipped';
   advisoriesAnalyzed: number;
+  skippedOutOfScopeCount: number;
   clusters: GhsaCweCluster[];
   gapProposals: RuleGapProposal[];
   warnings: string[];
@@ -62,7 +63,13 @@ export const CWE_RULE_TOKENS: Readonly<Record<string, readonly string[]>> = {
   'CWE-116': ['xss-sink', 'csv-formula-injection', 'mv3-content-script-unsafe-dom', 'unsafe-template-compiler-sink'],
   'CWE-200': ['secret', 'env', 'leak', 'token'],
   'CWE-287': ['jwt', 'oauth', 'auth'],
-  'CWE-290': ['host-header-dns-rebinding', 'dns-rebinding-unguarded-local-server', 'local-server-missing-host-or-token-guard', 'oauth-wildcard-redirect-uri'],
+  'CWE-290': [
+    'spoofable-ip-header-trust',
+    'host-header-dns-rebinding',
+    'dns-rebinding-unguarded-local-server',
+    'local-server-missing-host-or-token-guard',
+    'oauth-wildcard-redirect-uri'
+  ],
   'CWE-295': ['tls-verification-disabled', 'expiring-tls-cert', 'mixed-content-asset'],
   'CWE-306': ['missing-auth', 'unauthenticated'],
   'CWE-311': ['tls-verification-disabled', 'db-backup-and-connection-safety-gap', 'missing-hsts', 'mixed-content-asset'],
@@ -98,9 +105,10 @@ export const CWE_RULE_TOKENS: Readonly<Record<string, readonly string[]>> = {
   'CWE-352': ['csrf', 'origin'],
   'CWE-367': ['path-prefix-traversal', 'path-traversal-fs-sink', 'webhook-missing-idempotency'],
   'CWE-384': ['session-fixation'],
-  'CWE-400': ['rate-limit', 'unbounded', 'depth-or-complexity', 'redos'],
+  'CWE-400': ['unbounded-response-stream-and-callback-ordering', 'rate-limit', 'unbounded', 'depth-or-complexity', 'redos'],
   'CWE-407': ['redos-catastrophic-regex', 'graphql-missing-depth-or-complexity-limit', 'redos'],
   'CWE-434': ['unsafe-file-upload'],
+  'CWE-436': ['spoofable-ip-header-trust', 'host-header-dns-rebinding', 'untrusted-host-header-url'],
   'CWE-494': ['missing-or-invalid-sri', 'github-actions-unpinned-sha', 'unpinned-git-or-url-dependency', 'mcp-tool-rug-pull-unpinned'],
   'CWE-502': [
     'js-template-sandbox-escape',
@@ -279,17 +287,47 @@ export function inferGhsaSinkFramework(summary: string, ecosystem: string): stri
   return undefined;
 }
 
+const NATIVE_MEMORY_SAFETY_CWES = new Set<string>([
+  'CWE-119',
+  'CWE-120',
+  'CWE-121',
+  'CWE-122',
+  'CWE-125',
+  'CWE-190',
+  'CWE-401',
+  'CWE-415',
+  'CWE-416',
+  'CWE-476',
+  'CWE-787'
+]);
+
+const OUT_OF_LANE_NON_WEB_GHSA_RE =
+  /\b(?:c[- ]extension|native\s+(?:extension|addon|binding|library|binary|module)|(?:c[- ]extension|native|heap)\s+memory\s+leak|memory\s+leak\s+in\s+(?:c[- ]extension|native)|use[- ]after[- ]free|double[- ]free|null\s+pointer\s+dereference|heap\s+(?:buffer\s+)?overflow|stack\s+(?:buffer\s+)?overflow|buffer\s+(?:overflow|over-?read)|out[- ]of[- ]bounds\s+(?:read|write|memory|access)|segmentation\s+fault|sigsegv|hardware\s+exception|cpu\s+exception|pillow|ujson|p2p|peer[- ]to[- ]peer|libp2p|gossipsub|abstractintegratedmodule|blockchain\s+(?:node|consensus|peer)|validator\s+node|mempool|smart\s+contract|firmware|kernel\s+driver|cuda|gpu\s+driver)\b/i;
+
+export function isOutOfLaneNonWebGhsaAdvisory(adv: GhsaAdvisorySummary): boolean {
+  if (OUT_OF_LANE_NON_WEB_GHSA_RE.test(adv.summary)) {
+    return true;
+  }
+  if (
+    adv.cweIds.length > 0 &&
+    adv.cweIds.every((cwe) => NATIVE_MEMORY_SAFETY_CWES.has(cwe.trim().toUpperCase()))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export async function harvestGhsaAdvisories(
   options: GhsaHarvestOptions = {}
 ): Promise<GhsaHarvestResult> {
   const warnings: string[] = [];
   const limit = options.maxPerEcosystem ?? 30;
-  let advisories: GhsaAdvisorySummary[] = [];
+  let rawAdvisories: GhsaAdvisorySummary[] = [];
   let mode: GhsaHarvestResult['mode'] = 'offline-skipped';
 
   if (options.fixtures) {
     mode = 'offline-fixtures';
-    advisories = [...options.fixtures];
+    rawAdvisories = [...options.fixtures];
   } else if (options.online) {
     mode = 'online-ghsa';
     for (const eco of ['npm', 'pip'] as const) {
@@ -297,11 +335,21 @@ export async function harvestGhsaAdvisories(
         ? await options.fetcher(`https://api.github.com/advisories?ecosystem=${eco}&per_page=${limit}`)
         : await fetchPublicAdvisories(eco, limit);
       if (list) {
-        advisories.push(...list);
+        rawAdvisories.push(...list);
       } else {
         warnings.push(`Could not fetch public GHSA advisories for ecosystem "${eco}" (offline or rate-limited).`);
       }
     }
+  }
+
+  let skippedOutOfScopeCount = 0;
+  const advisories: GhsaAdvisorySummary[] = [];
+  for (const adv of rawAdvisories) {
+    if (isOutOfLaneNonWebGhsaAdvisory(adv)) {
+      skippedOutOfScopeCount += 1;
+      continue;
+    }
+    advisories.push(adv);
   }
 
   const catalog = await buildRuleCatalog();
@@ -389,5 +437,12 @@ export async function harvestGhsaAdvisories(
     }
   }
 
-  return { mode, advisoriesAnalyzed: advisories.length, clusters, gapProposals, warnings };
+  return {
+    mode,
+    advisoriesAnalyzed: advisories.length,
+    skippedOutOfScopeCount,
+    clusters,
+    gapProposals,
+    warnings
+  };
 }

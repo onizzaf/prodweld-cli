@@ -21,6 +21,49 @@ const SEVERITY_RANK: Readonly<Record<FindingSeverity, number>> = {
   P2: 2
 };
 
+const PRESENTATION_UX_SEO_AUDITORS = new Set([
+  'a11y',
+  'responsive',
+  'rich-media-canvas'
+]);
+const PRESENTATION_UX_SEO_FAMILY_RE =
+  /^(?:accessibility-|seo-metadata|mobile-touch-target|core-web-vitals|asset-integrity|web-audio-resilience|svg-)/i;
+const SECURITY_EXPLOIT_AUDITORS = new Set([
+  'live-bundle-api-probe',
+  'secrets',
+  'auth-crypto',
+  'stripe-auth',
+  'injection-and-upload',
+  'api-framework-security',
+  'api-abuse-cors',
+  'supabase-firebase-rules',
+  'llm-agent-security',
+  'websocket-security',
+  'github-actions-security',
+  'dependencies'
+]);
+const SECURITY_EXPLOIT_FAMILY_RE =
+  /^(?:secret-|auth-|oauth-|jwt-|sql-|ssrf-|xss-|injection-|supply-chain-|ci-|llm-|mcp-|rls-|cors-|crypto-|tls-|webhook-|bola-|idor-|sensitive-endpoint-exposure|exposed-)/i;
+
+/**
+ * Returns true when two co-occurring findings cross unrelated UX/a11y/SEO
+ * presentation surfaces and security/secret-exposure findings with no causal
+ * exploit-chain mechanism (e.g., `a11y + live-bundle-api-probe` or
+ * `responsive + secret-exposure`).
+ */
+export function isCoincidentalNonCausalFusionPair(
+  auditorA: string,
+  auditorB: string,
+  familyA: string,
+  familyB: string
+): boolean {
+  const isUxA = PRESENTATION_UX_SEO_AUDITORS.has(auditorA) || PRESENTATION_UX_SEO_FAMILY_RE.test(familyA);
+  const isUxB = PRESENTATION_UX_SEO_AUDITORS.has(auditorB) || PRESENTATION_UX_SEO_FAMILY_RE.test(familyB);
+  const isSecA = SECURITY_EXPLOIT_AUDITORS.has(auditorA) || SECURITY_EXPLOIT_FAMILY_RE.test(familyA);
+  const isSecB = SECURITY_EXPLOIT_AUDITORS.has(auditorB) || SECURITY_EXPLOIT_FAMILY_RE.test(familyB);
+  return (isUxA && !isSecA && isSecB && !isUxB) || (isUxB && !isSecB && isSecA && !isUxA);
+}
+
 export interface MineFusionOptions {
   minCoOccurrences?: number;
   nowIso?: string;
@@ -132,6 +175,16 @@ export function mineFusionProposalsFromReports(
           a.auditorId.localeCompare(b.auditorId) <= 0 ? [a, b] : [b, a];
         const auditorPairKey = `${first.auditorId}::${second.auditorId}`;
         if (coveredAuditorPairs.has(auditorPairKey)) continue;
+        if (
+          isCoincidentalNonCausalFusionPair(
+            first.auditorId,
+            second.auditorId,
+            first.family,
+            second.family
+          )
+        ) {
+          continue;
+        }
 
         const fullKey = `${auditorPairKey}||${first.family}::${second.family}`;
         if (seenInReport.has(fullKey)) continue;
@@ -547,7 +600,16 @@ export function evaluateAndPromoteFusionProposals(opts: {
           : null;
 
     let rejectionReason: string | undefined;
-    if (firedOnCleanControlCount > 0) {
+    if (
+      isCoincidentalNonCausalFusionPair(
+        proposal.auditorIds[0],
+        proposal.auditorIds[1],
+        proposal.families[0],
+        proposal.families[1]
+      )
+    ) {
+      rejectionReason = `Coincidental non-causal cross-domain pair (${proposal.auditorIds[0]}/${proposal.families[0]} + ${proposal.auditorIds[1]}/${proposal.families[1]}) lacks a valid exploit-chain mechanism.`;
+    } else if (firedOnCleanControlCount > 0) {
       rejectionReason = `Candidate fusion chain fired on ${firedOnCleanControlCount} clean-control report(s) (ΔYouden J ${String(deltaYoudenJ)}).`;
     } else if (deltaYoudenJ === null || deltaYoudenJ < 0) {
       rejectionReason = `ΔYouden J (${String(deltaYoudenJ)}) < 0 precision regression on dev-tune.`;

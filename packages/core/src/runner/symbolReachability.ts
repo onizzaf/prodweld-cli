@@ -71,20 +71,20 @@ function resolveCombinedHint(
     collectFrom(advisory.symbolHint);
   }
 
+  // Match curated/extra hints strictly by exact advisory ID (or CVE/GHSA token embedded in advisory.id),
+  // never by package+ecosystem alone, to prevent marking unrelated advisories as symbol-reachable.
+  const candidateIds = new Set<string>([advUpper]);
+  for (const tok of advUpper.matchAll(/\b(?:CVE-\d{4}-\d{4,}|GHSA-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}|MAL-\d{4}-\d+|PYSEC-\d{4}-\d+)\b/g)) {
+    if (tok[0]) candidateIds.add(tok[0]);
+  }
   for (const list of [extraHints ?? [], CURATED_SEEDS]) {
     const exact = list.filter(
       (h) =>
         h.packageName.toLowerCase() === pkgLower &&
         (!eco || h.ecosystem === eco) &&
-        Boolean(h.advisoryId && h.advisoryId.toUpperCase() === advUpper)
+        Boolean(h.advisoryId && candidateIds.has(h.advisoryId.toUpperCase()))
     );
-    const chosen =
-      exact.length > 0
-        ? exact
-        : list.filter(
-            (h) => h.packageName.toLowerCase() === pkgLower && (!eco || h.ecosystem === eco)
-          );
-    for (const h of chosen) {
+    for (const h of exact) {
       collectFrom(h);
     }
   }
@@ -267,6 +267,92 @@ function findRoutesReachingFiles(
   };
 }
 
+export interface FindingAdvisoryMeta {
+  advisoryId?: string;
+  packageName?: string;
+  ecosystem: 'npm' | 'PyPI';
+  isMaliciousPackage: boolean;
+}
+
+export function extractFindingAdvisoryMeta(f: AuditFinding): FindingAdvisoryMeta {
+  const hay = [f.title, f.detail, f.evidence].filter(Boolean).join(' ');
+  const pkgM =
+    /\bpackage=([@a-zA-Z0-9._/-]+)/.exec(hay) ??
+    /\b(?:CVE|MAL|vulnerability)\s+in\s+["'`]([@a-zA-Z0-9._/-]+)["'`]/i.exec(hay);
+  const pkgRaw = pkgM?.[1]?.trim();
+  let packageName: string | undefined;
+  if (pkgRaw) {
+    const atIdx = pkgRaw.lastIndexOf('@');
+    packageName = atIdx > 0 ? pkgRaw.slice(0, atIdx) : pkgRaw;
+  }
+  const advM =
+    /\badvisory=([A-Za-z0-9._-]+)/.exec(hay) ??
+    /\b((?:MAL|CVE|GHSA|PYSEC)-\d{4}-[A-Za-z0-9_-]+)\b/i.exec(hay);
+  const advisoryId = advM?.[1]?.trim();
+  const ecoM = /\becosystem=(npm|PyPI)\b/i.exec(hay);
+  const ecosystem: 'npm' | 'PyPI' =
+    ecoM?.[1]?.toLowerCase() === 'pypi' ? 'PyPI' : 'npm';
+  const isMaliciousPackage = Boolean(
+    f.isMaliciousPackage || (advisoryId && /^MAL-/i.test(advisoryId)) || /\bMAL-\d{4}-\w+/i.test(f.id)
+  );
+  return {
+    ...(advisoryId ? { advisoryId } : {}),
+    ...(packageName ? { packageName } : {}),
+    ecosystem,
+    isMaliciousPackage
+  };
+}
+
+export interface SymbolProofLookupIndex {
+  byAdvisoryUpper: Map<string, SymbolReachabilityProof>;
+  byPackageLower: Map<string, SymbolReachabilityProof[]>;
+}
+
+export function buildSymbolProofIndex(
+  proofs: readonly SymbolReachabilityProof[]
+): SymbolProofLookupIndex {
+  const byAdvisoryUpper = new Map<string, SymbolReachabilityProof>();
+  const byPackageLower = new Map<string, SymbolReachabilityProof[]>();
+  for (const p of proofs) {
+    const advKey = p.advisoryId.toUpperCase();
+    if (!byAdvisoryUpper.has(advKey)) byAdvisoryUpper.set(advKey, p);
+    const pkgKey = p.packageName.toLowerCase();
+    let list = byPackageLower.get(pkgKey);
+    if (!list) {
+      list = [];
+      byPackageLower.set(pkgKey, list);
+    }
+    list.push(p);
+  }
+  return { byAdvisoryUpper, byPackageLower };
+}
+
+/**
+ * Matches a dependency CVE finding strictly to its own advisory's SymbolReachabilityProof.
+ * Never cross-contaminates distinct advisories on the same package: only falls back to package-name
+ * matching when no advisory ID was present on the finding AND the package has a single unique proof.
+ */
+export function matchSymbolProofForFinding(
+  finding: AuditFinding,
+  index: SymbolProofLookupIndex
+): SymbolReachabilityProof | undefined {
+  const meta = extractFindingAdvisoryMeta(finding);
+  if (meta.advisoryId) {
+    const exact = index.byAdvisoryUpper.get(meta.advisoryId.toUpperCase());
+    if (exact) return exact;
+    return index.byAdvisoryUpper.get(finding.id.toUpperCase());
+  }
+  const byId = index.byAdvisoryUpper.get(finding.id.toUpperCase());
+  if (byId) return byId;
+  if (meta.packageName) {
+    const pkgProofs = index.byPackageLower.get(meta.packageName.toLowerCase());
+    if (pkgProofs && pkgProofs.length === 1) {
+      return pkgProofs[0];
+    }
+  }
+  return undefined;
+}
+
 /**
  * Extracts advisory inputs from `known-dependency-cve` findings so `compoundChainCorrelator`
  * can invoke `evaluateSymbolReachability()` cleanly without needing raw OSV client records.
@@ -279,30 +365,17 @@ export function extractSymbolAdvisoriesFromFindings(
 
   for (const f of findings) {
     if (f.bugClass !== 'known-dependency-cve') continue;
-    const hay = [f.title, f.detail, f.evidence].filter(Boolean).join(' ');
-    const pkgM = /\bpackage=([@a-zA-Z0-9._/-]+)/.exec(hay) ??
-      /\b(?:CVE|MAL|vulnerability)\s+in\s+["'`]([@a-zA-Z0-9._/-]+)["'`]/i.exec(hay);
-    const pkgRaw = pkgM?.[1]?.trim();
-    if (!pkgRaw) continue;
-    // Strip trailing @version if present (e.g. fast-csv-helper@1.0.3)
-    const atIdx = pkgRaw.lastIndexOf('@');
-    const pkgName = atIdx > 0 ? pkgRaw.slice(0, atIdx) : pkgRaw;
-    const advM = /\badvisory=([A-Za-z0-9._-]+)/.exec(hay) ??
-      /\b((?:MAL|CVE|GHSA|PYSEC)-\d{4}-\w+)\b/i.exec(hay);
-    const advId = advM?.[1]?.trim() || f.id;
-    const ecoM = /\becosystem=(npm|PyPI)\b/i.exec(hay);
-    const ecosystem: 'npm' | 'PyPI' =
-      ecoM?.[1]?.toLowerCase() === 'pypi' ? 'PyPI' : 'npm';
-    const isMaliciousPackage = Boolean(f.isMaliciousPackage || /^MAL-/i.test(advId));
-
-    const key = `${ecosystem}::${pkgName.toLowerCase()}::${advId}`;
+    const meta = extractFindingAdvisoryMeta(f);
+    if (!meta.packageName) continue;
+    const advId = meta.advisoryId || f.id;
+    const key = `${meta.ecosystem}::${meta.packageName.toLowerCase()}::${advId.toUpperCase()}`;
     if (seen.has(key)) continue;
     seen.add(key);
     out.push({
       id: advId,
-      packageName: pkgName,
-      ecosystem,
-      isMaliciousPackage
+      packageName: meta.packageName,
+      ecosystem: meta.ecosystem,
+      isMaliciousPackage: meta.isMaliciousPackage
     });
   }
 

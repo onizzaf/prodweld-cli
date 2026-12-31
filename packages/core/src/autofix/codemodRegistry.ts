@@ -1481,22 +1481,28 @@ export function planDeterministicCodemods(opts: {
         dependencies?: Record<string, string>;
         devDependencies?: Record<string, string>;
       };
-      const bumped: string[] = [];
+      const bumpedByPkg = new Map<string, string>();
       for (const f of fixableCves) {
-        const m = /([@A-Za-z0-9._/-]+)@/.exec(f.evidence || f.title);
-        const pkgName = m?.[1];
+        const evidenceStr = f.evidence || '';
+        const titleStr = f.title || '';
+        const pkgMatch =
+          /(?:^|,\s*)package=([@A-Za-z0-9._/-]+)/.exec(evidenceStr) ??
+          /(@?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)?)@\d/.exec(evidenceStr) ??
+          /(@?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)?)@\d/.exec(titleStr);
+        const pkgName = pkgMatch?.[1]?.trim();
         const fixedVer = f.fixedIn!.trim();
         if (!pkgName) continue;
         if (parsedPkg.dependencies && parsedPkg.dependencies[pkgName]) {
           if (satisfiesFixedVersion(parsedPkg.dependencies[pkgName]!, fixedVer)) continue;
           parsedPkg.dependencies[pkgName] = `^${fixedVer}`;
-          bumped.push(`${pkgName}@^${fixedVer}`);
+          bumpedByPkg.set(pkgName, `${pkgName}@^${fixedVer}`);
         } else if (parsedPkg.devDependencies && parsedPkg.devDependencies[pkgName]) {
           if (satisfiesFixedVersion(parsedPkg.devDependencies[pkgName]!, fixedVer)) continue;
           parsedPkg.devDependencies[pkgName] = `^${fixedVer}`;
-          bumped.push(`${pkgName}@^${fixedVer}`);
+          bumpedByPkg.set(pkgName, `${pkgName}@^${fixedVer}`);
         }
       }
+      const bumped = [...bumpedByPkg.values()];
       if (bumped.length > 0) {
         proposals.push({
           codemodId: 'reachable-cve-package-bump',

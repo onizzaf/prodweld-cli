@@ -422,6 +422,32 @@ const REPORT_CSS = `
   .kpi-p1 { color: var(--p1); }
   .kpi-p2 { color: var(--p2); }
   .kpi-pass { color: var(--pass); }
+  .subscores {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 10px;
+    margin: -12px 0 24px;
+  }
+  .subscore-card {
+    background: var(--surface);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius-md);
+    padding: 10px 14px;
+  }
+  .subscore-val {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 18px;
+    font-weight: 700;
+    margin-top: 2px;
+    color: var(--ink);
+  }
+  .subscore-meta {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
   section {
     background: var(--surface);
     border: 1px solid var(--border);
@@ -1035,6 +1061,42 @@ export function renderScorecardHtml(
     </div>`;
   })();
 
+  const advisoriesSectionHtml = (() => {
+    const diag = activeReport.diagnosticWarnings ?? [];
+    const cov = activeReport.coverageWarnings ?? [];
+    if (diag.length === 0 && cov.length === 0) return '';
+    const sanitize = (raw: string): string =>
+      publicMode ? sanitizeTextForWeldShield(raw) : raw;
+    const items: string[] = [];
+    for (const w of diag) {
+      items.push(
+        `<div class="finding P2">
+          <div class="finding-top">
+            <span class="finding-title">${esc(sanitize(w.message))}</span>
+            <span class="badge badge-attest">ADVISORY · ${esc(w.code)}</span>
+          </div>
+          <p>${esc(sanitize(w.guidance))}</p>
+        </div>`
+      );
+    }
+    for (const w of cov) {
+      items.push(
+        `<div class="finding P2">
+          <div class="finding-top">
+            <span class="finding-title">${esc(sanitize(w.message))}</span>
+            <span class="badge badge-na">COVERAGE · ${esc(w.code)}</span>
+          </div>
+          ${w.details.length > 0 ? `<p>${esc(sanitize(w.details.join(' · ')))}</p>` : ''}
+        </div>`
+      );
+    }
+    return `<section aria-label="Self-Check and Coverage Advisories">
+      <h2>Self-Check &amp; Coverage Advisories (${diag.length + cov.length})</h2>
+      <p class="finding-meta">Non-blocking notes — these advisories never hide findings or alter the score, grade, or pass/fail status.</p>
+      ${items.join('\n')}
+    </section>`;
+  })();
+
   const aiCrawlerSectionHtml = (() => {
     const matrix = activeReport.aiCrawlerMatrix;
     if (!matrix) return '';
@@ -1306,7 +1368,23 @@ export function renderScorecardHtml(
       <div class="kpi"><div class="kpi-label">Auditors Run</div><div class="kpi-val">${summary.auditorsRun}</div></div>
     </div>
 
+    ${summary.categorySubscores ? `<div class="subscores" role="region" aria-label="Category Subscores">
+      ${[
+        summary.categorySubscores.security,
+        summary.categorySubscores.packagesReliability,
+        summary.categorySubscores.accessibilityMobile,
+        summary.categorySubscores.launchPerf
+      ]
+        .map(
+          (s) =>
+            `<div class="subscore-card"><div class="kpi-label">${esc(s.label)}</div><div class="subscore-val ${s.p0Count > 0 ? 'kpi-p0' : s.p1Count > 0 ? 'kpi-p1' : 'kpi-pass'}">${s.score}/100 · ${esc(s.grade)}</div><div class="subscore-meta">${s.p0Count} P0 · ${s.p1Count} P1 · ${s.p2Count} P2</div></div>`
+        )
+        .join('\n      ')}
+    </div>` : ''}
+
     ${honestyStripHtml}
+
+    ${advisoriesSectionHtml}
 
     ${shotsHtml}
 

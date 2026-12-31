@@ -47,7 +47,10 @@ const LOCAL_DEV_SCRIPT_NAME_RE =
   /(?:^(?:dev|local|test|seed)(?:[:_-]|$)|^(?:supabase:)?db:(?:reset|seed)$)/i;
 const LOCAL_DEV_SHELL_SCRIPT_RE =
   /(?:^|\/)(?:dev|local|test|seed|reset[-_](?:local|dev|and[-_]seed|env)|(?:local|dev)[-_].*reset)[^/]*\.sh$/i;
-const REMOTE_RESET_FLAG_RE = /--force-reset|--accept-data-loss|--linked\b|--db-url\b/i;
+const REMOTE_RESET_FLAG_RE = /--force-reset|--accept-data-loss|--linked\b|--db-url\b|--project-ref\b|--remote\b/i;
+const PROD_OR_DEPLOY_SCRIPT_NAME_RE =
+  /(?:^|[:_-])(?:prod|production|(?:pre|post)?(?:deploy|build|start)|preinstall|postinstall|release|staging|migrate)(?:[:_-]|$)/i;
+const SHELL_CHAIN_RE = /(?:&&|\|\||[;|&`\r\n]|\$\()/;
 const DEPLOY_JOB_NAME_RE = /(?:deploy|release|prod|production|staging|migrate[-_]?prod)/i;
 const WORKFLOW_EPHEMERAL_DB_RE =
   /(?:^\s*services\s*:[\s\S]*?\b(?:postgres|postgresql|mysql|mariadb|mongo|timescale|supabase)\b|\bsupabase\s+start\b|\bdocker[\s-]+compose\b[^\n]*\bup\b)/im;
@@ -401,13 +404,22 @@ export const auditor: ProdWeldRepoAuditor = {
           if (parsed.scripts && typeof parsed.scripts === 'object') {
             for (const [scriptName, cmdVal] of Object.entries(parsed.scripts)) {
               if (typeof cmdVal !== 'string') continue;
-              const isLocalDevScript = LOCAL_DEV_SCRIPT_NAME_RE.test(scriptName);
+              const hasShellChain = SHELL_CHAIN_RE.test(cmdVal);
+              const isLocalSupabaseReset =
+                !PROD_OR_DEPLOY_SCRIPT_NAME_RE.test(scriptName) &&
+                /^supabase\s+db\s+reset\b/i.test(cmdVal.trim()) &&
+                !hasShellChain &&
+                !REMOTE_RESET_FLAG_RE.test(cmdVal);
+              const isLocalDevScript =
+                !hasShellChain &&
+                ((LOCAL_DEV_SCRIPT_NAME_RE.test(scriptName) && !PROD_OR_DEPLOY_SCRIPT_NAME_RE.test(scriptName)) ||
+                  isLocalSupabaseReset);
               ORM_ALWAYS_DANGEROUS_RE.lastIndex = 0;
               const alwaysHit = ORM_ALWAYS_DANGEROUS_RE.exec(cmdVal);
               ORM_RESET_RE.lastIndex = 0;
-              const resetHit = !isLocalDevScript ? ORM_RESET_RE.exec(cmdVal) : null;
+              const resetHit = ORM_RESET_RE.exec(cmdVal);
               const hit = alwaysHit ?? resetHit;
-              if (hit && (!isLocalDevScript || REMOTE_RESET_FLAG_RE.test(cmdVal))) {
+              if (hit && (alwaysHit || (resetHit && (!isLocalDevScript || REMOTE_RESET_FLAG_RE.test(cmdVal))))) {
                 findings.push({
                   id: `orm-destructive-reset-in-ci-or-script-${normPath}`,
                   auditorId: AUDITOR_ID,

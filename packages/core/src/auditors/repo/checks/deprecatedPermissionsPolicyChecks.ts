@@ -5,7 +5,8 @@ import { findDeprecatedPermissionsPolicyTokens } from '../../../feeds/deprecated
 import {
   extractDelimitedWindow,
   findLineNumber,
-  getStrippedCode
+  getStrippedCode,
+  stripJsCommentsPreserveLines
 } from '../lexingHelpers.js';
 import { getProductionFiles } from '../../../runner/posixPathUtils.js';
 
@@ -30,12 +31,21 @@ interface ExtractedPolicyValue {
 const HEADER_SETTER_CALL_RE =
   /(?:\.(?:setHeader|appendHeader|header)|headers\.(?:set|append)|res\.set|reply\.header)\s*\(\s*(['"])permissions-policy\1\s*,\s*(['"`])((?:\\.|(?!\2)[\s\S])*?)\2/gi;
 
-const EDGE_CANARY_SIGNAL_RE = /\b(?:canary|probeEdgeHeaders|auditCanary)\b/i;
+const EDGE_CANARY_SIGNAL_RE = /(?:canary|probeEdgeHeaders|auditCanary)/i;
 const EDGE_HTTP_PROBE_RE = /\b(?:fetch|fetchFn|http\.get|https\.get)\s*\(\s*[^)\s]/;
 const EDGE_HEADER_CHECK_RE = /permissions-policy|content-security-policy|cache-control/i;
 const HTML_ROUTE_PROBE_RE = /['"`]\/(?:|about|pricing|faq)['"`]/;
 const METADATA_ROUTE_PROBE_RE = /\/robots\.txt|\/sitemap\.xml/;
 const NOT_FOUND_ROUTE_PROBE_RE = /\/404(?:\.html)?\b/;
+const URL_ORIGIN_STRIP_RE = /new\s+URL\s*\([^)]*\)\s*\.origin\b|\.origin\b/;
+const SUBPATH_PRESERVED_RE = /\bpathname\b[\s\S]{0,200}\bsearch\b|\bsearch\b[\s\S]{0,200}\bpathname\b/;
+const NAIVE_FRAME_ANCESTORS_RE = /\/frame-ancestors\/i?\s*\.test\s*\(|\.includes\s*\(\s*['"`]frame-ancestors['"`]\s*\)/;
+const FRAME_ANCESTORS_WILDCARD_GUARD_RE = /parseCspDirectives|frameAncestors\.includes\s*\(\s*['"`]\*['"`]\s*\)|frame-ancestors\s+(?:[^;\n]*)\*/i;
+const STATIC_HTML_SUBRESOURCE_RE = /<script\b|<link\b|extractExternalSubresourcesFromHtml/i;
+const ZERO_THIRD_PARTY_CLAIM_RE = /zero\s+(?:unexpected\s+)?third-party|no\s+(?:unexpected\s+)?third-party|external\.length\s*===\s*0/i;
+const DYNAMIC_THIRD_PARTY_CHECK_RE = /modulepreload|createElement\s*\(|runtimeThirdPartyOrigins|\bimport\s*\(/i;
+const HTTP_200_HTML_CHECK_RE = /(?:status\s*===?\s*200|status\s*!==?\s*200)[\s\S]{0,300}\.text\s*\(\s*\)/;
+const ANTIBOT_INTERSTITIAL_GUARD_RE = /_fs-ch-|_fs_ch_st_|cf-mitigated|challenge-platform|awswaf|captcha-delivery|_pxCaptcha|detectAntiBotInterstitial|anti-?bot|interstitial/i;
 
 const HEADERS_BLOCK_START_RE = /\b(?:headers\s*:|new\s+Headers\s*\()\s*\{/g;
 const QUOTED_PP_PAIR_RE = /(['"])permissions-policy\1\s*:\s*(['"`])((?:\\.|(?!\2)[\s\S])*?)\2/gi;
@@ -245,7 +255,14 @@ export const deprecatedPermissionsPolicyChecks: ProdWeldRepoAuditor = {
   displayName: 'ArcPolicy — Deprecated Permissions-Policy Auditor',
   description:
     'Detects deprecated Permissions-Policy directives (such as interest-cohort=(), document-domain=(), and ambient-light-sensor) in _headers, hosting configs, server/edge files, and HTML meta tags.',
-  bugClasses: ['deprecated-permissions-policy-directive', 'incomplete-edge-header-canary-paths'],
+  bugClasses: [
+    'deprecated-permissions-policy-directive',
+    'incomplete-edge-header-canary-paths',
+    'canary-silent-subpath-strip',
+    'canary-frame-ancestors-wildcard-clickjacking',
+    'canary-static-html-misses-dynamic-third-party',
+    'canary-antibot-interstitial-false-signal'
+  ],
   run(ctx) {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
@@ -307,34 +324,123 @@ export const deprecatedPermissionsPolicyChecks: ProdWeldRepoAuditor = {
         }
       }
 
-      // Check live edge header canary route coverage (/robots.txt or /sitemap.xml AND /404.html or /404)
+      // Check live edge header canary route coverage & monitor integrity rules
       if (isJsTs && EDGE_CANARY_SIGNAL_RE.test(normPath + '\n' + text)) {
         const stripped = getStrippedCode(file);
-        if (
-          EDGE_CANARY_SIGNAL_RE.test(normPath + '\n' + stripped) &&
-          EDGE_HTTP_PROBE_RE.test(stripped) &&
-          EDGE_HEADER_CHECK_RE.test(stripped) &&
-          HTML_ROUTE_PROBE_RE.test(stripped)
-        ) {
-          const hasMetadata = METADATA_ROUTE_PROBE_RE.test(stripped);
-          const hasNotFound = NOT_FOUND_ROUTE_PROBE_RE.test(stripped);
-          if (!hasMetadata || !hasNotFound) {
-            const missing: string[] = [];
-            if (!hasMetadata) missing.push('/robots.txt or /sitemap.xml');
-            if (!hasNotFound) missing.push('/404.html or /404');
+        const commentFree = stripJsCommentsPreserveLines(text);
+        if (EDGE_CANARY_SIGNAL_RE.test(normPath + '\n' + commentFree) && EDGE_HTTP_PROBE_RE.test(stripped)) {
+          if (EDGE_HEADER_CHECK_RE.test(commentFree) && HTML_ROUTE_PROBE_RE.test(commentFree)) {
+            const hasMetadata = METADATA_ROUTE_PROBE_RE.test(commentFree);
+            const hasNotFound = NOT_FOUND_ROUTE_PROBE_RE.test(commentFree);
+            if (!hasMetadata || !hasNotFound) {
+              const missing: string[] = [];
+              if (!hasMetadata) missing.push('/robots.txt or /sitemap.xml');
+              if (!hasNotFound) missing.push('/404.html or /404');
+              findings.push({
+                id: `incomplete-edge-header-canary-${normPath}`,
+                auditorId: AUDITOR_ID,
+                bugClass: 'incomplete-edge-header-canary-paths',
+                severity: 'P1',
+                title: `Edge header canary omits ${missing.join(' and ')} in ${normPath}`,
+                detail:
+                  'Live edge header canaries that probe only primary HTML pages miss stale Permissions-Policy tokens on /robots.txt and missing Cache-Control: no-store headers on /404.html redirects.',
+                evidence: `Canary probes HTML routes in ${normPath} without checking ${missing.join(' and ')}`,
+                filePath: normPath,
+                line: 1,
+                recommendation:
+                  'Include /robots.txt (or /sitemap.xml) and both /404.html and /404 in live edge header canary checks.'
+              });
+            }
+          }
+
+          // 1. canary-silent-subpath-strip: URL.origin discards requested pathname + query string
+          const originStripMatch = /new\s+URL\s*\([^)]*\)\s*\.origin\b/.exec(stripped) ??
+            (/\bnormalize(?:Base)?Url\b[\s\S]{0,220}\.origin\b/.exec(stripped));
+          if (originStripMatch && URL_ORIGIN_STRIP_RE.test(originStripMatch[0]) && !SUBPATH_PRESERVED_RE.test(stripped)) {
+            const line = findLineNumber(stripped, originStripMatch.index);
             findings.push({
-              id: `incomplete-edge-header-canary-${normPath}`,
+              id: `canary-silent-subpath-strip-${normPath}`,
               auditorId: AUDITOR_ID,
-              bugClass: 'incomplete-edge-header-canary-paths',
+              bugClass: 'canary-silent-subpath-strip',
               severity: 'P1',
-              title: `Edge header canary omits ${missing.join(' and ')} in ${normPath}`,
+              title: `Live canary silently strips subpath and query string in ${normPath}`,
               detail:
-                'Live edge header canaries that probe only primary HTML pages miss stale Permissions-Policy tokens on /robots.txt and missing Cache-Control: no-store headers on /404.html redirects.',
-              evidence: `Canary probes HTML routes in ${normPath} without checking ${missing.join(' and ')}`,
+                'Extracting only URL.origin drops pathname and query parameters, causing the live canary to probe "/" instead of the requested subpath or filtered route.',
+              evidence: `URL.origin extraction without pathname/search preservation in ${normPath} (line ${line})`,
               filePath: normPath,
-              line: 1,
+              line,
               recommendation:
-                'Include /robots.txt (or /sitemap.xml) and both /404.html and /404 in live edge header canary checks.'
+                'Preserve parsed.pathname and parsed.search for the primary target probe while keeping parsed.origin strictly for origin-level probes (/robots.txt, /404.html, nested 404).'
+            });
+          }
+
+          // 2. canary-frame-ancestors-wildcard-clickjacking: naive /frame-ancestors/ check passes wildcard *
+          const naiveFaMatch = NAIVE_FRAME_ANCESTORS_RE.exec(commentFree);
+          if (
+            naiveFaMatch &&
+            !FRAME_ANCESTORS_WILDCARD_GUARD_RE.test(commentFree) &&
+            !/frameAncestors\.includes\s*\(\s*['"`]\*['"`]\s*\)/.test(commentFree)
+          ) {
+            const line = findLineNumber(commentFree, naiveFaMatch.index);
+            findings.push({
+              id: `canary-frame-ancestors-wildcard-clickjacking-${normPath}`,
+              auditorId: AUDITOR_ID,
+              bugClass: 'canary-frame-ancestors-wildcard-clickjacking',
+              severity: 'P1',
+              title: `Live canary accepts wildcard CSP frame-ancestors * in ${normPath}`,
+              detail:
+                'Checking only whether the CSP header mentions "frame-ancestors" treats permissive "frame-ancestors *" as valid clickjacking protection.',
+              evidence: `Naive frame-ancestors presence check without wildcard rejection in ${normPath} (line ${line})`,
+              filePath: normPath,
+              line,
+              recommendation:
+                'Parse CSP directives with parseCspDirectives() (W3C first-wins) and fail if frame-ancestors contains "*".'
+            });
+          }
+
+          // 3. canary-static-html-misses-dynamic-third-party: static-only HTML parse claims zero 3rd-party resources
+          const zeroClaimMatch = ZERO_THIRD_PARTY_CLAIM_RE.exec(commentFree);
+          if (
+            zeroClaimMatch &&
+            STATIC_HTML_SUBRESOURCE_RE.test(commentFree) &&
+            !DYNAMIC_THIRD_PARTY_CHECK_RE.test(commentFree)
+          ) {
+            const line = findLineNumber(commentFree, zeroClaimMatch.index);
+            findings.push({
+              id: `canary-static-html-misses-dynamic-third-party-${normPath}`,
+              auditorId: AUDITOR_ID,
+              bugClass: 'canary-static-html-misses-dynamic-third-party',
+              severity: 'P1',
+              title: `Static-HTML third-party canary misses runtime external origins in ${normPath}`,
+              detail:
+                'Parsing only initial HTML <script src> and <link rel="stylesheet"> tags misses JS-injected external scripts, dynamic imports, and modulepreload/preconnect third-party origins.',
+              evidence: `Static HTML subresource check reports zero third-party origins without dynamic loader or runtime origin checks in ${normPath} (line ${line})`,
+              filePath: normPath,
+              line,
+              recommendation:
+                'Inspect modulepreload/preload/preconnect links, inline dynamic script loaders, and accept runtimeThirdPartyOrigins from a live browser sweep (or disclose static-only scope honestly).'
+            });
+          }
+
+          // 4. canary-antibot-interstitial-false-signal: HTTP-200 HTML canary without WAF/Fastly challenge check
+          const http200Match = HTTP_200_HTML_CHECK_RE.exec(stripped);
+          const checksHtmlResponse =
+            /\bhtml\b|text\/html|<script|<link|frame-ancestors|content-security-policy/i.test(commentFree);
+          if (http200Match && checksHtmlResponse && !ANTIBOT_INTERSTITIAL_GUARD_RE.test(commentFree)) {
+            const line = findLineNumber(stripped, http200Match.index);
+            findings.push({
+              id: `canary-antibot-interstitial-false-signal-${normPath}`,
+              auditorId: AUDITOR_ID,
+              bugClass: 'canary-antibot-interstitial-false-signal',
+              severity: 'P1',
+              title: `Live canary lacks HTTP-200 anti-bot interstitial detection in ${normPath}`,
+              detail:
+                'Checking only HTTP status 200 lets Cloudflare, AWS WAF, DataDome, PerimeterX, or Fastly (/_fs-ch-) bot-challenge interstitials produce false-green header and SRI results.',
+              evidence: `HTTP 200 HTML response parsed without anti-bot/challenge interstitial guard in ${normPath} (line ${line})`,
+              filePath: normPath,
+              line,
+              recommendation:
+                'Inspect response headers and HTML body with detectAntiBotInterstitial() before trusting HTTP 200 HTML content for header or SRI checks.'
             });
           }
         }

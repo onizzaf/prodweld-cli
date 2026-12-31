@@ -267,6 +267,7 @@ interface RobotsRule {
 
 interface ParsedRobotsDocument {
   groups: Map<string, RobotsRule[]>;
+  crawlDelays: Map<string, number>;
   contentSignals: string[];
 }
 
@@ -387,6 +388,7 @@ function parseRobotsTxt(rawBody: string): ParsedRobotsDocument {
   const lines = capped.split(/\r\n|\r|\n/);
 
   const groups = new Map<string, RobotsRule[]>();
+  const crawlDelays = new Map<string, number>();
   const contentSignals: string[] = [];
 
   let currentAgents: string[] = [];
@@ -452,10 +454,16 @@ function parseRobotsTxt(rawBody: string): ParsedRobotsDocument {
       }
     } else if (field === 'crawl-delay') {
       hasSeenNonUaInGroup = true;
+      const delay = Number.parseFloat(value);
+      if (Number.isFinite(delay) && delay > 0) {
+        for (const agent of currentAgents) {
+          crawlDelays.set(agent, delay);
+        }
+      }
     }
   }
 
-  return { groups, contentSignals };
+  return { groups, crawlDelays, contentSignals };
 }
 
 function parseContentSignalDirectives(rawValues: readonly string[]): ContentSignalDirectives {
@@ -600,6 +608,46 @@ function evaluateRulesForPath(
   return {
     allowed: bestMatch.kind === 'allow',
     matchedRule: `${bestMatch.kind === 'allow' ? 'Allow' : 'Disallow'}: ${bestMatch.rawPattern}`
+  };
+}
+
+export interface RobotsAgentEvaluation {
+  allowed: boolean;
+  matchedRule: string | null;
+  crawlDelaySec?: number;
+}
+
+/**
+ * Evaluates whether a given user-agent is allowed to fetch `targetPath` per RFC 9309,
+ * matching the exact agent group first and falling back to `*`. Also returns any positive
+ * `Crawl-delay` value declared in the matched group.
+ */
+export function evaluateRobotsTxtForAgent(
+  robotsBody: string,
+  userAgent: string,
+  targetPath = '/'
+): RobotsAgentEvaluation {
+  if (!robotsBody || !robotsBody.trim()) {
+    return { allowed: true, matchedRule: null };
+  }
+  const parsed = parseRobotsTxt(robotsBody);
+  const agentKey = userAgent.trim().toLowerCase();
+  const matchedKey = parsed.groups.has(agentKey)
+    ? agentKey
+    : parsed.groups.has('*')
+      ? '*'
+      : undefined;
+  if (!matchedKey) {
+    return { allowed: true, matchedRule: null };
+  }
+  const rules = parsed.groups.get(matchedKey) ?? [];
+  const canonicalPath = canonicalizeRobotsValue(targetPath || '/');
+  const outcome = evaluateRulesForPath(rules, canonicalPath);
+  const crawlDelaySec = parsed.crawlDelays.get(matchedKey) ?? parsed.crawlDelays.get('*');
+  return {
+    allowed: outcome.allowed,
+    matchedRule: outcome.matchedRule,
+    ...(crawlDelaySec !== undefined ? { crawlDelaySec } : {})
   };
 }
 

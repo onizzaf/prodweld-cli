@@ -1,4 +1,5 @@
-import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
+import { parseSourceFile, type ParsedSourceFile } from '../../analysis/astHelper.js';
+import type { ArcContextGraphV2, AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
 import { hostHeaderRebindingChecks } from './checks/hostHeaderRebindingChecks.js';
 import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
 import { getStrippedCode } from './lexingHelpers.js';
@@ -23,7 +24,197 @@ function findLineNumber(content: string, index: number): number {
   return line;
 }
 
-const CORS_WILDCARD_RE = /Access-Control-Allow-Origin['"]?\s*[:=,]\s*['"]\*['"]|\borigin\s*:\s*(?:['"]\*['"]|true)/i;
+const CORS_WILDCARD_RE = /Access-Control-Allow-Origin['"]?\s*[:=,]\s*['"]\*['"]|\borigin\s*:\s*(?:['"]\*['"]|true)/gi;
+const LOOPBACK_LITERAL_RE =
+  /^(?:https?:\/\/)?(?:localhost|127\.0\.0\.1|\[?::1\]?)(?::\d+)?\/?$/i;
+const LOOPBACK_HELPER_NAME_RE = /^isLoopback(?:Host|Hostname|Address|Origin|Ip)?$/i;
+
+function isFunctionBoundaryNode(ts: any, node: any): boolean {
+  return (
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node) ||
+    ts.isConstructorDeclaration(node)
+  );
+}
+
+function isLoopbackStringLiteral(ts: any, node: any): boolean {
+  return (
+    (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
+    LOOPBACK_LITERAL_RE.test(node.text.trim())
+  );
+}
+
+const DISALLOWED_LOOPBACK_CALL_RE = /^(?:replace|replaceAll)$/i;
+
+function unwrapLoopbackWrapperExpr(ts: any, rawNode: any): any {
+  let node = rawNode;
+  while (
+    node &&
+    (ts.isParenthesizedExpression(node) ||
+      ts.isNonNullExpression(node) ||
+      ts.isAsExpression(node) ||
+      ts.isTypeAssertionExpression(node) ||
+      (typeof ts.isSatisfiesExpression === 'function' && ts.isSatisfiesExpression(node)))
+  ) {
+    node = node.expression;
+  }
+  return node;
+}
+
+function isSafeLoopbackCallArg(ts: any, rawArg: any): boolean {
+  const arg = unwrapLoopbackWrapperExpr(ts, rawArg);
+  if (!arg) return false;
+  if (ts.isNumericLiteral(arg)) return true;
+  if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
+    return !isLoopbackStringLiteral(ts, arg);
+  }
+  return isSafeLoopbackSubjectExpr(ts, arg);
+}
+
+function isSafeLoopbackSubjectExpr(ts: any, rawNode: any): boolean {
+  const node = unwrapLoopbackWrapperExpr(ts, rawNode);
+  if (!node) return false;
+  // Reject fallback/ternary/negation/literal expressions like `(host || 'localhost')` or `'localhost'`.
+  if (ts.isIdentifier(node)) return true;
+  if (ts.isPropertyAccessExpression(node)) {
+    return isSafeLoopbackSubjectExpr(ts, node.expression);
+  }
+  if (ts.isElementAccessExpression(node)) {
+    return (
+      isSafeLoopbackSubjectExpr(ts, node.expression) &&
+      isSafeLoopbackCallArg(ts, node.argumentExpression)
+    );
+  }
+  if (ts.isCallExpression(node)) {
+    const callee = unwrapLoopbackWrapperExpr(ts, node.expression);
+    if (!callee) return false;
+    if (ts.isPropertyAccessExpression(callee)) {
+      if (DISALLOWED_LOOPBACK_CALL_RE.test(callee.name.text)) return false;
+      if (!isSafeLoopbackSubjectExpr(ts, callee.expression)) return false;
+    } else if (ts.isElementAccessExpression(callee)) {
+      const arg = unwrapLoopbackWrapperExpr(ts, callee.argumentExpression);
+      if (!arg || (!ts.isStringLiteral(arg) && !ts.isNoSubstitutionTemplateLiteral(arg))) {
+        // Reject dynamic bracket method calls like `host[methodName](...)`.
+        return false;
+      }
+      if (DISALLOWED_LOOPBACK_CALL_RE.test(arg.text)) {
+        return false;
+      }
+      if (!isSafeLoopbackSubjectExpr(ts, callee.expression)) return false;
+    } else if (!isSafeLoopbackSubjectExpr(ts, callee)) {
+      return false;
+    }
+    return node.arguments.every((arg: any) => isSafeLoopbackCallArg(ts, arg));
+  }
+  return false;
+}
+
+function isPositiveLoopbackConditionAst(ts: any, cond: any): boolean {
+  let node = cond;
+  while (ts.isParenthesizedExpression(node)) {
+    node = node.expression;
+  }
+  // Never allow negated, ternary, OR, or nullish-coalescing conditions to bypass the guard.
+  if (ts.isBinaryExpression(node)) {
+    const op = node.operatorToken.kind;
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+      return (
+        isPositiveLoopbackConditionAst(ts, node.left) ||
+        isPositiveLoopbackConditionAst(ts, node.right)
+      );
+    }
+    if (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken) {
+      let left = node.left;
+      let right = node.right;
+      while (ts.isParenthesizedExpression(left)) left = left.expression;
+      while (ts.isParenthesizedExpression(right)) right = right.expression;
+      if (isLoopbackStringLiteral(ts, right) && isSafeLoopbackSubjectExpr(ts, left)) {
+        return true;
+      }
+      if (isLoopbackStringLiteral(ts, left) && isSafeLoopbackSubjectExpr(ts, right)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (ts.isCallExpression(node)) {
+    const callee = node.expression;
+    if (
+      ts.isIdentifier(callee) &&
+      LOOPBACK_HELPER_NAME_RE.test(callee.text) &&
+      node.arguments.length >= 1 &&
+      isSafeLoopbackSubjectExpr(ts, node.arguments[0])
+    ) {
+      return true;
+    }
+    if (ts.isPropertyAccessExpression(callee)) {
+      if (
+        LOOPBACK_HELPER_NAME_RE.test(callee.name.text) &&
+        node.arguments.length >= 1 &&
+        isSafeLoopbackSubjectExpr(ts, node.arguments[0])
+      ) {
+        return true;
+      }
+      if (
+        callee.name.text === 'includes' &&
+        ts.isArrayLiteralExpression(callee.expression) &&
+        callee.expression.elements.length > 0 &&
+        callee.expression.elements.every((el: any) => isLoopbackStringLiteral(ts, el)) &&
+        node.arguments.length === 1 &&
+        isSafeLoopbackSubjectExpr(ts, node.arguments[0])
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
+function isInsideLoopbackCorsGuardAst(parsed: ParsedSourceFile | null, matchIndex: number): boolean {
+  if (!parsed) return false;
+  const { ts, sourceFile } = parsed;
+  const ancestors: any[] = [];
+  const locate = (node: any): boolean => {
+    const start = node.getStart(sourceFile);
+    const end = node.getEnd();
+    if (matchIndex < start || matchIndex >= end) return false;
+    ancestors.push(node);
+    let foundChild = false;
+    ts.forEachChild(node, (child: any) => {
+      if (!foundChild && locate(child)) {
+        foundChild = true;
+      }
+    });
+    return true;
+  };
+  if (!locate(sourceFile) || ancestors.length === 0) return false;
+
+  for (let i = ancestors.length - 2; i >= 0; i--) {
+    const anc = ancestors[i]!;
+    if (isFunctionBoundaryNode(ts, anc)) {
+      return false;
+    }
+    if (ts.isIfStatement(anc)) {
+      const child = ancestors[i + 1]!;
+      if (child === anc.thenStatement && isPositiveLoopbackConditionAst(ts, anc.expression)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+const CLIENT_HTTP_WRAPPER_DESTRUCTIVE_RE =
+  /\b(?:apiClient|httpClient|restClient|fetchClient|axios|ky|got|superagent)\s*\.\s*(?:delete|update|patch|put)\s*\(/gi;
+const CLIENT_HOOK_PATH_RE = /(?:^|\/)(?:hooks|queries|mutations)\/use[A-Z]\w*\.[cm]?[jt]sx?$/i;
+const REACT_QUERY_HOOK_RE = /\b(?:useMutation|useQuery|useInfiniteQuery)\s*\(/;
+const REAL_DB_MUTATION_RE =
+  /\b(?:prisma|drizzle|knex|sequelize|mongoose|kysely|tx|trx|db)\s*\.\s*(?:\$executeRaw|\$queryRaw|(?:delete|update|deleteMany|updateMany|destroy|exec|raw)\s*\(|[a-zA-Z0-9_]+\s*\.\s*(?:delete|update|deleteMany|updateMany|destroy)\s*\()|\b(?:knex|db)\s*\([^)]*\)[\s\S]{0,200}\.(?:delete|del|update)\s*\(|\bDELETE\s+FROM\b|\bUPDATE\s+[a-zA-Z0-9_."]+\s+SET\b|\bsupabase\s*\.\s*from\s*\([^)]*\)[\s\S]{0,120}\.(?:delete|update)\s*\(/i;
 const CORS_CREDS_RE = /Access-Control-Allow-Credentials['"]?\s*[:=,]\s*['"]true['"]|\bcredentials\s*:\s*true/i;
 const LLM_HOST_RE = /\b(?:api\.openai\.com|api\.anthropic\.com|generativelanguage\.googleapis\.com|openrouter\.ai)\b/i;
 const DANGEROUS_ALLOW_BROWSER_RE = /\bdangerouslyAllowBrowser\s*:\s*true\b/;
@@ -40,7 +231,7 @@ const NON_HTTP_SERVER_HELPER_RE =
 const OUTBOUND_BASIC_AUTH_LOGIN_PROP_RE =
   /\b(?:config|cfg|opts|options|creds|credentials|basicAuth|authConfig)\s*\.\s*login\b|\b(?:config|cfg|opts|options|creds|credentials|basicAuth|authConfig)\s*=\s*\{\s*login\s*:[^}\n]*|\{\s*login\s*:\s*(?:config|cfg|opts|options|creds|credentials|basicAuth|authConfig|process\.env)\b[^}\n]*/gi;
 const RATE_LIMIT_RE = /\b(?:ratelimit|rateLimit|rate_limit|rate-limit|throttle|upstash|limiter|Ratelimit)\b/;
-const DESTRUCTIVE_DB_RE = /\.(?:delete|update)\s*\(|DELETE\s+FROM\b|\bUPDATE\s+[a-zA-Z0-9_."]+\s+SET\b/i;
+const DESTRUCTIVE_DB_RE = /\.(?:delete|del|update)\s*\(|DELETE\s+FROM\b|\bUPDATE\s+[a-zA-Z0-9_."]+\s+SET\b/i;
 const PARAM_ID_RE = /\b(?:req\.params\.id|params\.id|req\.body\.id|body\.id)\b/;
 const OWNER_SCOPE_RE = /\b(?:userId|ownerId|user_id|owner_id|session|auth\.uid|req\.user|actorId|tenantId)\b/;
 const CALLER_MUTATION_ID_RE =
@@ -54,6 +245,45 @@ const O1_EVICTION_GUARD_RE = /\.keys\(\)\.next\(\)\.value|\blru-cache\b|\bLRUCac
 const MAP_CAP_RE = /\b(?:MAX_BUCKETS|maxBuckets|MAX_ENTRIES|maxEntries|MAX_KEYS|maxKeys)\b|\.size\s*[>=]/;
 const USE_CLIENT_RE = /^\s*['"]use client['"]/m;
 const USE_SERVER_RE = /^\s*['"]use server['"]/m;
+
+function hasDefaultHttpHandlerExport(code: string): boolean {
+  const hasBroadHttpSignal =
+    /\b(?:req|request|res|response|NextRequest|NextResponse|NextApiRequest|NextApiResponse|Response\.json|new\s+Response)\b/.test(
+      code
+    );
+  if (!hasBroadHttpSignal) return false;
+  if (
+    /\bexport\s+default\s+(?:async\s+)?(?:function\b|\()|\bmodule\.exports\s*=\s*(?:async\s+)?(?:function\b|\()/.test(
+      code
+    )
+  ) {
+    return true;
+  }
+  const hasStrictHttpHandlerSignal =
+    /\b(?:NextRequest|NextResponse|NextApiRequest|NextApiResponse|Response\.json|new\s+Response)\b|\(\s*(?:req|request)\b[^)\n]{0,80}\b(?:res|response)\b|\b(?:req|request)\s*:\s*(?:Request|NextRequest|NextApiRequest|IncomingMessage|FastifyRequest)\b/.test(
+      code
+    );
+  if (!hasStrictHttpHandlerSignal) return false;
+  if (
+    /\bexport\s+default\s+(?!class\b)[A-Za-z_$][\w$]*\s*\(|\bmodule\.exports\s*=\s*(?!class\b)[A-Za-z_$][\w$]*\s*\(/.test(
+      code
+    )
+  ) {
+    return true;
+  }
+  const identMatch =
+    /\bexport\s+default\s+(?!class\b)([A-Za-z_$][\w$]*)\s*(?:;|$)|\bmodule\.exports\s*=\s*(?!class\b)([A-Za-z_$][\w$]*)\s*(?:;|$)/m.exec(
+      code
+    );
+  if (identMatch) {
+    const ident = identMatch[1] ?? identMatch[2] ?? '';
+    const esc = ident.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (ident && !new RegExp(`\\bclass\\s+${esc}\\b`).test(code)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export const auditor: ProdWeldRepoAuditor = {
   id: 'api-abuse-cors',
@@ -72,9 +302,31 @@ export const auditor: ProdWeldRepoAuditor = {
   async run(ctx) {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
+    const arcV2 = ctx.appContext as Partial<ArcContextGraphV2> | undefined;
+    const hasGlobalRateLimit = Boolean(ctx.appContext?.globalSecurity.hasGlobalRateLimit);
+
+    // Pre-index ArcContext v2 route auth & public-readonly metadata by normalized filePath
+    const routesByFile = new Map<
+      string,
+      Array<{ authGuardValid: boolean; isPublicAllowlisted: boolean; isMutation: boolean }>
+    >();
+    for (const r of arcV2?.routes ?? []) {
+      const norm = r.filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+      let list = routesByFile.get(norm);
+      if (!list) {
+        list = [];
+        routesByFile.set(norm, list);
+      }
+      list.push({
+        authGuardValid: Boolean(r.authGuardValid),
+        isPublicAllowlisted: Boolean(r.isPublicAllowlisted),
+        isMutation: Boolean(r.isMutation) || /^(?:POST|PUT|PATCH|DELETE)$/i.test(r.method)
+      });
+    }
 
     for (const file of getProductionFiles(ctx)) {
-      const lower = file.relPath.toLowerCase();
+      const normPath = file.relPath.replace(/\\/g, '/');
+      const lower = normPath.toLowerCase();
       if (SKIP_API_FILE_RE.test(lower)) {
         continue;
       }
@@ -83,13 +335,45 @@ export const auditor: ProdWeldRepoAuditor = {
       checksEvaluated++;
       const text = file.readText();
       if (!text) continue;
+      const normRel = file.relPath.replace(/\\/g, '/').replace(/^\.\//, '');
+      const fileRoutes = routesByFile.get(normRel);
+      const allRoutesPublicReadOnly = Boolean(
+        fileRoutes &&
+          fileRoutes.length > 0 &&
+          fileRoutes.every((r) => r.isPublicAllowlisted && !r.isMutation)
+      );
+      const allRoutesHaveVerifiedAuth = Boolean(
+        fileRoutes &&
+          fileRoutes.length > 0 &&
+          fileRoutes.every((r) => r.authGuardValid)
+      );
 
-      // 1. Wildcard CORS (exempt non-credentialed public read-only routes & dev build configs)
-      const corsMatch = CORS_WILDCARD_RE.exec(text);
+      const codeNoComments = getStrippedCode(file);
+
+      // 1. Wildcard CORS (exempt non-credentialed public read-only routes, dev build configs, and strictly loopback-guarded branches)
+      const hasCreds = CORS_CREDS_RE.test(codeNoComments);
+      CORS_WILDCARD_RE.lastIndex = 0;
+      let corsMatch: RegExpExecArray | null = null;
+      let rawCorsMatch: RegExpExecArray | null;
+      let parsedAst: ParsedSourceFile | null | undefined;
+      while ((rawCorsMatch = CORS_WILDCARD_RE.exec(codeNoComments)) !== null) {
+        if (!hasCreds) {
+          if (parsedAst === undefined) {
+            parsedAst = parseSourceFile(file.relPath, text);
+          }
+          if (isInsideLoopbackCorsGuardAst(parsedAst, rawCorsMatch.index)) {
+            continue;
+          }
+        }
+        corsMatch = rawCorsMatch;
+        break;
+      }
       if (corsMatch) {
-        const hasCreds = CORS_CREDS_RE.test(text);
         const isDevConfig = DEV_CONFIG_FILE_RE.test(lower);
-        const isPublicReadOnly = PUBLIC_READONLY_CORS_ROUTE_RE.test(file.relPath) || PUBLIC_READONLY_CORS_ROUTE_RE.test(text);
+        const isPublicReadOnly =
+          PUBLIC_READONLY_CORS_ROUTE_RE.test(normPath) ||
+          PUBLIC_READONLY_CORS_ROUTE_RE.test(codeNoComments) ||
+          allRoutesPublicReadOnly;
         if (hasCreds || (!isDevConfig && !isPublicReadOnly)) {
           findings.push({
             id: `cors-wildcard-${file.relPath}`,
@@ -148,25 +432,25 @@ export const auditor: ProdWeldRepoAuditor = {
       }
 
       // 3 & 4. API route & Server Action abuse controls
-      const codeNoComments = getStrippedCode(file);
       const hasHttpVerbExport =
-        /\bexport\s+(?:async\s+)?function\s+(?:GET|POST|PUT|PATCH|DELETE|action)\b|\bexport\s+const\s+(?:GET|POST|PUT|PATCH|DELETE|action)\s*=/.test(
+        /\bexport\s+(?:async\s+)?function\s+(?:GET|POST|PUT|PATCH|DELETE|action)\b|\bexport\s+const\s+(?:GET|POST|PUT|PATCH|DELETE|action)\b(?:\s*:\s*[^=;\n]+)?\s*=/.test(
           codeNoComments
         );
       const isUiRouteComponent =
         /\.(?:tsx|jsx)$/.test(lower) && !isUseServer && !hasHttpVerbExport;
-      if ((API_ROUTE_RE.test(file.relPath) || isUseServer) && !isClientFile && !isUiRouteComponent) {
+      if ((API_ROUTE_RE.test(normPath) || isUseServer) && !isClientFile && !isUiRouteComponent) {
         const definesEmailHelper =
-          /\bexport\s+(?:default\s+)?(?:async\s+)?function\s+(?:render[A-Z]\w*Email|sendWelcomeEmail)\b|\bexport\s+const\s+(?:render[A-Z]\w*Email|sendWelcomeEmail)\s*=/.test(
+          /\bexport\s+(?:default\s+)?(?:async\s+)?function\s+(?:render[A-Z]\w*Email|sendWelcomeEmail)\b|\bexport\s+const\s+(?:render[A-Z]\w*Email|sendWelcomeEmail)\b(?:\s*:\s*[^=;\n]+)?\s*=/.test(
             codeNoComments
           );
         const isHttpRouteHandler =
           hasHttpVerbExport ||
-          /\bexport\s+default\s+(?:async\s+)?function\s+handler\b|\b(?:router|app)\.(?:get|post|put|patch|delete)\s*\(/i.test(
+          /\bexport\s+(?:default\s+)?(?:async\s+)?function\s+(?:handler|onRequest\w*)\b|\bexport\s+const\s+(?:handler|onRequest\w*)\b(?:\s*:\s*[^=;\n]+)?\s*=|\b(?:[A-Za-z_$][\w$]*(?:Router|App|Server)|router|app|server|fastify|hono)\.(?:get|post|put|patch|delete|all|route)\s*\(|\b(?:defineEventHandler|eventHandler|Deno\.serve|Bun\.serve)\s*\(|\bexport\s+default\s*\{[\s\S]{0,120}\b(?:async\s+)?fetch\s*\(/.test(
             codeNoComments
-          );
+          ) ||
+          hasDefaultHttpHandlerExport(codeNoComments);
         const isNonHttpHelper =
-          NON_HTTP_SERVER_HELPER_RE.test(file.relPath) || (definesEmailHelper && !isHttpRouteHandler);
+          NON_HTTP_SERVER_HELPER_RE.test(normPath) || (definesEmailHelper && !isHttpRouteHandler);
         const sanitizedForSensitive = codeNoComments
           .replace(CONSOLE_LOG_CALL_RE, (m) => m.replace(/[^\r\n]/g, ' '))
           .replace(PROSE_MSG_PROP_RE, (m) => m.replace(/[^\r\n]/g, ' '))
@@ -174,8 +458,11 @@ export const auditor: ProdWeldRepoAuditor = {
           .replace(REGEX_LOGIN_PATH_RE, (m) => m.replace(/[^\r\n]/g, ' '))
           .replace(TS_ACTION_UNION_RE, (m) => m.replace(/[^\r\n]/g, ' '))
           .replace(OUTBOUND_BASIC_AUTH_LOGIN_PROP_RE, (m) => m.replace(/[^\r\n]/g, ' '));
-        const sensitiveMatch = !isNonHttpHelper ? SENSITIVE_ROUTE_RE.exec(sanitizedForSensitive) : null;
-        if (sensitiveMatch && !RATE_LIMIT_RE.test(codeNoComments)) {
+        const sensitiveMatch =
+          !isNonHttpHelper && (isHttpRouteHandler || isUseServer)
+            ? SENSITIVE_ROUTE_RE.exec(sanitizedForSensitive)
+            : null;
+        if (sensitiveMatch && !RATE_LIMIT_RE.test(codeNoComments) && !hasGlobalRateLimit) {
           findings.push({
             id: `missing-ratelimit-${file.relPath}`,
             auditorId: 'api-abuse-cors',
@@ -190,7 +477,16 @@ export const auditor: ProdWeldRepoAuditor = {
           });
         }
 
-        const destructiveMatch = DESTRUCTIVE_DB_RE.exec(codeNoComments);
+        const codeWithoutClientHttp = codeNoComments.replace(CLIENT_HTTP_WRAPPER_DESTRUCTIVE_RE, (m) =>
+          m.replace(/[^\r\n]/g, ' ')
+        );
+        const hasRealDbMutation = REAL_DB_MUTATION_RE.test(codeWithoutClientHttp);
+        const isClientQueryHook =
+          !isUseServer &&
+          !isHttpRouteHandler &&
+          !hasRealDbMutation &&
+          (CLIENT_HOOK_PATH_RE.test(normPath) || REACT_QUERY_HOOK_RE.test(codeNoComments));
+        const destructiveMatch = isClientQueryHook ? null : DESTRUCTIVE_DB_RE.exec(codeWithoutClientHttp);
         const isStripeApiOnlyUpdate =
           destructiveMatch !== null &&
           /\bstripe\.subscriptions\.(?:update|cancel)\s*\(/.test(
@@ -203,9 +499,10 @@ export const auditor: ProdWeldRepoAuditor = {
         const isUnauthCallerIdIdor =
           destructiveMatch &&
           !isStripeApiOnlyUpdate &&
-          !WEBHOOK_OR_CRON_ROUTE_RE.test(file.relPath) &&
+          !WEBHOOK_OR_CRON_ROUTE_RE.test(normPath) &&
           CALLER_MUTATION_ID_RE.test(codeNoComments) &&
-          !ROUTE_AUTH_PRESENT_RE.test(codeNoComments);
+          !ROUTE_AUTH_PRESENT_RE.test(codeNoComments) &&
+          !allRoutesHaveVerifiedAuth;
         if (destructiveMatch && (isParamIdIdor || isUnauthCallerIdIdor)) {
           findings.push({
             id: `idor-${file.relPath}`,

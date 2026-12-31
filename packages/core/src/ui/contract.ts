@@ -221,10 +221,13 @@ export interface AutofixPreviewRequest {
   repoPath: string;
   bugClass?: string;
   codemodId?: string;
+  recipeId?: string;
 }
 
 export interface AutofixProposalDto {
   codemodId: string;
+  kind?: 'codemod' | 'recipe';
+  recipeId?: string;
   filePath: string;
   bugClass: string;
   description: string;
@@ -235,18 +238,27 @@ export interface AutofixProposalDto {
 
 export interface AutofixPreviewResponse {
   proposals: AutofixProposalDto[];
+  planDigest?: string;
+  recipeIds?: string[];
 }
 
 export interface AutofixApplyRequest {
   repoPath: string;
   codemodId?: string;
+  recipeId?: string;
+  recipeIds?: string[];
   bugClass?: string;
+  planDigest?: string;
 }
 
 export interface AutofixApplyResponse {
   accepted: boolean;
   appliedToTarget: boolean;
   rolledBack: boolean;
+  outcome?: string;
+  journalId?: string;
+  planDigest?: string;
+  appliedRecipeIds?: string[];
   reason: string;
   scoreBefore: number;
   scoreAfter: number;
@@ -255,6 +267,28 @@ export interface AutofixApplyResponse {
   chainZeroProven: boolean;
   resolvedFindingsCount: number;
   newRegressionsCount: number;
+}
+
+export interface AutofixRollbackRequest {
+  repoPath: string;
+  journalId: string;
+  force?: boolean;
+}
+
+export interface AutofixRollbackResponse {
+  ok: boolean;
+  outcome: string;
+  journalId: string;
+  restoredFiles: string[];
+  removedFiles: string[];
+  conflictedFiles: Array<{ relPath: string; hint: string }>;
+  reason: string;
+}
+
+export interface IntelRefreshResponse {
+  beacon: import('../feeds/cweTrendFeed.js').ArcBeaconSummary;
+  persisted: boolean;
+  loops: AutonomousLoopSummary;
 }
 
 export interface StartRunResponse {
@@ -467,6 +501,10 @@ export interface DashboardServerOptions {
   approvalsConfigPath?: string;
   approvalsHistoryPath?: string;
   approvalsCommandRunner?: import('./approvalsService.js').ApprovalCommandRunner;
+  /** Optional custom FeedHarvestManager (used by tests for deterministic fast harvest runs). */
+  feedHarvestManager?: import('./feedHarvestManager.js').FeedHarvestManager;
+  /** Optional custom fetch implementation for explicit on-demand ArcBeacon intel refresh (used by tests). */
+  beaconFetchFn?: typeof fetch;
   onLog?: (message: string) => void;
 }
 
@@ -548,7 +586,140 @@ export interface DiscoveryRunResponse {
   fusionProposals?: import('../exchange/fusionProposals.js').FusionChainProposal[];
 }
 
+export interface BridgeSyncResponse {
+  ok: boolean;
+  status: 'COMPLETED' | 'NO_PARTNERS';
+  ranAt: string;
+  durationMs: number;
+  sourcesScanned: string[];
+  gaps: {
+    filesScanned: number;
+    totalReceived: number;
+    ingestedNew: number;
+    mergedExisting: number;
+    aliasedToCatalog: number;
+    ignoredAlreadyClosed: number;
+    skippedCount: number;
+  };
+  fps: {
+    filesScanned: number;
+    totalReceived: number;
+    ingestedNew: number;
+    mergedExisting: number;
+    ignoredAlreadyClosed: number;
+    skippedCount: number;
+    openCount: number;
+    closedCount: number;
+    totalInInbox: number;
+  };
+  outputLines: string[];
+  feed?: import('../calibration/discoveryClassifier.js').DiscoveryFeed;
+}
+
 export type ScaffoldPreviewResponse = import('../loops/blindSpotScaffold.js').BlindSpotScaffoldPreview;
+
+export interface ScaffoldCreateResponse {
+  ok: true;
+  mode: 'new-auditor' | 'upgrade';
+  auditorId: string;
+  proprietaryName: string;
+  bugClass: string;
+  createdFiles: string[];
+  gitCommitted: false;
+  message: string;
+}
+
+export interface CandidateActionResponse {
+  ok: true;
+  candidateId: string;
+  gapId: string;
+  status: ExchangeGapStatus;
+  feed: import('../calibration/discoveryClassifier.js').DiscoveryFeed;
+  message: string;
+}
+
+export type FeedHarvestStepId =
+  | 'bridge-sync'
+  | 'oss-mine'
+  | 'corpus-harvest'
+  | 'feed-mine'
+  | 'fusion-mine'
+  | 'classify'
+  | 'fp-triage'
+  | 'promote-plan';
+
+export type FeedHarvestStepStatus =
+  | 'pending'
+  | 'running'
+  | 'ok'
+  | 'fallback'
+  | 'failed';
+
+export interface FeedHarvestStepState {
+  id: FeedHarvestStepId;
+  order: number;
+  label: string;
+  plainEnglish: string;
+  status: FeedHarvestStepStatus;
+  startedAt?: string;
+  completedAt?: string;
+  durationMs?: number;
+  summary?: string;
+  usedOfflineFallback?: boolean;
+}
+
+export interface FeedHarvestCountsSnapshot {
+  totalGaps: number;
+  openGaps: number;
+  implementedGaps: number;
+  openFps: number;
+  fusionProposals: number;
+  upgradeCandidates: number;
+  newAuditorCandidates: number;
+}
+
+export interface FeedHarvestReport {
+  jobId: string;
+  ranAt: string;
+  durationMs: number;
+  mode: 'online' | 'offline-fallback' | 'offline';
+  offlineFallbackTriggered: boolean;
+  additiveIntegrityOk: boolean;
+  additiveIntegrityNote: string;
+  before: FeedHarvestCountsSnapshot;
+  after: FeedHarvestCountsSnapshot;
+  warnings: string[];
+  steps: FeedHarvestStepState[];
+  upgradeCandidates: import('../calibration/discoveryClassifier.js').ClassifiedDiscoveryItem[];
+  newAuditorCandidates: import('../calibration/discoveryClassifier.js').ClassifiedDiscoveryItem[];
+}
+
+export interface FeedHarvestJobState {
+  jobId: string;
+  status: 'RUNNING' | 'COMPLETED' | 'FAILED';
+  requestedOnline: boolean;
+  mode: 'online' | 'offline-fallback' | 'offline';
+  offlineFallbackTriggered: boolean;
+  startedAt: string;
+  completedAt?: string;
+  currentStepIndex: number;
+  totalSteps: number;
+  steps: FeedHarvestStepState[];
+  report: FeedHarvestReport | null;
+  error?: string;
+}
+
+export interface FeedHarvestStatusResponse {
+  activeJobId: string | null;
+  job: FeedHarvestJobState | null;
+}
+
+export interface FeedHarvestStartResponse {
+  ok: true;
+  jobId: string;
+  status: 'RUNNING';
+  job: FeedHarvestJobState;
+}
 
 export class DashboardHttpError extends Error {
   readonly statusCode: number;

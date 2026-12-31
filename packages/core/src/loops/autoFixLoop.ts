@@ -4,11 +4,18 @@ import path from 'node:path';
 import {
   AUTOFIXABLE_BUG_CLASSES,
   DETERMINISTIC_CODEMOD_CATALOG,
-  planDeterministicCodemods,
   type DeterministicCodemodId
 } from '../autofix/codemodRegistry.js';
-import { runVerifiedAutoFixWithChainZeroGate } from '../autofix/verifiedFixRunner.js';
-import { collectRepoFiles, DEFAULT_IGNORE_DIRS, runAudit } from '../runner/runAudit.js';
+import {
+  MULTI_FILE_RECIPE_CATALOG,
+  type MultiFileRecipeId
+} from '../autofix/recipes/index.js';
+import {
+  planAutoFixBundle,
+  runVerifiedAutoFixWithChainZeroGate
+} from '../autofix/verifiedFixRunner.js';
+import { loadOrRefreshWarmContext } from '../mcp/warmContextCache.js';
+import { DEFAULT_IGNORE_DIRS, runAudit } from '../runner/runAudit.js';
 import type { AuditFinding } from '../types.js';
 
 export const DEFAULT_HEADERS_CONTENT = `/*
@@ -25,7 +32,8 @@ export interface MechanicalFixItem {
     | 'noopener-link'
     | 'security-headers'
     | 'html-baseline-meta'
-    | DeterministicCodemodId;
+    | DeterministicCodemodId
+    | MultiFileRecipeId;
   filePath: string;
   description: string;
 }
@@ -34,6 +42,9 @@ export interface AutoFixResult {
   mode: 'DRY_RUN' | 'APPLIED';
   plannedFixes: MechanicalFixItem[];
   appliedFixes: MechanicalFixItem[];
+  appliedRecipeIds?: MultiFileRecipeId[];
+  planDigest?: string;
+  journalId?: string;
   manualRequired: AuditFinding[];
   findingsBefore: number;
   findingsAfter?: number;
@@ -45,6 +56,11 @@ export interface AutoFixResult {
   verifiedByDiff?: boolean;
 }
 
+const ALL_AUTOFIXABLE_BUG_CLASSES = new Set<string>([
+  ...AUTOFIXABLE_BUG_CLASSES,
+  ...MULTI_FILE_RECIPE_CATALOG.flatMap((entry) => entry.bugClasses)
+]);
+
 function mapCodemodKind(id: DeterministicCodemodId): MechanicalFixItem['kind'] {
   if (id === 'gitignore-hardening') return 'gitignore';
   if (id === 'noopener-noreferrer-links') return 'noopener-link';
@@ -54,9 +70,9 @@ function mapCodemodKind(id: DeterministicCodemodId): MechanicalFixItem['kind'] {
 }
 
 /**
- * Loop 3: Deterministic Codemod & Target-Verified Chain-Zero Auto-Fix Loop.
- * Plans up to 18 zero-hallucination deterministic AST/config codemods; when `--apply`
- * is passed, verifies inside an isolated sandbox with target typecheck/tests + WeldDiff
+ * Loop 3: Deterministic Codemod, Multi-File Recipe & Target-Verified Chain-Zero Auto-Fix Loop.
+ * Plans zero-hallucination deterministic AST/config codemods + applicable Wave H multi-file recipes;
+ * when `--apply` is passed, verifies inside an isolated sandbox with target typecheck/tests + WeldDiff
  * Chain-Zero proof before committing atomically to the target workspace.
  */
 export async function runAutoFixLoop(opts: {
@@ -86,20 +102,38 @@ export async function runAutoFixLoop(opts: {
           }
         : {})
     });
-    const plannedFixes: MechanicalFixItem[] = verified.proposalsPlanned.map((p) => ({
-      kind: mapCodemodKind(p.codemodId),
-      filePath: p.filePath,
-      description: p.description
-    }));
-    const appliedFixes: MechanicalFixItem[] = verified.proposalsApplied.map((p) => ({
-      kind: mapCodemodKind(p.codemodId),
-      filePath: p.filePath,
-      description: p.description
-    }));
+    const recipePlannedFixes: MechanicalFixItem[] = (verified.recipeResults ?? []).flatMap((rr) =>
+      rr.edits.map((e) => ({
+        kind: rr.recipeId,
+        filePath: e.relPath,
+        description: e.description
+      }))
+    );
+    const plannedFixes: MechanicalFixItem[] = [
+      ...verified.proposalsPlanned.map((p) => ({
+        kind: mapCodemodKind(p.codemodId),
+        filePath: p.filePath,
+        description: p.description
+      })),
+      ...recipePlannedFixes
+    ];
+    const appliedFixes: MechanicalFixItem[] = [
+      ...verified.proposalsApplied.map((p) => ({
+        kind: mapCodemodKind(p.codemodId),
+        filePath: p.filePath,
+        description: p.description
+      })),
+      ...(verified.accepted ? recipePlannedFixes : [])
+    ];
     return {
       mode: 'APPLIED',
       plannedFixes,
       appliedFixes: verified.appliedToTarget ? appliedFixes : [],
+      ...(verified.appliedRecipeIds && verified.appliedRecipeIds.length > 0
+        ? { appliedRecipeIds: verified.appliedRecipeIds }
+        : {}),
+      planDigest: verified.planDigest,
+      ...(verified.journalId ? { journalId: verified.journalId } : {}),
       manualRequired: verified.diff.remainingFindings,
       findingsBefore: verified.diff.resolvedFindings.length + verified.diff.remainingFindings.length,
       findingsAfter: verified.diff.remainingFindings.length + verified.diff.newRegressions.length,
@@ -114,33 +148,46 @@ export async function runAutoFixLoop(opts: {
 
   const tmpScanRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'prodweld-autofix-'));
   try {
+    const warm = loadOrRefreshWarmContext(repoRoot, { ignoreDirs, ignoreFiles });
     const before = await runAudit({
       tier: 'fast',
       repoPath: repoRoot,
       ignoreDirs,
       ignoreFiles,
-      outDir: path.join(tmpScanRoot, 'before')
+      outDir: path.join(tmpScanRoot, 'before'),
+      warmContext: warm
     });
 
-    const files = collectRepoFiles(repoRoot, ignoreDirs, ignoreFiles);
-    const proposals = planDeterministicCodemods({
+    const bundle = await planAutoFixBundle({
       repoRoot,
-      files,
+      files: warm.files,
       findings: before.findings,
+      appContext: warm.appContext,
       staticDir: opts.staticDir
     });
+    const { proposals, recipeResults, planDigest } = bundle;
 
-    const plannedFixes: MechanicalFixItem[] = proposals.map((p) => ({
-      kind: mapCodemodKind(p.codemodId),
-      filePath: p.filePath,
-      description: p.description
-    }));
+    const plannedFixes: MechanicalFixItem[] = [
+      ...proposals.map((p) => ({
+        kind: mapCodemodKind(p.codemodId),
+        filePath: p.filePath,
+        description: p.description
+      })),
+      ...recipeResults.flatMap((rr) =>
+        rr.edits.map((e) => ({
+          kind: rr.recipeId,
+          filePath: e.relPath,
+          description: e.description
+        }))
+      )
+    ];
 
-    const manualRequired = before.findings.filter((f) => !AUTOFIXABLE_BUG_CLASSES.has(f.bugClass));
+    const manualRequired = before.findings.filter((f) => !ALL_AUTOFIXABLE_BUG_CLASSES.has(f.bugClass));
     return {
       mode: 'DRY_RUN',
       plannedFixes,
       appliedFixes: [],
+      planDigest,
       manualRequired,
       findingsBefore: before.findings.length,
       codemodsCatalogSize: DETERMINISTIC_CODEMOD_CATALOG.length,

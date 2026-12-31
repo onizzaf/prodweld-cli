@@ -249,9 +249,13 @@ export function ruleGapProposalToResearchSignal(
       ? diffHunks.vulnerableSnippet || diffHunks.fixedSnippet
       : rawExample;
 
-  // Non-code GHSA / feed / KEV advisories with only CVE/GHSA IDs or prose are explicitly marked needs-human-spec.
+  // Non-code GHSA / feed / KEV advisories with only CVE/GHSA/CWE IDs or prose are explicitly marked needs-human-spec.
+  // Split on delimiter tokens and validate each token independently for O(n) evaluation without nested quantifiers.
   const isAdvisorySource = /\b(?:ghsa|feed|kev|advisory)\b/i.test(gap.sourceTool);
-  const looksLikeAdvisoryIdOnly = /^(?:(?:CVE-\d{4}-\d+|GHSA-[a-z0-9-]+)(?:\s*[,;()]\s*|\s+)*)+$/i.test(example);
+  const advisoryTokens = example.split(/[\s,;()]+/).filter(Boolean);
+  const looksLikeAdvisoryIdOnly =
+    advisoryTokens.length > 0 &&
+    advisoryTokens.every((token) => /^(?:CVE-\d{4}-\d+|GHSA-[a-z0-9-]+|CWE-\d+)$/i.test(token));
 
   // Extract a real non-guard AST CallExpression sink from sanitizedExample; never silently promote a fake stub sink
   let detectedSink = '';

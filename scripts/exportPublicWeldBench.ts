@@ -20,6 +20,7 @@ import {
   WILSON_Z_95,
   type BinaryBenchmarkMetrics
 } from '../packages/core/src/calibration/benchmarkMetrics.js';
+import { DETERMINISTIC_CODEMOD_CATALOG } from '../packages/core/src/autofix/autofixCatalog.js';
 import { assertNoPrivateTerms } from '../packages/core/src/report/sanitization.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -139,6 +140,8 @@ export function buildPublicWeldBenchScorecard(repoRoot: string = REPO_ROOT): {
     repoAuditorCount: number;
     urlAuditorCount: number;
     bugClassCount: number;
+    codemodCount?: number;
+    mcpToolCount?: number;
     corpusV2Configured?: number;
     corpusV2DevTuneCount?: number;
     corpusV2BlindHoldoutCount?: number;
@@ -157,17 +160,16 @@ export function buildPublicWeldBenchScorecard(repoRoot: string = REPO_ROOT): {
     throw new Error(`Cannot publish WeldBench scorecard with skippedRepos=${skippedRepos}.`);
   }
 
-  // Dynamically derive codemod & MCP tool counts from live source files
-  let codemodCount = 36;
-  if (fs.existsSync(autofixCatalogPath)) {
-    const src = fs.readFileSync(autofixCatalogPath, 'utf8');
-    const matches = src.match(/id:\s*'[a-z0-9-]+',/g);
-    if (matches && matches.length > 0) {
-      codemodCount = matches.length;
-    }
-  }
-  let mcpToolCount = 18;
-  if (fs.existsSync(mcpServerPath)) {
+  // Dynamically derive codemod & MCP tool counts from live capabilities / canonical catalog
+  const codemodCount =
+    typeof liveCaps.codemodCount === 'number' && Number.isFinite(liveCaps.codemodCount)
+      ? liveCaps.codemodCount
+      : DETERMINISTIC_CODEMOD_CATALOG.length;
+  let mcpToolCount =
+    typeof liveCaps.mcpToolCount === 'number' && Number.isFinite(liveCaps.mcpToolCount)
+      ? liveCaps.mcpToolCount
+      : 18;
+  if (typeof liveCaps.mcpToolCount !== 'number' && fs.existsSync(mcpServerPath)) {
     const src = fs.readFileSync(mcpServerPath, 'utf8');
     const toolBlock = /export const MCP_TOOLS[^=]*=\s*\[([\s\S]*?)\n\];/.exec(src);
     if (toolBlock?.[1]) {

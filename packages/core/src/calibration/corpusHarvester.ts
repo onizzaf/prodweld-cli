@@ -395,7 +395,7 @@ export async function runCorpusHarvest(options: CorpusHarvestOptions = {}): Prom
 
   if (options.ingest && options.exchangeDir) {
     if (ghsa.gapProposals.length > 0) {
-      ingestGapProposals({
+      await ingestGapProposals({
         proposals: ghsa.gapProposals,
         exchangeDir: options.exchangeDir
       });

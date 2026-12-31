@@ -425,6 +425,41 @@ export function updateFalsePositiveStatus(options: UpdateFpStatusOptions): Updat
   };
 }
 
+export function syncFpBacklog(exchangeDir?: string): {
+  exchangeDir: string;
+  inboxPath: string;
+  backlogPath: string;
+  total: number;
+  openCount: number;
+  closedCount: number;
+} {
+  const resolvedDir = resolveExchangeDir(exchangeDir);
+  const { inboxPath, backlogPath } = getFpLedgerPaths(resolvedDir);
+  const existing = readFpInboxOrNull(inboxPath);
+  const ledger: FalsePositiveInboxLedger = existing ?? {
+    schemaVersion: AUDIT_EXCHANGE_SCHEMA_VERSION,
+    updatedAt: new Date().toISOString(),
+    fps: []
+  };
+  const sorted = sortFpsForQueue(ledger.fps);
+  const nextLedger: FalsePositiveInboxLedger = {
+    schemaVersion: ledger.schemaVersion,
+    updatedAt: ledger.updatedAt,
+    fps: sorted
+  };
+  fs.mkdirSync(resolvedDir, { recursive: true });
+  writeUtf8NoBomAtomic(backlogPath, renderFpBacklogMarkdown(nextLedger));
+  const openCount = sorted.filter((fp) => !CLOSED_FP_STATUSES.has(fp.status)).length;
+  return {
+    exchangeDir: resolvedDir,
+    inboxPath,
+    backlogPath,
+    total: sorted.length,
+    openCount,
+    closedCount: sorted.length - openCount
+  };
+}
+
 export function resolveFalsePositive(options: ResolveFpOptions): UpdateFpStatusResult {
   return updateFalsePositiveStatus({
     fpId: options.fpId,

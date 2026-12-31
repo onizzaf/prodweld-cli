@@ -49,7 +49,10 @@ export async function runBridgeTick(opts: BridgeClientOptions): Promise<{
 
   const queue = await service.getQueue();
   const localRepos = queue.items.filter((i) => i.itemKind === 'repo');
-  const hbBody = JSON.stringify({ repos: localRepos });
+  const hbBody = JSON.stringify({
+    repos: localRepos,
+    repoSnapshots: queue.repoSnapshots
+  });
   const hbTs = String(Math.floor(Date.now() / 1000));
   const hbSig = signBridgePayload(opts.token, hbTs, hbBody);
 

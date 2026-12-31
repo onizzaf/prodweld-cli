@@ -237,12 +237,17 @@ export function parseBenchRatchetOutput(
 function collectJsonFiles(dirPath: string): string[] {
   if (!dirPath || !fs.existsSync(dirPath)) return [];
   const out: string[] = [];
-  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
-    const full = path.join(dirPath, entry.name);
-    if (entry.isFile() && entry.name.endsWith('.json')) {
-      out.push(full);
+  const walk = (cur: string): void => {
+    for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        if (entry.name === 'node_modules' || entry.name === '.git') continue;
+        walk(path.join(cur, entry.name));
+      } else if (entry.isFile() && entry.name.endsWith('.json')) {
+        out.push(path.join(cur, entry.name));
+      }
     }
-  }
+  };
+  walk(dirPath);
   return out.sort();
 }
 
@@ -602,12 +607,23 @@ export async function buildFpTriagePlan(
       a.clusterId.localeCompare(b.clusterId)
   );
 
+  const toPortablePath = (p: string): string => {
+    const rel = path.relative(rootDir, p);
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      return rel.split(path.sep).join('/');
+    }
+    if (!rel) return '.';
+    return path.basename(p);
+  };
+
   const plan: FpTriagePlan = {
     schemaVersion: 'fp-triage-plan/v1',
     generatedAt: nowIso,
-    exchangeDir,
-    ...(reportsDir ? { reportsDir } : {}),
-    ...(fs.existsSync(messyBenchmarkPath) ? { messyBenchmarkPath } : {}),
+    exchangeDir: toPortablePath(exchangeDir),
+    ...(reportsDir ? { reportsDir: toPortablePath(reportsDir) } : {}),
+    ...(fs.existsSync(messyBenchmarkPath)
+      ? { messyBenchmarkPath: toPortablePath(messyBenchmarkPath) }
+      : {}),
     wildOutlierThreshold,
     openInboxFpCount: openFps.length,
     wildReportsScanned,
@@ -629,20 +645,50 @@ export async function buildFpTriagePlan(
   return plan;
 }
 
+export function resolveFpGateToolInvocation(
+  tool: 'npm' | 'tsx' | 'vitest',
+  args: readonly string[],
+  rootDir: string,
+  platform: NodeJS.Platform = process.platform
+): { file: string; args: string[] } {
+  if (tool === 'npm') {
+    if (platform === 'win32') {
+      const npmCli = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+      if (fs.existsSync(npmCli)) {
+        return { file: process.execPath, args: [npmCli, ...args] };
+      }
+      return { file: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', 'npm.cmd', ...args] };
+    }
+    return { file: 'npm', args: [...args] };
+  }
+
+  const localScript =
+    tool === 'tsx'
+      ? path.join(rootDir, 'node_modules', 'tsx', 'dist', 'cli.mjs')
+      : path.join(rootDir, 'node_modules', 'vitest', 'vitest.mjs');
+  if (fs.existsSync(localScript)) {
+    return { file: process.execPath, args: [localScript, ...args] };
+  }
+  if (platform === 'win32') {
+    return { file: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', 'npx.cmd', tool, ...args] };
+  }
+  return { file: 'npx', args: [tool, ...args] };
+}
+
 function evaluateDefaultLiveGates(rootDir: string): FpVerifyCloseGateSnapshot {
-  const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
   const messyPath = path.join(rootDir, 'calibration', 'messyCorpusBenchmark.json');
   let messyOk = false;
   let messyFalsePositives = -1;
   let messyDetail = 'bench:messy did not pass with 0 FPs.';
 
   try {
-    execFileSync(npmBin, ['run', 'bench:messy'], {
+    const messyInv = resolveFpGateToolInvocation('npm', ['run', 'bench:messy'], rootDir);
+    execFileSync(messyInv.file, messyInv.args, {
       cwd: rootDir,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 120_000
+      timeout: 120_000,
+      windowsHide: true
     });
     if (fs.existsSync(messyPath)) {
       const messy = JSON.parse(fs.readFileSync(messyPath, 'utf8')) as {
@@ -687,11 +733,13 @@ function evaluateDefaultLiveGates(rootDir: string): FpVerifyCloseGateSnapshot {
   let ratchetDetail = 'benchRatchet execution failed.';
 
   try {
-    const ratchetOut = execFileSync(npxBin, ['tsx', 'scripts/benchRatchet.ts', '--weld-sentinel'], {
+    const ratchetInv = resolveFpGateToolInvocation('tsx', ['scripts/benchRatchet.ts', '--weld-sentinel'], rootDir);
+    const ratchetOut = execFileSync(ratchetInv.file, ratchetInv.args, {
       cwd: rootDir,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 120_000
+      timeout: 120_000,
+      windowsHide: true
     });
     const parsed = parseBenchRatchetOutput(ratchetOut, baselineMetrics);
     ratchetOk = parsed.ok;
@@ -782,12 +830,13 @@ export async function verifyAndCloseFalsePositives(
 
   const defaultRunTests = (auditorId: string, testFilePath: string): { ok: boolean; detail?: string } => {
     try {
-      const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-      execFileSync(npxBin, ['vitest', 'run', testFilePath], {
+      const vitestInv = resolveFpGateToolInvocation('vitest', ['run', testFilePath], rootDir);
+      execFileSync(vitestInv.file, vitestInv.args, {
         cwd: rootDir,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 60_000
+        timeout: 60_000,
+        windowsHide: true
       });
       return { ok: true };
     } catch (err) {

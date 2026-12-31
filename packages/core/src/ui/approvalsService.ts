@@ -10,8 +10,9 @@ import {
   type ApprovalPlan,
   type ApprovalQueueItem
 } from './approvalsActions.js';
+import { buildAndWriteDiscoveryFeed } from '../exchange/discoveryFeed.js';
 import { loadFalsePositiveInbox, updateFalsePositiveStatus } from '../exchange/fpQueue.js';
-import { loadGapInbox, promoteGap } from '../exchange/gapQueue.js';
+import { loadGapInbox, updateGapStatus } from '../exchange/gapQueue.js';
 import { DashboardHttpError } from './contract.js';
 import { validateOperatorPath, validateTargetUrl, type DnsLookupFn } from './validation.js';
 
@@ -62,8 +63,26 @@ export interface ApprovalsServiceOptions {
   dnsLookup?: DnsLookupFn;
 }
 
+export interface RepoHealthSnapshot {
+  repoId: string;
+  repoName: string;
+  branch: string;
+  defaultBranch: string;
+  headSha: string;
+  uncommittedCount: number;
+  aheadCount: number;
+  behindCount: number;
+  openPrCount: number;
+  hasDeployScript: boolean;
+  hasIndexLock: boolean;
+  recentEditCount: number;
+  healthStatus: 'clean' | 'local-changes' | 'remote-sync' | 'warning' | 'missing';
+  statusSummary: string;
+}
+
 export interface ApprovalsQueueResponse {
   items: ApprovalQueueItem[];
+  repoSnapshots: RepoHealthSnapshot[];
   pendingCount: number;
   warnings: string[];
   history: ApprovalHistoryRecord[];
@@ -101,11 +120,36 @@ function npmExecutable(): string {
   return process.platform === 'win32' ? 'npm.cmd' : 'npm';
 }
 
+export function resolveWindowsSafeExecInvocation(
+  cmd: string,
+  args: readonly string[],
+  platform: NodeJS.Platform = process.platform
+): { file: string; args: string[] } {
+  if (platform === 'win32' && /\.(?:cmd|bat)$/i.test(cmd)) {
+    const baseLower = path.basename(cmd).toLowerCase();
+    if (baseLower === 'npm.cmd') {
+      const bundledNpmCli = path.join(
+        path.dirname(process.execPath),
+        'node_modules',
+        'npm',
+        'bin',
+        'npm-cli.js'
+      );
+      if (fs.existsSync(bundledNpmCli)) {
+        return { file: process.execPath, args: [bundledNpmCli, ...args] };
+      }
+    }
+    return { file: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', cmd, ...args] };
+  }
+  return { file: cmd, args: [...args] };
+}
+
 export const defaultCommandRunner: ApprovalCommandRunner = (cmd, args, opts) => {
+  const resolved = resolveWindowsSafeExecInvocation(cmd, args);
   return new Promise((resolve) => {
     execFile(
-      cmd,
-      [...args],
+      resolved.file,
+      resolved.args,
       {
         cwd: opts.cwd,
         shell: false,
@@ -194,12 +238,14 @@ function parseRepoStatusOutput(stdout: string): {
   aheadCount: number;
   behindCount: number;
   uncommittedCount: number;
+  dirtyFiles: string[];
 } {
   const lines = stdout.split(/\r?\n/).filter((l) => l.length > 0);
   let branch = 'HEAD';
   let aheadCount = 0;
   let behindCount = 0;
   let uncommittedCount = 0;
+  const dirtyFiles: string[] = [];
 
   for (const line of lines) {
     if (line.startsWith('## ')) {
@@ -212,9 +258,51 @@ function parseRepoStatusOutput(stdout: string): {
       if (behindMatch?.[1]) behindCount = Number.parseInt(behindMatch[1], 10);
     } else {
       uncommittedCount += 1;
+      const rawPath = line.slice(3).trim();
+      const targetPath = rawPath.includes(' -> ') ? rawPath.split(' -> ').pop()!.trim() : rawPath;
+      if (targetPath) dirtyFiles.push(targetPath.replace(/^"|"$/g, ''));
     }
   }
-  return { branch, aheadCount, behindCount, uncommittedCount };
+  return { branch, aheadCount, behindCount, uncommittedCount, dirtyFiles };
+}
+
+function resolveGitDir(repoPath: string): string | null {
+  const dotGitPath = path.join(repoPath, '.git');
+  if (!fs.existsSync(dotGitPath)) return null;
+  try {
+    const stat = fs.statSync(dotGitPath);
+    if (stat.isDirectory()) return dotGitPath;
+    if (stat.isFile()) {
+      const content = fs.readFileSync(dotGitPath, 'utf8');
+      const match = /^gitdir:\s*(.+)$/im.exec(content.trim());
+      if (match?.[1]) {
+        return path.resolve(repoPath, match[1].trim());
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function hasGitIndexLock(repoPath: string): boolean {
+  const gitDir = resolveGitDir(repoPath);
+  if (!gitDir) return false;
+  return fs.existsSync(path.join(gitDir, 'index.lock'));
+}
+
+function countRecentEdits(repoPath: string, dirtyFiles: readonly string[], windowMs = 10 * 60 * 1000): number {
+  const cutoff = Date.now() - windowMs;
+  let count = 0;
+  for (const rel of dirtyFiles.slice(0, 60)) {
+    try {
+      const st = fs.statSync(path.join(repoPath, rel));
+      if (st.mtimeMs >= cutoff) count += 1;
+    } catch {
+      // Ignore deleted or unreadable working-tree entries
+    }
+  }
+  return count;
 }
 
 interface GhPrRaw {
@@ -381,15 +469,34 @@ export class ApprovalsService {
 
   private async inspectRepo(repo: MonitoredRepoConfig, warnings: string[]): Promise<{
     items: ApprovalQueueItem[];
+    snapshot: RepoHealthSnapshot;
   }> {
     const items: ApprovalQueueItem[] = [];
     if (!fs.existsSync(repo.path)) {
       warnings.push(`Repo "${repo.name}" path not found on disk.`);
-      return { items };
+      return {
+        items,
+        snapshot: {
+          repoId: repo.id,
+          repoName: repo.name,
+          branch: repo.defaultBranch,
+          defaultBranch: repo.defaultBranch,
+          headSha: 'missing',
+          uncommittedCount: 0,
+          aheadCount: 0,
+          behindCount: 0,
+          openPrCount: 0,
+          hasDeployScript: Boolean(repo.deployScript),
+          hasIndexLock: false,
+          recentEditCount: 0,
+          healthStatus: 'missing',
+          statusSummary: 'Folder not found on disk'
+        }
+      };
     }
 
-    const indexLockPath = path.join(repo.path, '.git', 'index.lock');
-    const activeEditWarning = fs.existsSync(indexLockPath)
+    const hasIndexLock = hasGitIndexLock(repo.path);
+    const activeEditWarning = hasIndexLock
       ? 'Active .git/index.lock detected — another tool or session may currently be editing this repo.'
       : undefined;
 
@@ -399,7 +506,25 @@ export class ApprovalsService {
     });
     if (statusRes.code !== 0) {
       warnings.push(`Could not read git status for "${repo.name}".`);
-      return { items };
+      return {
+        items,
+        snapshot: {
+          repoId: repo.id,
+          repoName: repo.name,
+          branch: repo.defaultBranch,
+          defaultBranch: repo.defaultBranch,
+          headSha: 'unknown',
+          uncommittedCount: 0,
+          aheadCount: 0,
+          behindCount: 0,
+          openPrCount: 0,
+          hasDeployScript: Boolean(repo.deployScript),
+          hasIndexLock,
+          recentEditCount: 0,
+          healthStatus: 'warning',
+          statusSummary: 'Unable to read git status'
+        }
+      };
     }
 
     const headRes = await this.runner('git', ['rev-parse', 'HEAD'], {
@@ -408,6 +533,7 @@ export class ApprovalsService {
     });
     const headSha = headRes.code === 0 ? headRes.stdout.trim() : 'unborn';
     const parsed = parseRepoStatusOutput(statusRes.stdout);
+    const recentEditCount = countRecentEdits(repo.path, parsed.dirtyFiles);
 
     const hasDeployScript = Boolean(repo.deployScript && repo.deployScript in readPackageScripts(repo.path));
     const repoActions = computeRepoAvailableActions({
@@ -415,6 +541,12 @@ export class ApprovalsService {
       aheadCount: parsed.aheadCount,
       hasDeployScript
     });
+
+    const combinedActiveWarning =
+      activeEditWarning ??
+      (recentEditCount > 0
+        ? `${recentEditCount} file${recentEditCount === 1 ? '' : 's'} edited in the last 10 minutes — confirm another session is not actively writing.`
+        : undefined);
 
     if (parsed.uncommittedCount > 0 || parsed.aheadCount > 0 || hasDeployScript) {
       const parts: string[] = [];
@@ -444,12 +576,13 @@ export class ApprovalsService {
         ...(hasDeployScript && repo.deployScript ? { deployScript: repo.deployScript } : {}),
         ...(repo.verifyScript ? { verifyScript: repo.verifyScript } : {}),
         ...(repo.liveUrl ? { liveUrl: repo.liveUrl } : {}),
-        ...(activeEditWarning ? { activeEditWarning } : {}),
+        ...(combinedActiveWarning ? { activeEditWarning: combinedActiveWarning } : {}),
         availableActions: repoActions
       });
     }
 
     // Open PRs via gh CLI (non-fatal if offline or unauthenticated)
+    let openPrCount = 0;
     const prArgs = [
       'pr',
       'list',
@@ -467,6 +600,7 @@ export class ApprovalsService {
         const prs = JSON.parse(prRes.stdout) as GhPrRaw[];
         for (const pr of prs) {
           if (typeof pr.number !== 'number' || !pr.headRefOid) continue;
+          openPrCount += 1;
           const touchesWorkflows = Array.isArray(pr.files)
             ? pr.files.some((f) => typeof f.path === 'string' && f.path.startsWith('.github/workflows/'))
             : false;
@@ -499,7 +633,41 @@ export class ApprovalsService {
       warnings.push(`gh CLI unavailable for PR check on "${repo.name}".`);
     }
 
-    return { items };
+    const healthStatus: RepoHealthSnapshot['healthStatus'] = hasIndexLock
+      ? 'warning'
+      : parsed.aheadCount > 0 || openPrCount > 0 || parsed.behindCount > 0
+        ? 'remote-sync'
+        : parsed.uncommittedCount > 0
+          ? 'local-changes'
+          : 'clean';
+
+    const statusBits: string[] = [];
+    if (hasIndexLock) statusBits.push('Git lock active');
+    if (parsed.uncommittedCount > 0) statusBits.push(`${parsed.uncommittedCount} edited`);
+    if (parsed.aheadCount > 0) statusBits.push(`▲${parsed.aheadCount} ahead`);
+    if (parsed.behindCount > 0) statusBits.push(`▼${parsed.behindCount} behind`);
+    if (openPrCount > 0) statusBits.push(`${openPrCount} PR${openPrCount === 1 ? '' : 's'}`);
+    if (statusBits.length === 0) statusBits.push('Clean & synced');
+
+    return {
+      items,
+      snapshot: {
+        repoId: repo.id,
+        repoName: repo.name,
+        branch: parsed.branch,
+        defaultBranch: repo.defaultBranch,
+        headSha,
+        uncommittedCount: parsed.uncommittedCount,
+        aheadCount: parsed.aheadCount,
+        behindCount: parsed.behindCount,
+        openPrCount,
+        hasDeployScript,
+        hasIndexLock,
+        recentEditCount,
+        healthStatus,
+        statusSummary: statusBits.join(' · ')
+      }
+    };
   }
 
   private collectExchangeItems(): ApprovalQueueItem[] {
@@ -509,16 +677,21 @@ export class ApprovalsService {
       const gapLedger = loadGapInbox(this.exchangeDir);
       if (gapLedger) {
         for (const gap of gapLedger.gaps) {
-          if (gap.status === 'proposed') {
+          if (gap.status === 'proposed' || gap.status === 'accepted') {
             items.push({
               itemId: `gap:${gap.gapId}`,
               itemKind: 'gap',
               repoName: 'ProdWeld Exchange',
               expectedHeadSha: `gap-${gap.gapId}-${gapLedger.updatedAt}`,
               gapId: gap.gapId,
-              summary: `Gap Proposal: ${gap.title}`,
-              detail: `${gap.severity} · ${gap.ruleFamily}`,
-              availableActions: ['promote-gap']
+              gapStatus: gap.status,
+              summary:
+                gap.status === 'accepted'
+                  ? `Queued for Build: ${gap.title}`
+                  : `Gap Proposal: ${gap.title}`,
+              detail: `${gap.severity} · ${gap.ruleFamily} · seen ×${gap.seenCount}`,
+              availableActions:
+                gap.status === 'proposed' ? ['promote-gap', 'dismiss-gap'] : ['dismiss-gap']
             });
           }
         }
@@ -555,24 +728,42 @@ export class ApprovalsService {
   async getQueue(): Promise<ApprovalsQueueResponse> {
     const warnings: string[] = [];
     const items: ApprovalQueueItem[] = [];
+    const repoSnapshots: RepoHealthSnapshot[] = [];
     const repos = this.listMonitoredRepos();
 
     for (const repo of repos) {
       const res = await this.inspectRepo(repo, warnings);
       items.push(...res.items);
+      repoSnapshots.push(res.snapshot);
     }
 
     items.push(...this.collectExchangeItems());
 
+    for (const item of items) {
+      const plansByAction: Partial<Record<ApprovalActionKind, ApprovalPlan>> = {};
+      for (const action of item.availableActions) {
+        try {
+          plansByAction[action] = describeApprovalPlan(item, action);
+        } catch {
+          // Skip invalid combinations defensively
+        }
+      }
+      item.plansByAction = plansByAction;
+    }
+
     const pendingCount = items.filter((item) => {
       if (item.itemKind === 'repo') {
         return (item.uncommittedCount ?? 0) > 0 || (item.aheadCount ?? 0) > 0;
+      }
+      if (item.itemKind === 'gap' && item.gapStatus === 'accepted') {
+        return false;
       }
       return true;
     }).length;
 
     return {
       items,
+      repoSnapshots,
       pendingCount,
       warnings,
       history: this.readHistory(30)
@@ -719,8 +910,34 @@ export class ApprovalsService {
         }
         case 'promote-gap': {
           if (!this.exchangeDir) throw new Error('No audit-exchange directory configured.');
-          await promoteGap({ gapId: item.gapId!, exchangeDir: this.exchangeDir });
-          steps.push({ step: `Promote gap ${item.gapId}`, status: 'ok' });
+          await updateGapStatus({
+            gapId: item.gapId!,
+            status: 'accepted',
+            triageRationale: 'Approved and queued via Approvals Hub',
+            exchangeDir: this.exchangeDir
+          });
+          try {
+            await buildAndWriteDiscoveryFeed({ exchangeDir: this.exchangeDir });
+          } catch {
+            // Non-fatal feed refresh
+          }
+          steps.push({ step: `Approve and queue gap ${item.gapId}`, status: 'ok' });
+          break;
+        }
+        case 'dismiss-gap': {
+          if (!this.exchangeDir) throw new Error('No audit-exchange directory configured.');
+          await updateGapStatus({
+            gapId: item.gapId!,
+            status: 'wont-fix',
+            triageRationale: 'Dismissed as out of scope via Approvals Hub',
+            exchangeDir: this.exchangeDir
+          });
+          try {
+            await buildAndWriteDiscoveryFeed({ exchangeDir: this.exchangeDir });
+          } catch {
+            // Non-fatal feed refresh
+          }
+          steps.push({ step: `Dismiss gap ${item.gapId} (out of scope)`, status: 'ok' });
           break;
         }
         case 'resolve-fp': {

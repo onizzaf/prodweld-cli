@@ -47,9 +47,6 @@ const TEST_OR_FIXTURE_AUDITORS = new Set([
 
 export const COMMENT_EXEMPT_BUG_CLASSES = new Set([
   'ai-scaffold-leftover',
-  'hardcoded-secret',
-  'private-key-material',
-  'env-secret-committed',
   'secret-exposure',
   'committed-env',
   'client-bundle-secret-leak',
@@ -65,31 +62,25 @@ export const DEV_GUARD_BUG_CLASSES = new Set([
   'graphql-batching-or-csrf-unprotected',
   'session-cookie-unsafe-options',
   'insecure-cookie-flags',
-  'python-cors-wildcard-or-debug',
-  'debug-mode-enabled',
-  'cookie-missing-secure'
+  'python-cors-wildcard-or-debug'
 ]);
 
 export const GLOBAL_HELMET_BUG_CLASSES = new Set([
   'missing-security-headers',
   'missing-hsts',
-  'missing-csp',
-  'missing-x-content-type-options',
-  'missing-x-frame-options'
+  'weak-csp-policy'
 ]);
 
 export const GLOBAL_RATELIMIT_BUG_CLASSES = new Set([
-  'missing-rate-limit',
-  'api-missing-rate-limit',
   'missing-api-rate-limit'
 ]);
 
-export const GLOBAL_EDGE_CSP_BUG_CLASSES = new Set(['missing-csp', 'missing-csp-header']);
-export const GLOBAL_EDGE_HSTS_BUG_CLASSES = new Set(['missing-hsts', 'missing-hsts-header']);
+export const GLOBAL_EDGE_CSP_BUG_CLASSES = new Set([
+  'missing-security-headers'
+]);
+export const GLOBAL_EDGE_HSTS_BUG_CLASSES = new Set(['missing-hsts']);
 export const ROUTE_MISSING_AUTH_BUG_CLASSES = new Set([
-  'api-missing-auth',
-  'unauthenticated-api-route',
-  'missing-auth-guard',
+  'idor-missing-owner-scope',
   'graphql-resolver-missing-auth-guard',
   'nextjs-unprotected-server-action',
   'unprotected-trpc-or-cron-endpoint'

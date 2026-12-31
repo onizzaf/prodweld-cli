@@ -672,9 +672,20 @@ export async function ingestGapProposals(
     }
 
     const proposalFamilyLower = proposal.ruleFamily.trim().toLowerCase();
-    const existingIdx = gaps.findIndex(
-      (g) => g.gapId === proposal.gapId || g.ruleFamily.trim().toLowerCase() === proposalFamilyLower
-    );
+    const proposalSuggestedNorm = normalizeRuleToken(proposal.suggestedRuleId);
+    const isExternalFeedProposal = /^prodweld-rule-feed-/i.test(proposal.sourceTool.trim());
+    const isGenericFeedFamily = proposalFamilyLower === 'web-api-security-pattern';
+    const existingIdx = gaps.findIndex((g) => {
+      if (g.gapId === proposal.gapId) return true;
+      const existingIsExternalFeed = /^prodweld-rule-feed-/i.test(g.sourceTool.trim());
+      if (isExternalFeedProposal || existingIsExternalFeed || isGenericFeedFamily) {
+        return (
+          proposalSuggestedNorm.length > 0 &&
+          normalizeRuleToken(g.suggestedRuleId) === proposalSuggestedNorm
+        );
+      }
+      return g.ruleFamily.trim().toLowerCase() === proposalFamilyLower;
+    });
 
     if (existingIdx !== -1) {
       const existing = gaps[existingIdx]!;
@@ -792,6 +803,14 @@ export async function verifyGapAgainstLiveCatalog(
   };
 }
 
+export async function refreshDiscoveryDigest(
+  exchangeDir: string,
+  nowIso: string
+): Promise<{ jsonPath: string; digestPath: string }> {
+  const { buildAndWriteDiscoveryFeed } = await import('./discoveryFeed.js');
+  return buildAndWriteDiscoveryFeed({ exchangeDir, nowIso });
+}
+
 export async function promoteGap(options: PromoteGapOptions): Promise<PromoteGapResult> {
   const gapId = options.gapId.trim();
   if (!gapId) {
@@ -815,6 +834,7 @@ export async function promoteGap(options: PromoteGapOptions): Promise<PromoteGap
 
   if (target.status === 'implemented') {
     writeUtf8NoBom(backlogPath, renderGapBacklogMarkdown(inbox));
+    await refreshDiscoveryDigest(exchangeDir, nowIso);
     return {
       exchangeDir,
       inboxPath,
@@ -853,6 +873,7 @@ export async function promoteGap(options: PromoteGapOptions): Promise<PromoteGap
 
   writeUtf8NoBom(inboxPath, `${JSON.stringify(nextInbox, null, 2)}\n`);
   writeUtf8NoBom(backlogPath, renderGapBacklogMarkdown(nextInbox));
+  await refreshDiscoveryDigest(exchangeDir, nowIso);
 
   const updatedTarget = nextInbox.gaps.find((g) => g.gapId === gapId) ?? target;
   return {
@@ -928,6 +949,7 @@ export async function updateGapStatus(
 
   writeUtf8NoBom(inboxPath, `${JSON.stringify(nextInbox, null, 2)}\n`);
   writeUtf8NoBom(backlogPath, renderGapBacklogMarkdown(nextInbox));
+  await refreshDiscoveryDigest(exchangeDir, nowIso);
 
   const updatedTarget = nextInbox.gaps.find((g) => g.gapId === gapId) ?? target;
   return {

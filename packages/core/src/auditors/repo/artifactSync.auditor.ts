@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { parseSourceFile } from '../../analysis/astHelper.js';
 import type { AuditFinding, ProdWeldRepoAuditor, RepoFileEntry } from '../../types.js';
+import { findLineNumber } from './lexingHelpers.js';
 import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const NON_INDEXABLE_PUBLIC_HTML = new Set([
@@ -65,6 +67,345 @@ function findBadHtmlCanonical(uncommentedHtml: string): string | null {
   return null;
 }
 
+function evalConstPrimitive(ts: any, expr: any): { known: true; value: string | number | boolean | null | undefined } | { known: false } {
+  let cur = expr;
+  while (cur && (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur))) cur = cur.expression;
+  if (!cur) return { known: false };
+  if (cur.kind === ts.SyntaxKind.TrueKeyword) return { known: true, value: true };
+  if (cur.kind === ts.SyntaxKind.FalseKeyword) return { known: true, value: false };
+  if (cur.kind === ts.SyntaxKind.NullKeyword) return { known: true, value: null };
+  if (ts.isIdentifier(cur) && cur.text === 'undefined') return { known: true, value: undefined };
+  if (ts.isIdentifier(cur) && cur.text === 'NaN') return { known: true, value: Number.NaN };
+  if (ts.isNumericLiteral(cur)) return { known: true, value: Number(cur.text) };
+  if (ts.isStringLiteral(cur) || ts.isNoSubstitutionTemplateLiteral(cur)) {
+    return { known: true, value: cur.text };
+  }
+  if (ts.isPrefixUnaryExpression(cur) && cur.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(cur.operand)) {
+    return { known: true, value: -Number(cur.operand.text) };
+  }
+  return { known: false };
+}
+
+function evaluateConstTruthy(ts: any, expr: any, depth = 0): 'true' | 'false' | 'unknown' {
+  if (!expr || depth > 8) return 'unknown';
+  let cur = expr;
+  while (cur && (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur))) cur = cur.expression;
+  if (!cur) return 'unknown';
+
+  const prim = evalConstPrimitive(ts, cur);
+  if (prim.known) return prim.value ? 'true' : 'false';
+
+  if (ts.isPrefixUnaryExpression(cur) && cur.operator === ts.SyntaxKind.ExclamationToken) {
+    const inner = evaluateConstTruthy(ts, cur.operand, depth + 1);
+    if (inner === 'true') return 'false';
+    if (inner === 'false') return 'true';
+    return 'unknown';
+  }
+
+  if (ts.isBinaryExpression(cur)) {
+    const op = cur.operatorToken.kind;
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+      const l = evaluateConstTruthy(ts, cur.left, depth + 1);
+      if (l === 'false') return 'false';
+      const r = evaluateConstTruthy(ts, cur.right, depth + 1);
+      if (r === 'false') return 'false';
+      if (l === 'true' && r === 'true') return 'true';
+      return 'unknown';
+    }
+    if (op === ts.SyntaxKind.BarBarToken) {
+      const l = evaluateConstTruthy(ts, cur.left, depth + 1);
+      if (l === 'true') return 'true';
+      const r = evaluateConstTruthy(ts, cur.right, depth + 1);
+      if (r === 'true') return 'true';
+      if (l === 'false' && r === 'false') return 'false';
+      return 'unknown';
+    }
+    if (
+      op === ts.SyntaxKind.EqualsEqualsToken ||
+      op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+      op === ts.SyntaxKind.ExclamationEqualsToken ||
+      op === ts.SyntaxKind.ExclamationEqualsEqualsToken
+    ) {
+      const lp = evalConstPrimitive(ts, cur.left);
+      const rp = evalConstPrimitive(ts, cur.right);
+      if (lp.known && rp.known) {
+        let eq = false;
+        if (op === ts.SyntaxKind.EqualsEqualsEqualsToken) eq = lp.value === rp.value;
+        else if (op === ts.SyntaxKind.ExclamationEqualsEqualsToken) eq = lp.value !== rp.value;
+        else if (op === ts.SyntaxKind.EqualsEqualsToken) eq = lp.value == rp.value;
+        else eq = lp.value != rp.value;
+        return eq ? 'true' : 'false';
+      }
+    }
+  }
+  return 'unknown';
+}
+
+function isNegatedMissingResourceCond(ts: any, sourceFile: any, expr: any): boolean {
+  let cur = expr;
+  while (cur && ts.isParenthesizedExpression(cur)) cur = cur.expression;
+  if (!cur) return false;
+  // Reject any compile-time constant tautology/contradiction (`!false`, `!(!true)`, `null === null`, `true || !post`)
+  if (evaluateConstTruthy(ts, cur) !== 'unknown') return false;
+
+  if (ts.isPrefixUnaryExpression(cur) && cur.operator === ts.SyntaxKind.ExclamationToken) {
+    return evaluateConstTruthy(ts, cur.operand) === 'unknown';
+  }
+  if (ts.isBinaryExpression(cur)) {
+    const op = cur.operatorToken.kind;
+    if (
+      op === ts.SyntaxKind.EqualsEqualsToken ||
+      op === ts.SyntaxKind.EqualsEqualsEqualsToken
+    ) {
+      const rightText = cur.right.getText(sourceFile).trim();
+      const leftText = cur.left.getText(sourceFile).trim();
+      const leftIsNullish = leftText === 'null' || leftText === 'undefined';
+      const rightIsNullish = rightText === 'null' || rightText === 'undefined';
+      if (leftIsNullish && !rightIsNullish && evaluateConstTruthy(ts, cur.right) === 'unknown') {
+        return true;
+      }
+      if (rightIsNullish && !leftIsNullish && evaluateConstTruthy(ts, cur.left) === 'unknown') {
+        return true;
+      }
+    }
+    if (op === ts.SyntaxKind.BarBarToken) {
+      return (
+        isNegatedMissingResourceCond(ts, sourceFile, cur.left) &&
+        isNegatedMissingResourceCond(ts, sourceFile, cur.right)
+      );
+    }
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+      return (
+        isNegatedMissingResourceCond(ts, sourceFile, cur.left) ||
+        isNegatedMissingResourceCond(ts, sourceFile, cur.right)
+      );
+    }
+  }
+  return false;
+}
+
+function isRobotsNoindexProperty(ts: any, prop: any): boolean {
+  if (!ts.isPropertyAssignment(prop)) return false;
+  const name =
+    ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : '';
+  if (name !== 'robots') return false;
+  let init = prop.initializer;
+  while (init && (ts.isParenthesizedExpression(init) || ts.isAsExpression(init))) {
+    init = init.expression;
+  }
+  if (!init) return false;
+  if (ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init)) {
+    return /\bnoindex\b/i.test(init.text);
+  }
+  if (ts.isObjectLiteralExpression(init)) {
+    for (const childProp of init.properties) {
+      if (!ts.isPropertyAssignment(childProp)) continue;
+      const cname =
+        ts.isIdentifier(childProp.name) || ts.isStringLiteral(childProp.name)
+          ? childProp.name.text
+          : '';
+      if (cname === 'index' && childProp.initializer.kind === ts.SyntaxKind.FalseKeyword) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function subtreeHasNoindex(ts: any, node: any): boolean {
+  let found = false;
+  const walk = (n: any): void => {
+    if (found || !n) return;
+    if (isRobotsNoindexProperty(ts, n)) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(node);
+  return found;
+}
+
+function subtreeHasAnyReturn(ts: any, node: any): boolean {
+  let found = false;
+  const walk = (n: any): void => {
+    if (found || !n) return;
+    if (
+      n !== node &&
+      (ts.isFunctionDeclaration(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isMethodDeclaration(n))
+    ) {
+      return;
+    }
+    if (ts.isReturnStatement(n)) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(node);
+  return found;
+}
+
+function subtreeHasIndexableReturn(ts: any, node: any, excludedBranch?: any): boolean {
+  let found = false;
+  const walk = (n: any): void => {
+    if (found || !n || n === excludedBranch) return;
+    // Do not descend into nested functions
+    if (
+      n !== node &&
+      (ts.isFunctionDeclaration(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isMethodDeclaration(n))
+    ) {
+      return;
+    }
+    if (ts.isReturnStatement(n) && n.expression && !subtreeHasNoindex(ts, n.expression)) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(node);
+  return found;
+}
+
+function findEnclosingGenerateMetadata(ts: any, node: any): any | null {
+  let cur = node.parent;
+  while (cur) {
+    if (ts.isFunctionDeclaration(cur) && cur.name?.text === 'generateMetadata') {
+      return cur;
+    }
+    if (
+      (ts.isArrowFunction(cur) || ts.isFunctionExpression(cur)) &&
+      cur.parent &&
+      ts.isVariableDeclaration(cur.parent) &&
+      ts.isIdentifier(cur.parent.name) &&
+      cur.parent.name.text === 'generateMetadata'
+    ) {
+      return cur;
+    }
+    cur = cur.parent;
+  }
+  return null;
+}
+
+function nodeContainsPos(container: any, child: any): boolean {
+  return Boolean(container && child && container.pos <= child.pos && child.end <= container.end);
+}
+
+function isAstEnvGuardedOrNotFoundNoindex(ts: any, sourceFile: any, robotsProp: any): boolean {
+  // 1. Check enclosing ConditionalExpression or IfStatement env guards
+  let cur = robotsProp.parent;
+  while (cur) {
+    if (ts.isConditionalExpression(cur)) {
+      if (CODE_ENV_GUARD_RE.test(cur.condition.getText(sourceFile))) return true;
+    }
+    if (ts.isIfStatement(cur)) {
+      if (CODE_ENV_GUARD_RE.test(cur.expression.getText(sourceFile))) return true;
+    }
+    cur = cur.parent;
+  }
+
+  // 2. Check generateMetadata Not-Found / missing-resource conditional branch with indexable sibling
+  const genFn = findEnclosingGenerateMetadata(ts, robotsProp);
+  if (!genFn || !genFn.body) return false;
+
+  // 2a. Ternary inside generateMetadata: `return post ? { title } : { title: "Not Found", robots: { index: false } }`
+  cur = robotsProp.parent;
+  while (cur && cur !== genFn) {
+    if (ts.isConditionalExpression(cur)) {
+      const inWhenFalse = nodeContainsPos(cur.whenFalse, robotsProp);
+      const inWhenTrue = nodeContainsPos(cur.whenTrue, robotsProp);
+      if (
+        inWhenFalse &&
+        evaluateConstTruthy(ts, cur.condition) === 'unknown' &&
+        !subtreeHasNoindex(ts, cur.whenTrue)
+      ) {
+        return true;
+      }
+      if (
+        inWhenTrue &&
+        isNegatedMissingResourceCond(ts, sourceFile, cur.condition) &&
+        !subtreeHasNoindex(ts, cur.whenFalse)
+      ) {
+        return true;
+      }
+    }
+    cur = cur.parent;
+  }
+
+  // 2b. IfStatement branch inside generateMetadata (supports direct return or local helper var returned from branch)
+  cur = robotsProp.parent;
+  while (cur && cur !== genFn) {
+    if (ts.isIfStatement(cur)) {
+      const inElse = nodeContainsPos(cur.elseStatement, robotsProp);
+      const inThen = nodeContainsPos(cur.thenStatement, robotsProp);
+      if (
+        inElse &&
+        evaluateConstTruthy(ts, cur.expression) === 'unknown' &&
+        subtreeHasAnyReturn(ts, cur.elseStatement) &&
+        subtreeHasIndexableReturn(ts, cur.thenStatement)
+      ) {
+        return true;
+      }
+      if (
+        inThen &&
+        isNegatedMissingResourceCond(ts, sourceFile, cur.expression) &&
+        subtreeHasAnyReturn(ts, cur.thenStatement) &&
+        subtreeHasIndexableReturn(ts, genFn.body, cur.thenStatement)
+      ) {
+        return true;
+      }
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function findUnconditionalNextMetadataNoindex(
+  code: string,
+  filePath: string
+): { line: number; evidence: string } | null {
+  const parsed = parseSourceFile(filePath, code);
+  if (parsed) {
+    const { ts, sourceFile } = parsed;
+    let hit: { line: number; evidence: string } | null = null;
+    const visit = (node: any): void => {
+      if (hit) return;
+      if (isRobotsNoindexProperty(ts, node)) {
+        if (!isAstEnvGuardedOrNotFoundNoindex(ts, sourceFile, node)) {
+          const start = node.getStart(sourceFile);
+          const pos = sourceFile.getLineAndCharacterOfPosition(start);
+          hit = {
+            line: pos.line + 1,
+            evidence: node.getText(sourceFile).slice(0, 140)
+          };
+          return;
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sourceFile);
+    return hit;
+  }
+
+  // Fallback only if TS AST unavailable
+  const noindexMatch = NEXT_UNCONDITIONAL_NOINDEX_RE.exec(code);
+  if (!noindexMatch) return null;
+  const winStart = Math.max(0, noindexMatch.index - 220);
+  const winEnd = Math.min(code.length, noindexMatch.index + 220);
+  const nearby = code.slice(winStart, winEnd);
+  if (CODE_ENV_GUARD_RE.test(nearby)) return null;
+  return {
+    line: findLineNumber(code, noindexMatch.index),
+    evidence: noindexMatch[0].slice(0, 140)
+  };
+}
+
 function scanAccidentalNoindexAndCanonical(
   files: readonly RepoFileEntry[]
 ): { findings: AuditFinding[]; inspectedCount: number } {
@@ -82,10 +423,11 @@ function scanAccidentalNoindexAndCanonical(
       if (!html) continue;
       inspectedCount++;
 
-      // Ignore commented-out meta tags
-      const uncommented = html.replace(/<!--[\s\S]*?-->/g, '');
+      // Ignore commented-out meta tags (preserve newlines for accurate line numbers)
+      const uncommented = html.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\r\n]/g, ' '));
       const noindexTag = findUnconditionalHtmlNoindex(uncommented);
       if (noindexTag) {
+        const noindexIdx = uncommented.indexOf(noindexTag);
         findings.push({
           id: `manifest-accidental-noindex-${norm.replace(/[^a-z0-9]+/gi, '-')}`,
           auditorId: 'artifact-sync',
@@ -96,6 +438,7 @@ function scanAccidentalNoindexAndCanonical(
             'Shipping an unconditional <meta name="robots" content="noindex"> tag on an indexable HTML entrypoint de-indexes the site from search engines and AI search crawlers.',
           evidence: noindexTag.slice(0, 140),
           filePath: norm,
+          line: noindexIdx >= 0 ? findLineNumber(uncommented, noindexIdx) : 1,
           recommendation:
             'Remove the unconditional noindex meta tag from production HTML, or emit X-Robots-Tag: noindex strictly on staging/preview branches.'
         });
@@ -103,6 +446,7 @@ function scanAccidentalNoindexAndCanonical(
 
       const badCanonTag = findBadHtmlCanonical(uncommented);
       if (badCanonTag) {
+        const canonIdx = uncommented.indexOf(badCanonTag);
         findings.push({
           id: `manifest-bad-canonical-${norm.replace(/[^a-z0-9]+/gi, '-')}`,
           auditorId: 'artifact-sync',
@@ -113,6 +457,7 @@ function scanAccidentalNoindexAndCanonical(
             'A <link rel="canonical"> tag pointing to localhost or insecure http:// splits SEO authority and breaks canonical indexing.',
           evidence: badCanonTag.slice(0, 140),
           filePath: norm,
+          line: canonIdx >= 0 ? findLineNumber(uncommented, canonIdx) : 1,
           recommendation:
             'Set <link rel="canonical"> to the canonical production https:// URL.'
         });
@@ -123,29 +468,25 @@ function scanAccidentalNoindexAndCanonical(
     // 2. Next.js App Router layout/page metadata exports
     if (NEXT_LAYOUT_OR_PAGE_RE.test(norm)) {
       const code = file.readText();
-      if (!code || !/\bmetadata\b/.test(code)) continue;
+      if (!code || !/\b(?:metadata|generateMetadata)\b/.test(code)) continue;
       inspectedCount++;
 
-      const noindexMatch = NEXT_UNCONDITIONAL_NOINDEX_RE.exec(code);
-      if (noindexMatch) {
-        const winStart = Math.max(0, noindexMatch.index - 220);
-        const winEnd = Math.min(code.length, noindexMatch.index + 220);
-        const nearby = code.slice(winStart, winEnd);
-        if (!CODE_ENV_GUARD_RE.test(nearby)) {
-          findings.push({
-            id: `manifest-next-noindex-${norm.replace(/[^a-z0-9]+/gi, '-')}`,
-            auditorId: 'artifact-sync',
-            bugClass: 'pr-accidental-noindex-or-bad-canonical',
-            severity: 'P0',
-            title: `Unconditional robots noindex in Next.js metadata (${norm})`,
-            detail:
-              'Setting metadata.robots to index: false or "noindex" without an environment check blocks search indexing across production routes.',
-            evidence: noindexMatch[0].slice(0, 140),
-            filePath: norm,
-            recommendation:
-              'Gate robots.index on production env (e.g. process.env.VERCEL_ENV === "production") or remove index: false.'
-          });
-        }
+      const noindexHit = findUnconditionalNextMetadataNoindex(code, norm);
+      if (noindexHit) {
+        findings.push({
+          id: `manifest-next-noindex-${norm.replace(/[^a-z0-9]+/gi, '-')}`,
+          auditorId: 'artifact-sync',
+          bugClass: 'pr-accidental-noindex-or-bad-canonical',
+          severity: 'P0',
+          title: `Unconditional robots noindex in Next.js metadata (${norm})`,
+          detail:
+            'Setting metadata.robots to index: false or "noindex" without an environment check blocks search indexing across production routes.',
+          evidence: noindexHit.evidence,
+          filePath: norm,
+          line: noindexHit.line,
+          recommendation:
+            'Gate robots.index on production env (e.g. process.env.VERCEL_ENV === "production") or remove index: false.'
+        });
       }
 
       const badCanon = NEXT_BAD_CANONICAL_RE.exec(code);
@@ -163,6 +504,7 @@ function scanAccidentalNoindexAndCanonical(
               'Hardcoding a localhost or plaintext http:// canonical URL in Next.js metadata misdirects search crawlers.',
             evidence: badCanon[0].slice(0, 140),
             filePath: norm,
+            line: findLineNumber(code, badCanon.index),
             recommendation:
               'Use your production https:// origin or metadataBase derived from production site config.'
           });

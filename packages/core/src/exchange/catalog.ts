@@ -143,7 +143,16 @@ const BUG_CLASS_CATEGORY_MAP: Readonly<Record<string, ExchangeRuleCategory>> = {
   'api-html-404-fallback': 'reliability',
   'live-api-html-404-fallback': 'reliability',
   'web-audio-autoplay-and-concurrency-safety': 'reliability',
-  'ci-checkout-timeout-and-dockerfile-digest': 'reliability'
+  'ci-checkout-timeout-and-dockerfile-digest': 'reliability',
+  'canary-silent-subpath-strip': 'reliability',
+  'canary-antibot-interstitial-false-signal': 'reliability',
+  'unbounded-response-stream-and-callback-ordering': 'reliability',
+  'ui-stub-cta-or-fake-backend': 'reliability',
+  'canary-static-html-misses-dynamic-third-party': 'security',
+  'live-security-claim-header-drift': 'privacy',
+  'spoofable-ip-header-trust': 'security',
+  'fail-open-missing-secret-default': 'security',
+  'canary-frame-ancestors-wildcard-clickjacking': 'security'
 };
 
 const BUG_CLASS_STATIC_ALIASES: Readonly<Record<string, readonly string[]>> = {

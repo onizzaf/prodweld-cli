@@ -89,3 +89,54 @@ export const DETERMINISTIC_CODEMOD_CATALOG: readonly DeterministicCodemodSpec[] 
 export const AUTOFIXABLE_BUG_CLASSES: ReadonlySet<string> = new Set(
   DETERMINISTIC_CODEMOD_CATALOG.flatMap((c) => c.bugClasses)
 );
+
+export type MultiFileRecipeCatalogId =
+  | 'wire-existing-auth-guard-to-sibling-routes'
+  | 'supabase-column-matched-rls-migration'
+  | 'explicit-pii-select-projection'
+  | 'nextjs-server-action-helper-guard'
+  | 'workspace-synced-reachable-cve-bump'
+  | 'framework-cors-cookie-drizzle-hardening';
+
+export interface MultiFileRecipeSpec {
+  id: MultiFileRecipeCatalogId;
+  bugClasses: readonly string[];
+  description: string;
+}
+
+export const MULTI_FILE_RECIPE_UI_CATALOG: readonly MultiFileRecipeSpec[] = [
+  {
+    id: 'wire-existing-auth-guard-to-sibling-routes',
+    bugClasses: ['idor-missing-owner-scope', 'unguarded-sibling-route', 'missing-route-auth-guard', 'unauthenticated-admin-route'],
+    description: 'Wire verified repository auth guard middleware onto unguarded sibling routes'
+  },
+  {
+    id: 'supabase-column-matched-rls-migration',
+    bugClasses: ['missing-rls', 'schema-rls-operation-drift', 'supabase-missing-rls', 'rls-disabled'],
+    description: 'Generate column-matched Supabase Row-Level Security SQL migration'
+  },
+  {
+    id: 'explicit-pii-select-projection',
+    bugClasses: ['silent-pii-credential-overfetch', 'pii-overfetch', 'unprojected-pii-query'],
+    description: 'Add explicit safe Prisma select projections to prevent PII over-fetching'
+  },
+  {
+    id: 'nextjs-server-action-helper-guard',
+    bugClasses: ['nextjs-unprotected-server-action'],
+    description: 'Wire verified server session guard into unprotected Next.js Server Actions'
+  },
+  {
+    id: 'workspace-synced-reachable-cve-bump',
+    bugClasses: ['known-dependency-cve', 'reachable-dependency-cve', 'vulnerable-dependency'],
+    description: 'Bump reachable or KEV vulnerable packages consistently across workspace manifests'
+  },
+  {
+    id: 'framework-cors-cookie-drizzle-hardening',
+    bugClasses: ['non-constant-time-secret-compare', 'prototype-pollution-unsafe-merge', 'schema-tenant-scope-omitted', 'drizzle-unscoped-mutation', 'no-unscoped-orm-mutation'],
+    description: 'Apply timing-safe compare, prototype-pollution key guard, and Drizzle WHERE scoping'
+  }
+];
+
+export const RECIPE_AUTOFIXABLE_BUG_CLASSES: ReadonlySet<string> = new Set(
+  MULTI_FILE_RECIPE_UI_CATALOG.flatMap((r) => r.bugClasses)
+);

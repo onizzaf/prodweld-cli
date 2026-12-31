@@ -28,6 +28,8 @@ const BROWSER_EVAL_CALL_RE = /\b(?:page|frame)\.(?:waitForFunction|evaluate)\s*\
 const READS_LOCATION_HASH_RE = /(?:window\.)?location\.hash(?!\s*=[^=])/;
 const HASH_ROUTING_SIGNAL_RE =
   /\bhashchange\b|(?:window\.)?location\.hash\s*\.\s*(?:replace|slice|substring|substr|split|match|startsWith|includes|indexOf)|new\s+URLSearchParams\s*\([^)]*location\.hash/;
+const HASH_ROUTE_SEMANTICS_RE =
+  /new\s+URLSearchParams\s*\([^)]*location\.hash|(?:window\.)?location\.hash\s*\.\s*(?:split|indexOf|includes)\s*\(\s*['"]\?['"]|\bhashParams\b|['"`]#\/|\/#\^?\\\/|\/\^#\\\/|\.replace\s*\(\s*\/\^#\\\/\?\/|\.startsWith\s*\(\s*['"`]#\/|(?:window\.)?location\.hash[\s\S]{0,80}\.split\s*\(\s*['"]\/['"]|\b(?:HashRouter|useHashRoute|hashRoute|parseHashRoute|navigateHash|routeFromHash|activeRoute|currentRoute|renderRoute|setRoute|getRoute|routes|routePath)\b|(?:window\.)?location\.hash\s*=\s*['"`]#\//;
 
 const READS_ROOT_SEARCH_RE = /(?:window\.)?location\.search\b/;
 const PARSES_LOCATION_HREF_URL_RE =
@@ -90,7 +92,11 @@ export const hashRouterQueryChecks: ProdWeldRepoAuditor = {
 
       const stripped = maskBrowserEvalCallsPreserveLines(commentFree);
       const hashMatch = READS_LOCATION_HASH_RE.exec(stripped);
-      const isHashRouter = Boolean(hashMatch && HASH_ROUTING_SIGNAL_RE.test(stripped));
+      const isHashRouter = Boolean(
+        hashMatch &&
+          HASH_ROUTING_SIGNAL_RE.test(stripped) &&
+          (HASH_ROUTE_SEMANTICS_RE.test(stripped) || /\.split\s*\(\s*['"]\?['"]\s*\)/.test(stripped))
+      );
 
       let touchedFile = false;
 

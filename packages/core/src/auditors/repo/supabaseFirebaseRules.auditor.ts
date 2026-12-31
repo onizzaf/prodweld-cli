@@ -902,7 +902,18 @@ export const auditor: ProdWeldRepoAuditor = {
         findings.push(f);
       };
 
+      const SENSITIVE_BILLING_ENTITLEMENT_TABLE_RE =
+        /^(?:subscriptions?|user_?subscriptions?|billing(?:_?accounts?)?|entitlements?|licenses?|user_?trials?|trials?|credits?|credit_?balances?|wallets?|stripe_?customers?|plans?)$/i;
+      const ADMIN_OR_SERVICE_PREDICATE_RE =
+        /\b(?:service_role|is_admin|is_superadmin|has_role|admin_users)\b|\brole\s*(?:=|in\s*\([^)]*)\s*'(?:admin|owner|superadmin|service_role)'/i;
+
+      const allSqlCombined = getProductionFiles(ctx)
+        .filter((f) => f.relPath.toLowerCase().endsWith('.sql'))
+        .map((f) => stripSqlCommentsPreserveLines(f.readText()))
+        .join('\n');
+
       const reportedWithCheckTables = new Set<string>();
+      const reportedClientPrivTables = new Set<string>();
       const reportedSecDefinerFns = new Set<string>();
       for (const table of Object.values(schemaGraph.tables)) {
         if (table.schemaName !== 'public' || table.schemaSource !== 'sql-migration') continue;
@@ -926,11 +937,25 @@ export const auditor: ProdWeldRepoAuditor = {
         }
 
         // 2. Permissive write/ALL policy (deduplicated from regex pass; INSERT-only WITH CHECK (true) is P1 spam risk, UPDATE/DELETE/ALL is P0)
+        const isBillingTable = SENSITIVE_BILLING_ENTITLEMENT_TABLE_RE.test(table.name);
+        const privilegedCols = table.columns.filter((c) => c.isPrivileged).map((c) => c.name);
+        const hasPrivilegedColGuardInSql = (colName: string): boolean => {
+          const escCol = colName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const escTable = table.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          // Column-level REVOKE UPDATE(role) or BEFORE UPDATE trigger checking/resetting OLD.role / NEW.role
+          return (
+            new RegExp(`\\bREVOKE\\s+UPDATE\\s*\\([^)]*\\b${escCol}\\b[^)]*\\)\\s+ON\\s+(?:public\\.)?"?${escTable}"?`, 'i').test(allSqlCombined) ||
+            new RegExp(`\\b(?:OLD|NEW)\\.${escCol}\\b[^;]{0,120}\\b(?:RAISE\\s+EXCEPTION|IS\\s+DISTINCT\\s+FROM|<>|!=)`, 'i').test(allSqlCombined) ||
+            new RegExp(`\\bNEW\\.${escCol}\\s*:=\\s*OLD\\.${escCol}\\b`, 'i').test(allSqlCombined)
+          );
+        };
+
         for (const p of table.rlsPolicies) {
+          if (p.isRestrictive) continue;
           const isPermissiveWrite = p.isPermissiveTrue && p.targetsPublicOrAnon && p.op !== 'SELECT';
           const policyDedupKey = `${p.filePath.replace(/\\/g, '/')}::${table.name}::${p.name}`;
           if (isPermissiveWrite && !reportedPermissivePolicies.has(policyDedupKey)) {
-            const isInsertOnly = p.op === 'INSERT';
+            const isInsertOnly = p.op === 'INSERT' && !isBillingTable;
             pushDrift({
               id: `schema-rls-permissive-op-${p.filePath}-${table.name}-${p.name}`,
               auditorId: 'supabase-firebase-rules',
@@ -939,12 +964,75 @@ export const auditor: ProdWeldRepoAuditor = {
               title: `Permissive RLS ${p.op} policy "${p.name}" on public.${table.name} in ${p.filePath}`,
               detail: isInsertOnly
                 ? `Policy "${p.name}" permits unauthenticated public INSERTs (WITH CHECK true) on public.${table.name}, risking spam/table flooding unless rate-limited or scoped.`
-                : `Policy "${p.name}" evaluates to true for public/anon on ${p.op}, bypassing tenant isolation.`,
+                : isBillingTable && p.op === 'INSERT'
+                  ? `Policy "${p.name}" permits unauthenticated public INSERTs (WITH CHECK true) on sensitive billing table public.${table.name}, allowing anyone to forge subscriptions or entitlements.`
+                  : `Policy "${p.name}" evaluates to true for public/anon on ${p.op}, bypassing tenant isolation.`,
               evidence: `${p.op}: ${p.usingExpr || p.withCheckExpr || 'true'}`.slice(0, 140),
               filePath: p.filePath,
               line: p.line,
               recommendation: 'Scope the policy USING and WITH CHECK expressions to auth.uid() or a verified tenant claim.'
             });
+          }
+
+          // 2b. Client-writable RLS privilege escalation on sensitive billing/entitlement tables
+          // (e.g., `CREATE POLICY ... ON public.subscriptions FOR INSERT/UPDATE USING (auth.uid() = user_id)`)
+          const targetsClient = p.targetsClientRole !== undefined ? p.targetsClientRole : p.targetsPublicOrAnon;
+          const isWriteOp = p.op === 'INSERT' || p.op === 'UPDATE' || p.op === 'ALL';
+          const policyPredicates = `${p.usingExpr} ${p.withCheckExpr ?? ''}`;
+          const isAdminGated = Boolean(p.isAdminGated) || ADMIN_OR_SERVICE_PREDICATE_RE.test(policyPredicates);
+
+          if (isBillingTable && targetsClient && isWriteOp && !isPermissiveWrite && !isAdminGated) {
+            const billingKey = `billing::${table.name}::${p.op}`;
+            if (!reportedClientPrivTables.has(billingKey)) {
+              reportedClientPrivTables.add(billingKey);
+              pushDrift({
+                id: `schema-rls-client-writable-billing-${p.filePath}-${table.name}-${p.op.toLowerCase()}`,
+                auditorId: 'supabase-firebase-rules',
+                bugClass: 'schema-rls-operation-drift',
+                severity: 'P0',
+                title: `Client-writable RLS ${p.op} policy "${p.name}" on sensitive billing table public.${table.name}`,
+                detail: `Policy "${p.name}" allows authenticated/client users to ${p.op} rows directly in public.${table.name} (${policyPredicates.trim() || 'unrestricted'}). Any signed-in user can forge an active subscription, extend trials, or tamper with billing/entitlement records from the browser.`,
+                evidence: `CREATE POLICY "${p.name}" ON public.${table.name} FOR ${p.op} (${policyPredicates.trim().slice(0, 110)})`,
+                filePath: p.filePath,
+                line: p.line,
+                recommendation: `Drop client ${p.op} policies on public.${table.name}, restrict authenticated clients to SELECT only, and perform all billing/entitlement mutations from server-side webhooks using service_role.`
+              });
+            }
+          } else if (
+            !isBillingTable &&
+            privilegedCols.length > 0 &&
+            targetsClient &&
+            (p.op === 'UPDATE' || p.op === 'ALL') &&
+            !isPermissiveWrite &&
+            !isAdminGated
+          ) {
+            // 2c. Client-writable self-update on tables containing privileged columns (e.g., profiles.role, users.plan/is_admin)
+            const withCheck = p.withCheckExpr ?? '';
+            const unprotectedPrivCols = privilegedCols.filter((col) => {
+              const escCol = col.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              const lockedInWithCheck =
+                withCheck.length > 0 &&
+                new RegExp(`\\b${escCol}\\b`, 'i').test(withCheck);
+              return !lockedInWithCheck && !hasPrivilegedColGuardInSql(col);
+            });
+            if (unprotectedPrivCols.length > 0) {
+              const privKey = `privcol::${table.name}`;
+              if (!reportedClientPrivTables.has(privKey)) {
+                reportedClientPrivTables.add(privKey);
+                pushDrift({
+                  id: `schema-rls-privileged-col-update-${p.filePath}-${table.name}-${p.name}`,
+                  auditorId: 'supabase-firebase-rules',
+                  bugClass: 'schema-rls-operation-drift',
+                  severity: 'P0',
+                  title: `Client-writable RLS ${p.op} policy "${p.name}" on public.${table.name} exposes privileged column(s): ${unprotectedPrivCols.join(', ')}`,
+                  detail: `Policy "${p.name}" allows authenticated/client ${p.op} on public.${table.name} without locking privileged column(s) (${unprotectedPrivCols.join(', ')}) in WITH CHECK, column-level REVOKE/GRANT, or a BEFORE UPDATE trigger. Any signed-in user can self-escalate privileges (e.g., update their own role to admin).`,
+                  evidence: `table=public.${table.name}, privilegedCols=[${unprotectedPrivCols.join(', ')}], policy="${p.name}" FOR ${p.op}`,
+                  filePath: p.filePath,
+                  line: p.line,
+                  recommendation: `Protect privileged column(s) (${unprotectedPrivCols.join(', ')}) by enforcing immutability in WITH CHECK (e.g., ${unprotectedPrivCols[0]} = (SELECT ${unprotectedPrivCols[0]} FROM public.${table.name} WHERE id = auth.uid())), restricting column-level UPDATE GRANTs, or moving privileged attributes to a server-managed table.`
+                });
+              }
+            }
           }
 
           // 3. UPDATE policy missing explicit WITH CHECK (skip when already flagged as permissive USING(true))

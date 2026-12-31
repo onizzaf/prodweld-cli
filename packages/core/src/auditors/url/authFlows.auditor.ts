@@ -109,6 +109,15 @@ export const auditor: ProdWeldUrlAuditor = {
     'Executes declarative post-login smoke flows (goto, click, fill, expectText, expectStatusOk) to catch broken authenticated routes, runtime crashes, and assertion failures.',
   bugClasses: ['auth-flow-failure'],
   async run(ctx) {
+    if (ctx.passiveOnly === true) {
+      return {
+        status: 'SKIP_WITH_REASON',
+        checksEvaluated: 0,
+        skipReason: 'Passive-only mode skips authenticated smoke flow clicks and form fills.',
+        skippedBugClasses: ['auth-flow-failure'],
+        findings: []
+      };
+    }
     if (!ctx.smokeFlows || ctx.smokeFlows.length === 0) {
       return {
         status: 'SKIP_WITH_REASON',

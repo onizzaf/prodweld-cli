@@ -74,6 +74,12 @@ export interface AuditFinding {
     untouchedSiblingCount?: number;
     siblingFiles: string[];
   };
+  /** Scope hint for URL findings: 'origin' findings are deduplicated once per origin across routes & browsers. */
+  findingScope?: 'origin' | 'route';
+  /** Symbol-level reachability proof attached to dependency CVE findings by ForgeSupply v2. */
+  symbolReachability?: SymbolReachabilityProof;
+  /** Original pre-downgrade severity when reachability or calibration adjusts a finding's severity. */
+  originalSeverity?: FindingSeverity;
 }
 
 export type CompoundChainConfidence = 'PROVEN' | 'LIKELY' | 'HYPOTHESIS';
@@ -245,6 +251,18 @@ export interface CoverageWarning {
   details: string[];
 }
 
+export type SelfDiagnosticCode = 'surface-contradiction' | 'single-rule-flood';
+
+export interface SelfDiagnosticWarning {
+  code: SelfDiagnosticCode;
+  severity: 'advisory';
+  ruleId: string;
+  surfaceSignal?: string;
+  findingCount?: number;
+  message: string;
+  guidance: string;
+}
+
 export type SemanticTagName =
   | 'h1'
   | 'h2'
@@ -315,6 +333,8 @@ export interface RepoFileEntry {
   relPath: string;
   absPath: string;
   sizeBytes: number;
+  /** Optional file modification timestamp (ms) captured during initial directory walk to avoid redundant statSync calls. */
+  mtimeMs?: number;
   /** Lazily loaded UTF-8 text content for text files */
   readText: () => string;
 }
@@ -397,6 +417,12 @@ export interface PlaywrightCdpSessionLike {
   detach?(): Promise<void>;
 }
 
+export interface PlaywrightBrowserLike {
+  newContext(options?: Record<string, unknown>): Promise<unknown>;
+  close(): Promise<void>;
+  isConnected?(): boolean;
+}
+
 export interface PlaywrightPageLike {
   url(): string;
   goto(url: string, options?: Record<string, unknown>): Promise<unknown>;
@@ -464,6 +490,8 @@ export interface UrlAuditContext {
   runtimeMitigation?: RuntimeMitigationProfile;
   /** Shared per-audit origin-wide probe cache deduplicating site-level checks across routes & browsers. */
   originProbeCache?: Map<string, Promise<unknown>>;
+  /** Strictly passive, read-only browser mode: skips dotfiles, API probing, POSTs, clicks, and fuzzing. */
+  passiveOnly?: boolean;
 }
 
 export interface ProdWeldRepoAuditor {
@@ -507,6 +535,29 @@ export interface SuppressedFindingRecord {
   expiresAt: string;
 }
 
+export type AuditScoreCategoryKey =
+  | 'security'
+  | 'packagesReliability'
+  | 'accessibilityMobile'
+  | 'launchPerf';
+
+export interface AuditCategorySubscore {
+  key: AuditScoreCategoryKey;
+  label: string;
+  score: number;
+  grade: 'A' | 'B' | 'C' | 'D' | 'F';
+  p0Count: number;
+  p1Count: number;
+  p2Count: number;
+}
+
+export interface AuditCategorySubscores {
+  security: AuditCategorySubscore;
+  packagesReliability: AuditCategorySubscore;
+  accessibilityMobile: AuditCategorySubscore;
+  launchPerf: AuditCategorySubscore;
+}
+
 export interface AuditReportSummary {
   score: number;
   grade: 'A' | 'B' | 'C' | 'D' | 'F';
@@ -520,6 +571,7 @@ export interface AuditReportSummary {
   auditorsFailed: number;
   auditorsSkipped: number;
   auditorsErrored: number;
+  categorySubscores?: AuditCategorySubscores;
   suppressedCount?: number;
   overturnedCount?: number;
   compoundChainCount?: number;
@@ -530,6 +582,32 @@ export interface AuditReportSummary {
   keystoneFixCount?: number;
   unverifiedSurface?: boolean;
   scopeCoverageTier?: ScopeCoverageTier;
+}
+
+export interface AdaptiveCalibrationAuditAction {
+  findingId: string;
+  bugClass: string;
+  severity: FindingSeverity;
+  filePath?: string;
+  action: 'suppressed-p2' | 'downgraded-p1-to-p2' | 'blocked-by-p0-rail';
+  matchedFpId: string;
+  seenCount: number;
+  reason: string;
+}
+
+export interface AdaptiveCalibrationAuditTrail {
+  actions: AdaptiveCalibrationAuditAction[];
+  suppressedFindings: AuditFinding[];
+  p0RailBlockedCount: number;
+  downgradedP1Count: number;
+  suppressedP2Count: number;
+  loadedFpCount: number;
+}
+
+export interface WarmContextHandle {
+  files: RepoFileEntry[];
+  productionFiles: RepoFileEntry[];
+  appContext: ArcContextGraphV2;
 }
 
 export interface AuditReport {
@@ -549,6 +627,7 @@ export interface AuditReport {
   findings: AuditFinding[];
   overturnedFindings?: AuditFinding[];
   suppressedFindings?: SuppressedFindingRecord[];
+  adaptiveCalibration?: AdaptiveCalibrationAuditTrail;
   compoundChains?: CompoundExploitChain[];
   featureImpacts?: FeatureImpactSummary[];
   keystoneFixes?: KeystoneFixRecommendation[];
@@ -557,12 +636,20 @@ export interface AuditReport {
   runtimeMitigation?: RuntimeMitigationProfile;
   coverageGaps?: StackCoverageGap[];
   coverageWarnings?: CoverageWarning[];
+  diagnosticWarnings?: SelfDiagnosticWarning[];
   telemetrySummary?: AuditTelemetrySummary;
   aiCrawlerMatrix?: AiCrawlerMatrixReport;
   edgeFingerprint?: EdgeFingerprintReport;
   surfaceProfile?: SurfaceProfile;
   scopeCoverage?: ScopeCoverageReport;
   previewProvenance?: PreviewProvenance;
+  wafBlocked?: {
+    blocked: true;
+    vendor?: string;
+    indicator: string;
+    url: string;
+    statusCode: number;
+  };
   screenshots?: {
     desktopPath?: string;
     mobilePath?: string;
@@ -666,6 +753,10 @@ export interface RunAuditOptions {
   fuzz?: boolean;
   /** Deterministic seed for the invariant fuzzer (--fuzz-seed). */
   fuzzSeed?: string;
+  /** Strictly passive, read-only browser mode: disables fuzz/bola, skips active probes and DOM clicks. */
+  passiveOnly?: boolean;
+  /** Optional per-auditor timeout ceiling in milliseconds for URL auditors. */
+  perAuditorTimeoutMs?: number;
   onlyAuditorIds?: readonly string[];
   ignoreDirs?: readonly string[];
   ignoreFiles?: readonly string[];
@@ -675,6 +766,8 @@ export interface RunAuditOptions {
   adjudicate?: boolean;
   /** Optional progress callback for live SSE streaming. */
   onProgress?: (event: AuditProgressEvent) => void;
+  /** Optional caller-owned Chromium browser instance to reuse across scans (fresh context per scan). */
+  browser?: PlaywrightBrowserLike;
   /** Optional override for unit tests */
   auditors?: readonly ProdWeldAuditor[];
   /** Scope reported findings to specific changed file paths (PR-diff incremental mode). */
@@ -712,6 +805,8 @@ export interface RunAuditOptions {
   adaptiveCalibration?: boolean;
   /** Optional explicit exchange directory override for repo-local fp-inbox.json calibration. */
   adaptiveExchangeDir?: string;
+  /** Optional pre-warmed repository context handle to avoid redundant repo walks & warmContextCache reloads. */
+  warmContext?: WarmContextHandle;
 }
 
 export interface ProdWeldConfig {
@@ -979,6 +1074,14 @@ export interface RlsPolicySummary {
   isPermissiveTrue: boolean;
   referencesAuthUid: boolean;
   targetsPublicOrAnon: boolean;
+  /** True when the policy applies to client-callable roles (`public`, `anon`, or `authenticated`), false for `service_role`-only policies. */
+  targetsClientRole?: boolean;
+  /** Parsed PostgreSQL `TO <roles>` list (empty means default `PUBLIC`). */
+  roles?: string[];
+  /** True when the policy was declared `AS RESTRICTIVE` (restricts access rather than granting it). */
+  isRestrictive?: boolean;
+  /** True when the unscrubbed SQL policy predicate explicitly gates writes to admin/owner/service_role. */
+  isAdminGated?: boolean;
 }
 
 export interface DbTableSchema {

@@ -1,10 +1,17 @@
 import { BUG_CLASS_FAMILY_MAP } from '../exchange/bugClassFamilyMap.js';
 import { mapAuditorIdToProprietaryName } from '../report/sanitization.js';
-import { isBlockingChain, resolveChainConfidence } from '../report/scoring.js';
+import {
+  isBlockingChain,
+  isMaliciousAdvisoryFinding,
+  resolveChainConfidence
+} from '../report/scoring.js';
 import { buildAndTraverseSecurityGraphV4, type SecurityGraphV4Result } from './securityGraphV4.js';
 import {
+  buildSymbolProofIndex,
   evaluateSymbolReachability,
-  extractSymbolAdvisoriesFromFindings
+  extractSymbolAdvisoriesFromFindings,
+  matchSymbolProofForFinding,
+  type SymbolProofLookupIndex
 } from './symbolReachability.js';
 import type {
   AppContextGraph,
@@ -245,7 +252,10 @@ export function inferFeatureDomain(finding: AuditFinding, family?: string): Feat
     f === 'webhook-verification' ||
     f === 'billing-integrity' ||
     f === 'payment-compliance' ||
-    f === 'checkout-csp-compatibility'
+    f === 'checkout-csp-compatibility' ||
+    f === 'zero-trust-callback-routing' ||
+    f === 'transaction-race-condition' ||
+    f === 'mutation-idempotency'
   ) {
     return 'payments-billing';
   }
@@ -260,15 +270,35 @@ export function inferFeatureDomain(finding: AuditFinding, family?: string): Feat
     f === 'graphql-schema-exposure' ||
     f === 'graphql-dos-protection' ||
     f === 'sql-injection' ||
+    f === 'command-injection' ||
+    f === 'code-injection' ||
+    f === 'path-traversal' ||
+    f === 'file-upload-security' ||
+    f === 'prototype-pollution' ||
+    f === 'xml-external-entity' ||
+    f === 'template-injection' ||
+    f === 'xss-injection' ||
+    f === 'xss-dom-sink' ||
+    f === 'csv-injection' ||
     f === 'mass-assignment' ||
     f === 'tenant-isolation' ||
     f === 'database-migration-safety' ||
     f === 'database-transport-security' ||
+    f === 'orm-query-performance' ||
     f === 'secret-exposure' ||
     f === 'log-secret-exposure' ||
     f === 'sandbox-escape' ||
     f === 'dom-pii-leak' ||
-    f === 'pii-url-exposure'
+    f === 'pii-url-exposure' ||
+    f === 'third-party-privacy' ||
+    f === 'server-error-hygiene' ||
+    f === 'api-error-cache-control' ||
+    f === 'api-response-content-validation' ||
+    f === 'spa-route-policy-enforcement' ||
+    f === 'url-policy-enforcement' ||
+    f === 'modern-framework-security' ||
+    f === 'numeric-input-locale-integrity' ||
+    f === 'numeric-input-validation'
   ) {
     return 'data-perimeter';
   }
@@ -278,8 +308,9 @@ export function inferFeatureDomain(finding: AuditFinding, family?: string): Feat
     f === 'mcp-tool-safety' ||
     f === 'mcp-prompt-poisoning' ||
     f === 'mcp-transport-pinning' ||
-    bc.includes('llm') ||
-    bc.includes('mcp')
+    f === 'mcp-token-passthrough' ||
+    f === 'generative-output-validation' ||
+    (f !== 'seo-metadata' && (bc.includes('llm') || bc.includes('mcp')))
   ) {
     return 'ai-agents';
   }
@@ -291,7 +322,14 @@ export function inferFeatureDomain(finding: AuditFinding, family?: string): Feat
     f === 'local-companion-auth' ||
     f === 'document-export-integrity' ||
     f === 'resource-handle-leak' ||
-    f === 'resource-exhaustion-timeout'
+    f === 'resource-exhaustion-timeout' ||
+    f === 'outbound-request-timeout' ||
+    f === 'rate-limiting' ||
+    f === 'rate-limit-dos-resilience' ||
+    f === 'redos-regex' ||
+    f === 'service-worker-cache-boundary' ||
+    f === 'pwa-manifest-integrity' ||
+    f === 'pwa-manifest-credentials'
   ) {
     return 'desktop-runtime';
   }
@@ -300,13 +338,20 @@ export function inferFeatureDomain(finding: AuditFinding, family?: string): Feat
     f === 'dependency-vulnerability' ||
     f === 'dependency-pinning' ||
     f === 'supply-chain-security' ||
+    f === 'supply-chain-ci-hardening' ||
+    f === 'ci-workflow-security' ||
+    f === 'ci-script-injection' ||
     f === 'ci-portability' ||
     f === 'ci-gate-integrity' ||
     f === 'test-integrity' ||
     f === 'test-env-isolation' ||
     f === 'auditor-mutation-integrity' ||
+    f === 'auditor-regex-coverage' ||
+    f === 'static-security-analysis' ||
+    f === 'code-hygiene' ||
     f === 'container-hardening' ||
     f === 'iac-public-exposure' ||
+    f === 'iac-placeholder-config' ||
     f === 'kubernetes-pod-security' ||
     f === 'iac-least-privilege-iam' ||
     f === 'cross-os-determinism' ||
@@ -320,7 +365,8 @@ export function inferFeatureDomain(finding: AuditFinding, family?: string): Feat
     f === 'seo-metadata' ||
     f === 'security-disclosure' ||
     f === 'routing-asset-integrity' ||
-    f === 'email-authentication'
+    f === 'email-authentication' ||
+    f === 'live-third-party-runtime-detection'
   ) {
     return 'discovery-seo';
   }
@@ -328,6 +374,13 @@ export function inferFeatureDomain(finding: AuditFinding, family?: string): Feat
   if (
     f === 'security-headers' ||
     f === 'csp-inline-script' ||
+    f === 'csp-meta-ignored-directive' ||
+    f === 'live-csp-policy-strength' ||
+    f === 'edge-header-canary-coverage' ||
+    f === 'live-canary-url-integrity' ||
+    f === 'live-canary-antibot-classification' ||
+    f === 'edge-binding-resilience' ||
+    f === 'edge-cache-and-resilience' ||
     f === 'cors-policy' ||
     f === 'host-header-rebinding' ||
     f === 'sensitive-endpoint-exposure' ||
@@ -340,6 +393,7 @@ export function inferFeatureDomain(finding: AuditFinding, family?: string): Feat
     f === 'web-platform-deprecation' ||
     f === 'ssrf-protection' ||
     f === 'open-redirect' ||
+    f === 'reverse-tabnabbing' ||
     f === 'websocket-origin-validation' ||
     f === 'websocket-auth-guard' ||
     f === 'websocket-dos-protection' ||
@@ -562,7 +616,6 @@ const SEMANTIC_CHAIN_RULES: readonly SemanticChainRule[] = [
       isAnyFamily(x, BILLING_FAMILIES) &&
       (x.finding.bugClass === 'unverified-stripe-webhook' ||
         x.finding.bugClass === 'client-controlled-price-amount' ||
-        x.finding.bugClass === 'billing-price-tampering' ||
         x.finding.bugClass === 'stripe-checkout-unverified-payment-status' ||
         x.finding.bugClass === 'stripe-billing-portal-or-cancel-idor' ||
         x.finding.bugClass === 'webhook-missing-idempotency' ||
@@ -838,13 +891,12 @@ function isNonXssBlockerChain(
 
 const LIVE_EDGE_WEAKNESS_BUG_CLASSES = new Set([
   'weak-csp-policy',
-  'missing-csp',
   'missing-hsts',
   'insecure-cookie-flags',
   'edge-csp-header',
   'edge-hsts-header',
   'cors-wildcard',
-  'cors-origin-reflection',
+  'live-cors-origin-reflection',
   'missing-security-headers'
 ]);
 
@@ -2114,7 +2166,9 @@ function selectPairAcrossBuckets(
 
 function buildFeatureImpacts(
   indexed: readonly IndexedFinding[],
-  chains: readonly CompoundExploitChain[]
+  chains: readonly CompoundExploitChain[],
+  proofIndex?: SymbolProofLookupIndex,
+  strictCve?: boolean
 ): FeatureImpactSummary[] {
   const byDomain = new Map<
     FeatureDomainId,
@@ -2144,8 +2198,22 @@ function buildFeatureImpacts(
     const b = ensureBucket(item.domain);
     b.findingCount += 1;
     b.auditorIds.add(item.finding.auditorId);
-    if (SEVERITY_RANK[item.finding.severity] < SEVERITY_RANK[b.severity]) {
-      b.severity = item.finding.severity;
+    let effectiveSeverity: FindingSeverity = item.finding.severity;
+    if (
+      item.finding.bugClass === 'known-dependency-cve' &&
+      !strictCve &&
+      !item.finding.activelyExploited &&
+      !isMaliciousAdvisoryFinding(item.finding)
+    ) {
+      const matchedProof =
+        item.finding.symbolReachability ??
+        (proofIndex ? matchSymbolProofForFinding(item.finding, proofIndex) : undefined);
+      if (matchedProof?.verdict === 'UNREACHABLE_SYMBOL_PROVEN') {
+        effectiveSeverity = 'P2';
+      }
+    }
+    if (SEVERITY_RANK[effectiveSeverity] < SEVERITY_RANK[b.severity]) {
+      b.severity = effectiveSeverity;
     }
   }
 
@@ -2209,6 +2277,7 @@ export function correlateCompoundChains(
   compoundChains: CompoundExploitChain[];
   featureImpacts: FeatureImpactSummary[];
   securityGraph?: SecurityGraphV4Result;
+  symbolProofs?: SymbolReachabilityProof[];
 } {
   const hasExternalChains =
     (opts?.taintChains?.length ?? 0) > 0 ||
@@ -2342,10 +2411,9 @@ export function correlateCompoundChains(
   for (const rule of SEMANTIC_CHAIN_RULES) {
     let anyBucketA = false;
     let anyBucketB = false;
-    for (const famList of byFamily.values()) {
-      const sample = famList[0]!;
-      if (!anyBucketA && rule.bucketA(sample)) anyBucketA = true;
-      if (!anyBucketB && rule.bucketB(sample)) anyBucketB = true;
+    for (const item of indexed) {
+      if (!anyBucketA && rule.bucketA(item)) anyBucketA = true;
+      if (!anyBucketB && rule.bucketB(item)) anyBucketB = true;
       if (anyBucketA && anyBucketB) break;
     }
     if (!anyBucketA || !anyBucketB) continue;
@@ -2449,9 +2517,7 @@ export function correlateCompoundChains(
       'unvalidated-200-binary-download',
       'mobile-desktop-interaction-hint',
       'mobile-workspace-fold-starvation',
-      'locale-toggle-header-desync',
-      'accessibility-wcag',
-      'responsive-layout'
+      'locale-toggle-header-desync'
     ]);
     const hasSecurityExploitFinding = representatives.some(
       (r) =>
@@ -2698,25 +2764,23 @@ export function correlateCompoundChains(
   }
 
   // Rule 12: Reachable-CVE Fusion (ForgeSupply v2 / PW-FORGE-SUPPLY — symbol reachability + reverse BFS)
-  const cveFindings = indexed.filter(
+  const allCveFindings = indexed.filter(
     (item) =>
-      (item.finding.bugClass === 'known-dependency-cve' ||
-        item.finding.bugClass === 'malicious-package' ||
-        item.finding.bugClass === 'supply-chain-malicious-package' ||
-        Boolean(item.finding.isMaliciousPackage)) &&
-      (item.finding.severity === 'P0' || item.finding.severity === 'P1' || Boolean(item.finding.isMaliciousPackage))
+      item.finding.bugClass === 'known-dependency-cve' ||
+      Boolean(item.finding.isMaliciousPackage)
   );
-  const symbolAdvisories = extractSymbolAdvisoriesFromFindings(cveFindings.map((c) => c.finding));
+  const cveFindings = allCveFindings.filter(
+    (item) =>
+      item.finding.severity === 'P0' ||
+      item.finding.severity === 'P1' ||
+      Boolean(item.finding.isMaliciousPackage)
+  );
+  const symbolAdvisories = extractSymbolAdvisoriesFromFindings(allCveFindings.map((c) => c.finding));
   const symbolProofs: SymbolReachabilityProof[] =
     symbolAdvisories.length > 0 && opts?.appContext
       ? evaluateSymbolReachability(symbolAdvisories, opts.appContext, opts.symbolHints)
       : [];
-  const proofByAdvisoryId = new Map<string, SymbolReachabilityProof>();
-  const proofByPkgName = new Map<string, SymbolReachabilityProof>();
-  for (const proof of symbolProofs) {
-    if (!proofByAdvisoryId.has(proof.advisoryId)) proofByAdvisoryId.set(proof.advisoryId, proof);
-    if (!proofByPkgName.has(proof.packageName)) proofByPkgName.set(proof.packageName, proof);
-  }
+  const symbolProofIndex = buildSymbolProofIndex(symbolProofs);
 
   if (cveFindings.length > 0 && opts?.appContext?.routes.length) {
     let cveImportGraph: NormalizedImportGraph | null | undefined;
@@ -2742,8 +2806,7 @@ export function correlateCompoundChains(
       }
       const rule12RouteIndex = getRouteIndex();
 
-      const proof =
-        proofByAdvisoryId.get(cveItem.finding.id) ?? proofByPkgName.get(pkgName);
+      const proof = matchSymbolProofForFinding(cveItem.finding, symbolProofIndex);
       let reachHits = reachHitsByPkg.get(pkgName);
       if (!reachHits) {
         reachHits = [];
@@ -2844,10 +2907,14 @@ export function correlateCompoundChains(
       const selected = companion ? [cveItem, companion] : [cveItem];
       const isUnguarded =
         !isRouteGuardEffective(best.route) && !PUBLIC_ROUTE_PATH_RE.test(best.route.path);
-      const severity: FindingSeverity =
-        cveItem.finding.severity === 'P0' || isUnguarded ? 'P0' : 'P1';
       const hasMaliciousPackage = selected.some((s) => Boolean(s.finding.isMaliciousPackage));
       const hasCisaKev = selected.some((s) => Boolean(s.finding.activelyExploited));
+      // Do not inflate P1/P2 CVEs into blocking P0 chains merely because an entry route is unauthenticated;
+      // reserve P0 chain severity for P0 CVEs, MAL-* malware, or CISA KEV actively exploited advisories.
+      const severity: FindingSeverity =
+        cveItem.finding.severity === 'P0' || hasMaliciousPackage || hasCisaKev
+          ? 'P0'
+          : cveItem.finding.severity;
       const hasSymbolCallEdge = Boolean(calledSymbolPackages?.has(pkgName));
       const cveBasis: ChainVerificationBasis =
         proof?.verdict === 'REACHABLE_SYMBOL_CONFIRMED'
@@ -3250,10 +3317,16 @@ export function correlateCompoundChains(
     return a.id.localeCompare(b.id);
   });
 
-  const featureImpacts = buildFeatureImpacts(indexed, chains);
+  const featureImpacts = buildFeatureImpacts(
+    indexed,
+    chains,
+    symbolProofs.length > 0 ? symbolProofIndex : undefined,
+    opts?.strictCve
+  );
   return {
     compoundChains: chains,
     featureImpacts,
-    ...(securityGraph ? { securityGraph } : {})
+    ...(securityGraph ? { securityGraph } : {}),
+    ...(symbolProofs.length > 0 ? { symbolProofs } : {})
   };
 }

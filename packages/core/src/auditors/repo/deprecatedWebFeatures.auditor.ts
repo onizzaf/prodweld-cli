@@ -67,7 +67,7 @@ function extractHeadersFromDotHeaders(text: string): HeaderBlock[] {
       if (current && Object.keys(current.headers).length > 0) {
         blocks.push(current);
       }
-      current = { headers: {}, line: i + 1, contextLabel: trimmed };
+      current = { headers: {}, headerLines: {}, line: i + 1, contextLabel: trimmed };
       continue;
     }
 
@@ -78,9 +78,11 @@ function extractHeadersFromDotHeaders(text: string): HeaderBlock[] {
     const value = trimmed.slice(colonIdx + 1).trim();
     if (!name || !value) continue;
     if (!current) {
-      current = { headers: {}, line: i + 1, contextLabel: '/*' };
+      current = { headers: {}, headerLines: {}, line: i + 1, contextLabel: '/*' };
     }
     current.headers[name] = value;
+    current.headerLines ??= {};
+    current.headerLines[name.toLowerCase()] = i + 1;
   }
 
   if (current && Object.keys(current.headers).length > 0) {

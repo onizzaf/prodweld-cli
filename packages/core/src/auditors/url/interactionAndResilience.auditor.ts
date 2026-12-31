@@ -594,7 +594,7 @@ const CAPTURE_CONTROL_TOGGLE_STATE_SCRIPT = `((selector) => {
 })`;
 
 const NORMALIZED_DOM_SNAPSHOT_SCRIPT = `(() => {
-  const root = document.querySelector('main') || document.body;
+  const root = document.body || document.querySelector('main');
   if (!root) return '';
   const chromeSelector = 'nav, aside, header, footer, [role="navigation"], [role="banner"], [role="contentinfo"], script, style, noscript';
   const clone = root.cloneNode(true);
@@ -1373,6 +1373,26 @@ export const auditor: ProdWeldUrlAuditor = {
     'primary-cta-aborted-or-failed-post'
   ],
   async run(ctx) {
+    if (ctx.passiveOnly === true) {
+      return {
+        status: 'SKIP_WITH_REASON',
+        checksEvaluated: 0,
+        skipReason: 'Passive-only mode skips interactive DOM clicks, double-clicks, and history mutations.',
+        skippedBugClasses: [
+          'dead-or-unwired-control',
+          'noop-playback-or-canvas-control',
+          'popover-escape-focus-strand',
+          'guest-dom-secret-or-pii-leak',
+          'keyboard-or-live-region-gap',
+          'history-or-doubleclick-instability',
+          'spa-memory-or-cpu-budget-regression',
+          'mobile-url-input-blocks-bare-domain',
+          'locale-toggle-header-desync',
+          'primary-cta-aborted-or-failed-post'
+        ],
+        findings: []
+      };
+    }
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
     const skippedBugClasses: string[] = [];

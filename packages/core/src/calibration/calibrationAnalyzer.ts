@@ -338,12 +338,6 @@ export function analyzeCalibrationRun(input: CalibrationAnalyzeInput): Calibrati
         targetCount === 1
           ? `Unfixed across ${maxPersisted} anchors (single-site sample — review severity or add docs)`
           : `Unfixed across ${maxPersisted} anchors — review severity`;
-    } else if (maxPersisted >= 3 && acc.resolvedCount === 0) {
-      noiseRisk = 'review-severity';
-      note =
-        targetCount === 1
-          ? `Unfixed across ${maxPersisted} anchors (single-site sample — review severity or add docs)`
-          : `Unfixed across ${maxPersisted} anchors — review severity`;
     }
 
     rulePrecision.push({

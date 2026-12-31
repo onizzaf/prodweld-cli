@@ -504,6 +504,7 @@ export function createPaymentReadinessAuditor(deps?: {
           auditorId: 'payment-readiness',
           bugClass: 'missing-legal-policy-pages',
           severity: 'P1',
+          findingScope: 'origin',
           title: 'Commercial storefront is missing verified Terms or Privacy policy pages',
           detail:
             'Payment processors require reachable, non-empty Terms of Service and Privacy Policy pages on the same domain before approving live billing.',
@@ -613,6 +614,7 @@ export function createPaymentReadinessAuditor(deps?: {
           auditorId: 'payment-readiness',
           bugClass: 'corp-blocks-public-embed',
           severity: 'P1',
+          findingScope: 'origin',
           title: 'Public embed asset is blocked by Cross-Origin-Resource-Policy: same-origin',
           detail:
             'Setting Cross-Origin-Resource-Policy: same-origin on public social cards (og:image) or embeddable badges (verified-badge.svg) prevents external websites, READMEs, and unfurlers from rendering them.',
@@ -655,7 +657,8 @@ export function createPaymentReadinessAuditor(deps?: {
         }
       }
 
-      // Offline-safe interactive pricing-tier toggle check (never submits forms)
+      // Offline-safe interactive pricing-tier toggle check (never submits forms; skipped in passiveOnly mode)
+      if (!ctx.passiveOnly) {
       try {
         const toggleRes = (await ctx.page.evaluate(PRICING_TOGGLE_PROBE_SCRIPT)) as {
           checked?: boolean;
@@ -671,9 +674,10 @@ export function createPaymentReadinessAuditor(deps?: {
       } catch {
         // Non-fatal in mock/minimal page environments
       }
+      }
 
-      // Online-only external checkout HTTP reachability check (strictly gated on ctx.online === true)
-      if (ctx.online) {
+      // Online-only external checkout HTTP reachability check (strictly gated on ctx.online === true and !passiveOnly)
+      if (ctx.online && !ctx.passiveOnly) {
         const externalCheckoutUrls = new Set<string>();
         for (const anchor of snapshot.anchors) {
           const href = anchor.href.trim();

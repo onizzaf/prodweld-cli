@@ -419,6 +419,32 @@ export function simulateKeystoneFix(input: SimulateKeystoneFixInput): Counterfac
         return true;
       }
     }
+    for (const hopFile of v4.symbolReachability?.hopFiles ?? []) {
+      if (hopFile && normalizedTargets.some((t) => targetMatchesScopePath(t, hopFile))) {
+        return true;
+      }
+    }
+    if (
+      v4.symbolReachability?.packageName &&
+      normalizedTargets.some(
+        (t) =>
+          t === v4.symbolReachability!.packageName ||
+          t === `pkg:${v4.symbolReachability!.packageName}` ||
+          t.endsWith(`::${v4.symbolReachability!.packageName}`)
+      )
+    ) {
+      return true;
+    }
+    for (const asset of chain.sharedAssets ?? []) {
+      const stripped = asset.replace(/^(?:file|pkg|route|table):/, '');
+      if (
+        normalizedTargets.some(
+          (t) => t === asset || (stripped && targetMatchesScopePath(t, stripped))
+        )
+      ) {
+        return true;
+      }
+    }
     return false;
   };
 
@@ -451,7 +477,11 @@ export function simulateKeystoneFix(input: SimulateKeystoneFixInput): Counterfac
   if (!arcV2) {
     const existingAfterKeys = new Set(afterCompoundChains.map((c) => canonicalChainKey(c)));
     for (const bc of beforeExploitChains) {
-      if (bc.chainType !== 'emergent-graph-chain') continue;
+      const isGraphDependentChain =
+        bc.chainType === 'emergent-graph-chain' ||
+        bc.chainType === 'reachable-cve-fusion' ||
+        bc.id.startsWith('chain-import-hotspot-');
+      if (!isGraphDependentChain) continue;
       if (isContextChainTouched(bc)) continue;
       const key = canonicalChainKey(bc);
       if (!existingAfterKeys.has(key)) {

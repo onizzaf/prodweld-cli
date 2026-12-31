@@ -27,12 +27,24 @@ const STRING_CONCAT_RE = /['"`]\s*\+|\+\s*['"`]/;
 
 // 2. SSRF unvalidated fetch / axios
 const OUTBOUND_HTTP_RE = /(?<![.\w$])(?:fetch|axios(?:\.(?:get|post|put|patch|delete|head|request))?)\s*\(/g;
+const OUTBOUND_FETCH_CALLEE_RE =
+  /^(?:fetch|(?:[\w$.]+\.)?(?:globalThis|global|window|self|undici|crossFetch|nodeFetch|httpClient|fetchClient|event)\.fetch)$/i;
 const UNTRUSTED_URL_SOURCE_RE =
   /\breq\.(?:body|query|params)\.[a-zA-Z0-9_$.]+|\bsearchParams\.get\s*\(\s*['"][^'"]+['"]\s*\)/;
 const AXIOS_CONFIG_URL_UNTRUSTED_RE =
   /\burl\s*:\s*[^,\n}]*(?:\breq\.(?:body|query|params)\.[a-zA-Z0-9_$.]+|\bsearchParams\.get\s*\()/;
 const HAS_SSRF_ALLOWLIST_RE =
   /\b(?:ALLOWED_HOSTS|ALLOW_HOSTS|HOST_ALLOWLIST|ALLOWED_DOMAINS|ALLOWED_ORIGINS|allowlist|allowList|allowedHosts|allowedDomains|allowedOrigins|isAllowedHost|isAllowedUrl|isSafeUrl|validateOutboundUrl|validateTargetUrl)\b/i;
+
+// GHSA CWE-441: Sending attestation or credential headers to a dynamic target host before host validation
+const DYNAMIC_REMOTE_URL_ARG_RE =
+  /\b(?:targetUrl|remoteUrl|callbackUrl|webhookUrl|endpointUrl|peerUrl|attestationUrl|serverUrl|upstreamUrl|destinationUrl|redirectUrl|endpoint)\b/;
+const HARDCODED_URL_OR_RELATIVE_PREFIX_RE =
+  /^(?:['"`]\s*(?:https?:\/\/|\/)|new\s+URL\s*\(\s*['"`][^'"`]+['"`]\s*,\s*['"`]https?:\/\/)/i;
+const CREDENTIAL_OR_ATTESTATION_HEADER_RE =
+  /['"`]?(?:authorization|x-api-key|x-attestation|x-client-attestation|attestation|proxy-authorization)['"`]?\s*:|\bBearer\s+\$\{|\battestationToken\b|\battestationProof\b/i;
+const HOST_VALIDATION_GUARD_RE =
+  /\b(?:ALLOWED_HOSTS|ALLOW_HOSTS|HOST_ALLOWLIST|ALLOWED_DOMAINS|ALLOWED_ORIGINS|allowlist|allowList|allowedHosts|allowedDomains|allowedOrigins|isAllowedHost|isAllowedUrl|isSafeUrl|validateOutboundUrl|validateTargetUrl|verifyHost|assertTrustedHost|assertSafeUrl|isTrustedHost|checkHost)\b|\.hostname\s*(?:===|!==)\s*['"`]/i;
 
 // 3. Open redirect
 const REDIRECT_CALL_RE = /(?:\bres\.redirect|\bNextResponse\.redirect|(?<![.\w$])redirect)\s*\(/g;
@@ -475,6 +487,11 @@ function detectSsrf(
     filePath,
     urlSanitizers
   ).filter((hit) => {
+    // Exclude in-process WinterCG/router dispatch calls like Hono `app.fetch(request, env, ctx)`
+    // while keeping global `fetch(...)` and explicit outbound HTTP-client `.fetch(...)` calls.
+    if (hit.callee.endsWith('.fetch') && !OUTBOUND_FETCH_CALLEE_RE.test(hit.callee)) {
+      return false;
+    }
     // Second/third args to fetch(url, init) or axios.post(url, data, config) are body/init payloads, not the target URL,
     // when the first argument is a static string literal.
     if ((hit.argIndex ?? 0) > 0 && /^(?:fetch|axios\.(?:get|post|put|patch|delete))$/.test(hit.callee)) {
@@ -1054,6 +1071,63 @@ export const auditor: ProdWeldRepoAuditor = {
           recommendation:
             'Parse with new URL(), enforce https:, reject private/loopback IPs, and check hostname against an explicit ALLOWED_HOSTS allowlist before fetching.'
         });
+      } else {
+        // GHSA CWE-441: Attestation or credential headers sent to a dynamic URL before host validation
+        const strippedForCwe441 = getStrippedCode(file);
+        if (
+          CREDENTIAL_OR_ATTESTATION_HEADER_RE.test(strippedForCwe441) &&
+          !HOST_VALIDATION_GUARD_RE.test(strippedForCwe441) &&
+          !importedSanitizers.some((fn) => /Url|Host|Ssrf/i.test(fn))
+        ) {
+          OUTBOUND_HTTP_RE.lastIndex = 0;
+          let om: RegExpExecArray | null;
+          while ((om = OUTBOUND_HTTP_RE.exec(strippedForCwe441)) !== null) {
+            const openIdx = om.index + om[0].length - 1;
+            const win = extractCallWindow(strippedForCwe441, openIdx, 650);
+            const args = splitTopLevelArgs(win);
+            if (args.length === 0) continue;
+            const firstArg = args[0]!.trim();
+            let targetUrlExpr = firstArg;
+            let optionsText = args.slice(1).join(', ');
+            if (firstArg.startsWith('{')) {
+              const urlPropMatch = /\burl\s*:\s*([^,\n}]+)/.exec(firstArg);
+              if (!urlPropMatch?.[1]) continue;
+              targetUrlExpr = urlPropMatch[1].trim();
+              optionsText = firstArg;
+            }
+            if (!targetUrlExpr || !optionsText) continue;
+            if (HARDCODED_URL_OR_RELATIVE_PREFIX_RE.test(targetUrlExpr)) continue;
+            if (/process\.env\./.test(targetUrlExpr)) continue;
+            // Skip plain identifiers bound to a hardcoded literal URL in the same file
+            if (/^[A-Za-z_$][\w$]*$/.test(targetUrlExpr)) {
+              const escIdent = targetUrlExpr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              const literalBindingRe = new RegExp(
+                `\\b(?:const|let|var)\\s+${escIdent}\\s*=\\s*['"\`](?:https?:\\/\\/|\\/)`
+              );
+              if (literalBindingRe.test(strippedForCwe441)) continue;
+            }
+            if (
+              DYNAMIC_REMOTE_URL_ARG_RE.test(targetUrlExpr) &&
+              CREDENTIAL_OR_ATTESTATION_HEADER_RE.test(optionsText)
+            ) {
+              findings.push({
+                id: `ssrf-credential-before-host-validation-${normPath}`,
+                auditorId: AUDITOR_ID,
+                bugClass: 'ssrf-unvalidated-fetch',
+                severity: 'P0',
+                title: `Attestation or credential header sent before host validation in ${normPath}`,
+                detail:
+                  'Attaching Authorization, API key, or attestation headers to an outbound HTTP request targeting a dynamic URL without prior host allowlist validation leaks credentials to attacker-controlled hosts (CWE-441).',
+                evidence: `${om[0]}${win.slice(1)}`.replace(/\s+/g, ' ').slice(0, 130),
+                filePath: normPath,
+                line: findLineNumber(text, om.index),
+                recommendation:
+                  'Parse the target URL with new URL(), enforce https: and an explicit ALLOWED_HOSTS check, and block private/loopback IPs BEFORE attaching Authorization or attestation headers.'
+              });
+              break;
+            }
+          }
+        }
       }
 
       const redirectHit = detectOpenRedirect(text, normPath, importedSanitizers);

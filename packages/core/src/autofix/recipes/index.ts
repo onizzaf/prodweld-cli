@@ -28,6 +28,90 @@ export const MULTI_FILE_RECIPE_IDS: readonly MultiFileRecipeId[] = [
   'framework-cors-cookie-drizzle-hardening'
 ] as const;
 
+export interface MultiFileRecipeCatalogEntry {
+  id: MultiFileRecipeId;
+  bugClasses: readonly string[];
+  description: string;
+}
+
+export const MULTI_FILE_RECIPE_CATALOG: readonly MultiFileRecipeCatalogEntry[] = [
+  {
+    id: 'wire-existing-auth-guard-to-sibling-routes',
+    bugClasses: [
+      'idor-missing-owner-scope',
+      'unguarded-sibling-route',
+      'missing-route-auth-guard',
+      'unauthenticated-admin-route'
+    ],
+    description: 'Wire the repository’s verified auth guard middleware onto unguarded sibling routes'
+  },
+  {
+    id: 'supabase-column-matched-rls-migration',
+    bugClasses: ['missing-rls', 'schema-rls-operation-drift', 'supabase-missing-rls', 'rls-disabled'],
+    description: 'Generate column-matched Supabase Row-Level Security SQL migration for exposed tables'
+  },
+  {
+    id: 'explicit-pii-select-projection',
+    bugClasses: ['silent-pii-credential-overfetch', 'pii-overfetch', 'unprojected-pii-query'],
+    description: 'Add explicit safe Prisma select projections to prevent PII/credential over-fetching'
+  },
+  {
+    id: 'nextjs-server-action-helper-guard',
+    bugClasses: ['nextjs-unprotected-server-action'],
+    description: 'Wire existing verified server session guard into unprotected Next.js Server Actions'
+  },
+  {
+    id: 'workspace-synced-reachable-cve-bump',
+    bugClasses: ['known-dependency-cve', 'reachable-dependency-cve', 'vulnerable-dependency'],
+    description: 'Bump reachable or KEV vulnerable packages consistently across workspace package manifests'
+  },
+  {
+    id: 'framework-cors-cookie-drizzle-hardening',
+    bugClasses: [
+      'non-constant-time-secret-compare',
+      'prototype-pollution-unsafe-merge',
+      'schema-tenant-scope-omitted',
+      'drizzle-unscoped-mutation',
+      'no-unscoped-orm-mutation'
+    ],
+    description: 'Apply portable timing-safe compares, prototype-pollution key guards, and Drizzle WHERE tenant scoping'
+  }
+] as const;
+
+export function resolveMultiFileRecipeIdsForBugClass(bugClass: string): MultiFileRecipeId[] {
+  const norm = bugClass.trim().toLowerCase();
+  if (!norm) return [];
+  return MULTI_FILE_RECIPE_CATALOG.filter((entry) =>
+    entry.bugClasses.some((bc) => bc.toLowerCase() === norm)
+  ).map((entry) => entry.id);
+}
+
+/**
+ * Selects only the multi-file recipes that have matching findings (or unguarded sibling route
+ * signals in ArcContext when auth findings are present) so auto-selection stays fast and targeted.
+ */
+export function selectApplicableMultiFileRecipeIds(
+  findings: readonly AuditFinding[],
+  appContext?: ArcContextGraphV2
+): MultiFileRecipeId[] {
+  const bugClasses = new Set(findings.map((f) => f.bugClass.toLowerCase()));
+  const selected = new Set<MultiFileRecipeId>();
+  for (const entry of MULTI_FILE_RECIPE_CATALOG) {
+    if (entry.bugClasses.some((bc) => bugClasses.has(bc.toLowerCase()))) {
+      selected.add(entry.id);
+    }
+  }
+  if (
+    appContext &&
+    appContext.unguardedSiblingRoutes.length > 0 &&
+    appContext.authGuards.length > 0 &&
+    findings.length > 0
+  ) {
+    selected.add('wire-existing-auth-guard-to-sibling-routes');
+  }
+  return MULTI_FILE_RECIPE_IDS.filter((id) => selected.has(id));
+}
+
 export interface RecipeFileEdit {
   relPath: string;
   existedBefore: boolean;

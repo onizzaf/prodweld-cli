@@ -27,8 +27,10 @@ import {
 import { renderCycloneDxSbom } from './report/sbomRenderer.js';
 import {
   buildPrReviewSuggestionsPayload,
-  renderPrCommentMarkdown
+  renderPrCommentMarkdown,
+  type PrRealDiffEdit
 } from './report/prCommentRenderer.js';
+import { planAutoFixBundle } from './autofix/verifiedFixRunner.js';
 import { renderCursorClaudeFixPlan } from './report/fixPlanRenderer.js';
 import { renderRedTeamHuntPrompt } from './report/redTeamPromptRenderer.js';
 import { checkBadgeEligibility, renderVerifiedBadge } from './report/badgeRenderer.js';
@@ -57,7 +59,9 @@ import {
   type GuardPhase
 } from './mcp/guardRunner.js';
 import {
+  DEFAULT_GUARD_COMMAND_PREFIX,
   getHookTemplate,
+  mergeIdeHooksJson,
   parseStdinHookPayload,
   type IdeHookTarget
 } from './mcp/hookTemplates.js';
@@ -73,6 +77,67 @@ import {
 import type { AuditReport, AuditTier, BrowserEngineName, ProdWeldConfig } from './types.js';
 import { installClientKit } from '../../client-kit/installClientKit.js';
 import { resolveCliVersion } from './version.js';
+
+const EPHEMERAL_RUNNER_PATH_RE =
+  /(?:^|\/)(?:_npx|dlx|bunx-[^/]*|xfs-[^/]*)(?:\/|$)|\/pnpm\/dlx\/|\/yarn\/berry\/cache\//i;
+
+export function formatNodeScriptCommand(
+  scriptPath: string,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const posix = scriptPath.replace(/\\/g, '/');
+  if (/[^A-Za-z0-9_./:-]/.test(posix)) {
+    // Windows cmd.exe does not unescape \$ or \` inside double quotes; only escape quotes on win32.
+    const escaped =
+      platform === 'win32'
+        ? posix.replace(/"/g, '\\"')
+        : posix.replace(/(["\\$`])/g, '\\$1');
+    return `node "${escaped}"`;
+  }
+  return `node ${posix}`;
+}
+
+/**
+ * Resolves a cross-platform, low-latency CLI launcher prefix for `init-hooks --write`.
+ * Prefers a repo-local `node_modules/prodweld/dist/prodweld.mjs` or `./dist/prodweld.mjs`
+ * (zero user paths, offline, <50ms across Windows cmd.exe/PowerShell/Git Bash and POSIX),
+ * then a concrete non-ephemeral installed `prodweld(.mjs)` script, and finally falls back
+ * to `npx --no-install prodweld` (no POSIX-only `command -v`, no `npx -y` network fetches).
+ */
+export function resolveGuardCommandPrefix(
+  repoPath: string,
+  argvScript: string | undefined = process.argv[1],
+  platform: NodeJS.Platform = process.platform
+): string {
+  const absRepo = path.resolve(repoPath);
+  const localPkgEntry = path.join(absRepo, 'node_modules', 'prodweld', 'dist', 'prodweld.mjs');
+  if (fs.existsSync(localPkgEntry)) {
+    return 'node ./node_modules/prodweld/dist/prodweld.mjs';
+  }
+  const localDistEntry = path.join(absRepo, 'dist', 'prodweld.mjs');
+  if (fs.existsSync(localDistEntry)) {
+    return 'node ./dist/prodweld.mjs';
+  }
+  if (argvScript) {
+    try {
+      const resolvedScript = fs.realpathSync(path.resolve(argvScript));
+      const posixResolved = resolvedScript.replace(/\\/g, '/');
+      const isProdWeldBundle = /^prodweld(?:-ops)?\.(?:mjs|cjs|js)$/i.test(path.basename(resolvedScript));
+      const isEphemeralRunner = EPHEMERAL_RUNNER_PATH_RE.test(posixResolved);
+      if (isProdWeldBundle && !isEphemeralRunner && fs.existsSync(resolvedScript)) {
+        const rel = path.relative(absRepo, resolvedScript);
+        if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+          const relPosix = rel.replace(/\\/g, '/');
+          return formatNodeScriptCommand(relPosix.startsWith('.') ? relPosix : `./${relPosix}`, platform);
+        }
+        return formatNodeScriptCommand(resolvedScript, platform);
+      }
+    } catch {
+      // Fall through to cross-platform offline fallback
+    }
+  }
+  return DEFAULT_GUARD_COMMAND_PREFIX;
+}
 
 export function hasFlag(args: string[], flag: string): boolean {
   return args.includes(flag);
@@ -195,6 +260,7 @@ const AUDIT_VALUE_FLAGS = new Set([
   '--exclude',
   '--storage-state',
   '--fuzz-seed',
+  '--passive-only',
   '--changed-files',
   '--base-ref',
   '--git-history-limit',
@@ -324,6 +390,12 @@ export function printSummary(report: AuditReport, outDir?: string): void {
   const { summary } = report;
   console.log(`\n=== ProdWeld Scorecard: ${report.target.label} ===`);
   console.log(`Score: ${summary.score}/100  Grade: ${summary.grade}  Status: ${summary.status}`);
+  if (summary.categorySubscores) {
+    const sub = summary.categorySubscores;
+    console.log(
+      `Subscores: ${sub.security.label} ${sub.security.score}/100 | ${sub.packagesReliability.label} ${sub.packagesReliability.score}/100 | ${sub.accessibilityMobile.label} ${sub.accessibilityMobile.score}/100 | ${sub.launchPerf.label} ${sub.launchPerf.score}/100`
+    );
+  }
   console.log(`P0: ${summary.p0Count} | P1: ${summary.p1Count} | P2: ${summary.p2Count} | Checks: ${summary.totalChecksEvaluated}`);
   console.log(`Auditors: ${summary.auditorsRun} run (${summary.auditorsPassed} pass, ${summary.auditorsFailed} fail, ${summary.auditorsSkipped} skip, ${summary.auditorsErrored} error)`);
   if (
@@ -368,6 +440,29 @@ export function printSummary(report: AuditReport, outDir?: string): void {
           ? `  … +${findings.length - 3} more finding${findings.length - 3 === 1 ? '' : 's'} in scorecard.html`
           : `  … +${findings.length - 3} more finding${findings.length - 3 === 1 ? '' : 's'} (pass --out <dir> for full report)`
       );
+    }
+  }
+
+  const diagnosticWarnings = report.diagnosticWarnings ?? [];
+  if (diagnosticWarnings.length > 0) {
+    console.log(`\nSelf-Check Advisories (non-blocking — score unchanged):`);
+    for (const w of diagnosticWarnings.slice(0, 5)) {
+      console.log(`  • [${w.code}] ${w.message}`);
+      console.log(`    Tip: ${w.guidance}`);
+    }
+    if (diagnosticWarnings.length > 5) {
+      console.log(`  … +${diagnosticWarnings.length - 5} more advisory note${diagnosticWarnings.length - 5 === 1 ? '' : 's'}`);
+    }
+  }
+
+  const coverageWarnings = report.coverageWarnings ?? [];
+  if (coverageWarnings.length > 0) {
+    console.log(`\nCoverage Advisories:`);
+    for (const w of coverageWarnings.slice(0, 5)) {
+      console.log(`  • [${w.code}] ${w.message}`);
+    }
+    if (coverageWarnings.length > 5) {
+      console.log(`  … +${coverageWarnings.length - 5} more coverage note${coverageWarnings.length - 5 === 1 ? '' : 's'}`);
     }
   }
 
@@ -421,7 +516,7 @@ Core Developer Commands:
 Advanced Audit, Guardrails & Verification:
   audit [--repo path] [--tier fast|push|release] [--url url | --dir staticDir] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--browsers chromium,firefox,webkit] [--perf-budget] [--check-print] [--exclude dir] [--storage-state path] [--online] [--semgrep] [--export-graph] [--strict-cve] [--bola] [--trust-target-scripts] [--untrusted] [--public | --weldshield] [--format audit-exchange-v1] [--exchange-dir dir] [--out path]
   guard [--file <path> | --staged | --stdin-hook <claude|cursor>] [--phase pre-tool|post-edit|pre-commit] [--auto-heal] [--json] [--repo <path>]
-  init-hooks --ide <claude|cursor|windsurf|antigravity|git> [--write] [--repo <path>]
+  init-hooks --ide <claude|cursor|windsurf|antigravity|git> [--mcp-tool] [--write] [--repo <path>]
   suppress --bug-class <id> --reason "<why>" --owner "<team>" --expires <YYYY-MM-DD> [--file <relPath>] [--repo <path>]
   invariants:infer [--repo <path>] [--out <file>] [--write] [--json]
   invariants:check [--repo <path>] [--invariants <file>] [--strict-cve] [--json]
@@ -429,7 +524,7 @@ Advanced Audit, Guardrails & Verification:
   verify:patch (--patch <file> | --pr <base>..<head>) [--repo <path>] [--repro <cmd> --trust-target-scripts] [--bug-class <id[,id2]>] [--record-exchange] [--fp-bug-class <id>] [--fp-reason "<why>"] [--exchange-dir <path>] [--json]
   keystone:simulate --target <fileOrNodeId[,target2]> [--repo <path>] [--recipe <id[,id2]>] [--strict-cve] [--json]
   canary --url <url> [--www-redirect] [--expect-corp /og-image.png,/verified-badge.svg] [--allowed-origins https://a.com] [--json]
-  diff <before.json> <after.json> [--out dir] [--pdf]
+  diff <before.json> <after.json> [--out dir] [--pdf] [--proof-card] [--public]
   --list-rules [--format json] [--exchange-dir dir]
   taxonomy:report [--format json]
   init-client-kit <targetRepoPath>
@@ -458,7 +553,7 @@ async function runAuditCliCommand(params: {
       : getFlag(rest, '--repo');
 
   const repoPath =
-    mode === 'audit'
+    mode === 'audit' || mode === 'check:release'
       ? (explicitRepo ?? firstPositional ?? (hasUrlOrDir ? undefined : '.'))
       : (explicitRepo ?? firstPositional ?? '.');
 
@@ -487,6 +582,7 @@ async function runAuditCliCommand(params: {
   const cliCheckPrint = hasFlag(rest, '--check-print');
   const cliFuzz = hasFlag(rest, '--fuzz');
   const cliFuzzSeed = hasFlag(rest, '--fuzz-seed') ? getRequiredFlagValue(rest, '--fuzz-seed') : undefined;
+  const cliPassiveOnly = hasFlag(rest, '--passive-only');
   const changedFiles = parseCsvFlag(getFlag(rest, '--changed-files'));
   const baseRef = hasFlag(rest, '--base-ref') ? getRequiredFlagValue(rest, '--base-ref') : undefined;
   const rawGitLimit = getFlag(rest, '--git-history-limit');
@@ -551,8 +647,9 @@ async function runAuditCliCommand(params: {
         ...(effectiveBrowsers ? { browsers: effectiveBrowsers } : {}),
         ...(effectivePerfBudget ? { perfBudget: true } : {}),
         ...(effectiveCheckPrint ? { checkPrint: true } : {}),
-        ...(cliFuzz && tier === 'release' ? { fuzz: true } : {}),
-        ...(cliFuzzSeed ? { fuzzSeed: cliFuzzSeed } : {}),
+        ...(cliPassiveOnly ? { passiveOnly: true } : {}),
+        ...(cliFuzz && !cliPassiveOnly && tier === 'release' ? { fuzz: true } : {}),
+        ...(cliFuzzSeed && !cliPassiveOnly ? { fuzzSeed: cliFuzzSeed } : {}),
         ...(changedFiles ? { changedFiles } : {}),
         ...(baseRef ? { baseRef } : {}),
         ...(gitHistoryLimit !== undefined ? { gitHistoryLimit } : {}),
@@ -632,6 +729,14 @@ async function runAuditCliCommand(params: {
   const outDir = needsDiskArtifacts
     ? path.resolve(rawOut ?? path.join('out', `audit-${tier}`))
     : undefined;
+  const wantPrComment = rest.includes('--pr-comment');
+  const prewarmedContext =
+    wantPrComment && repoPath
+      ? loadOrRefreshWarmContext(path.resolve(repoPath), {
+          ignoreDirs: ignoreDirs ?? DEFAULT_IGNORE_DIRS,
+          ignoreFiles: cfg.ignoreFiles ?? []
+        })
+      : undefined;
   const report = await runAudit({
     label,
     brand: getFlag(rest, '--brand') ?? cfg.brand ?? 'ProdWeld',
@@ -646,8 +751,9 @@ async function runAuditCliCommand(params: {
     ...(effectiveBrowsers ? { browsers: effectiveBrowsers } : {}),
     ...(effectivePerfBudget ? { perfBudget: true } : {}),
     ...(effectiveCheckPrint ? { checkPrint: true } : {}),
-    ...(cliFuzz && tier === 'release' ? { fuzz: true } : {}),
-    ...(cliFuzzSeed ? { fuzzSeed: cliFuzzSeed } : {}),
+    ...(cliPassiveOnly ? { passiveOnly: true } : {}),
+    ...(cliFuzz && !cliPassiveOnly && tier === 'release' ? { fuzz: true } : {}),
+    ...(cliFuzzSeed && !cliPassiveOnly ? { fuzzSeed: cliFuzzSeed } : {}),
     ...(changedFiles ? { changedFiles } : {}),
     ...(baseRef ? { baseRef } : {}),
     ...(gitHistoryLimit !== undefined ? { gitHistoryLimit } : {}),
@@ -668,7 +774,8 @@ async function runAuditCliCommand(params: {
     ...(tier === 'release' && cfg.smokeFlows !== undefined ? { smokeFlows: cfg.smokeFlows } : {}),
     ...(outDir ? { outDir } : {}),
     ...(ignoreDirs ? { ignoreDirs } : {}),
-    ...(cfg.ignoreFiles ? { ignoreFiles: cfg.ignoreFiles } : {})
+    ...(cfg.ignoreFiles ? { ignoreFiles: cfg.ignoreFiles } : {}),
+    ...(prewarmedContext ? { warmContext: prewarmedContext } : {})
   });
 
   const outputReport = publicMode ? applyWeldShieldPublicTransform(report) : report;
@@ -691,11 +798,38 @@ async function runAuditCliCommand(params: {
     if (rest.includes('--sarif')) {
       fs.writeFileSync(path.join(outDir, 'scorecard.sarif'), renderSarif(outputReport), 'utf8');
     }
-    if (rest.includes('--pr-comment')) {
-      fs.writeFileSync(path.join(outDir, 'pr-comment.md'), renderPrCommentMarkdown(outputReport), 'utf8');
+    if (wantPrComment) {
+      const realDiffEdits: PrRealDiffEdit[] = [];
+      if (repoPath && outputReport.findings.length > 0) {
+        try {
+          const absRepo = path.resolve(repoPath);
+          const warm =
+            prewarmedContext ??
+            loadOrRefreshWarmContext(absRepo, {
+              ignoreDirs: ignoreDirs ?? DEFAULT_IGNORE_DIRS,
+              ignoreFiles: cfg.ignoreFiles ?? []
+            });
+          const bundle = await planAutoFixBundle({
+            repoRoot: absRepo,
+            files: warm.files,
+            findings: outputReport.findings,
+            appContext: warm.appContext,
+            staticDir: staticDir ? path.resolve(staticDir) : undefined
+          });
+          realDiffEdits.push(...bundle.mergedFileEdits);
+        } catch {
+          // Fall back gracefully to generic snippets if repo planning is unavailable
+        }
+      }
+      const prRenderOpts = realDiffEdits.length > 0 ? { realDiffEdits } : undefined;
+      fs.writeFileSync(
+        path.join(outDir, 'pr-comment.md'),
+        renderPrCommentMarkdown(outputReport, undefined, prRenderOpts),
+        'utf8'
+      );
       fs.writeFileSync(
         path.join(outDir, 'pr-review-suggestions.json'),
-        `${JSON.stringify(buildPrReviewSuggestionsPayload(outputReport), null, 2)}\n`,
+        `${JSON.stringify(buildPrReviewSuggestionsPayload(outputReport, 10, prRenderOpts), null, 2)}\n`,
         'utf8'
       );
     }
@@ -1080,7 +1214,8 @@ export async function dispatchPublicCommand(
       brand: cfg.brand ?? 'ProdWeld',
       ignoreDirs: cfg.ignoreDirs,
       ignoreFiles: cfg.ignoreFiles,
-      strictCve
+      strictCve,
+      warmContext: warm
     });
     const evaluation = evaluateInvariants({
       invariantsFile: validated.value,
@@ -1277,7 +1412,8 @@ export async function dispatchPublicCommand(
       brand: cfg.brand ?? 'ProdWeld',
       ignoreDirs: cfg.ignoreDirs,
       ignoreFiles: cfg.ignoreFiles,
-      strictCve
+      strictCve,
+      warmContext: warm
     });
 
     const simDiff = simulateKeystoneFix({
@@ -1583,8 +1719,13 @@ export async function dispatchPublicCommand(
     }
     const ide = ideRaw as IdeHookTarget;
     const write = hasFlag(hookArgs, '--write');
+    const useMcpToolPostEdit = hasFlag(hookArgs, '--mcp-tool');
     const repoPath = path.resolve(getFlag(hookArgs, '--repo') ?? '.');
-    const bundle = getHookTemplate(ide);
+    const guardCommandPrefix = write ? resolveGuardCommandPrefix(repoPath) : undefined;
+    const bundle = getHookTemplate(ide, {
+      useMcpToolPostEdit,
+      ...(guardCommandPrefix ? { guardCommandPrefix } : {})
+    });
 
     if (!write) {
       console.log(`# ${bundle.title} -> ${bundle.targetPath}`);
@@ -1602,49 +1743,13 @@ export async function dispatchPublicCommand(
 
     if (bundle.format === 'json' && fs.existsSync(outFile)) {
       try {
-        const existing = JSON.parse(fs.readFileSync(outFile, 'utf8')) as Record<string, unknown>;
+        const existingRaw = fs.readFileSync(outFile, 'utf8').replace(/^\uFEFF/, '');
+        const existing = JSON.parse(existingRaw) as unknown;
         const incoming = JSON.parse(bundle.content) as Record<string, unknown>;
-        const merged: Record<string, unknown> = { ...existing, ...incoming };
-        if (
-          existing.hooks &&
-          typeof existing.hooks === 'object' &&
-          incoming.hooks &&
-          typeof incoming.hooks === 'object'
-        ) {
-          const existingHooks = existing.hooks as Record<string, unknown>;
-          const incomingHooks = incoming.hooks as Record<string, unknown>;
-          const mergedHooks: Record<string, unknown> = { ...existingHooks };
-          for (const [eventKey, incomingVal] of Object.entries(incomingHooks)) {
-            const existingVal = existingHooks[eventKey];
-            if (Array.isArray(existingVal) && Array.isArray(incomingVal)) {
-              const serializedExisting = new Set(existingVal.map((item) => JSON.stringify(item)));
-              const combined = [...existingVal];
-              for (const item of incomingVal) {
-                const key = JSON.stringify(item);
-                if (!serializedExisting.has(key)) {
-                  combined.push(item);
-                  serializedExisting.add(key);
-                }
-              }
-              mergedHooks[eventKey] = combined;
-            } else {
-              mergedHooks[eventKey] = incomingVal;
-            }
-          }
-          merged.hooks = mergedHooks;
+        if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+          const merged = mergeIdeHooksJson(existing as Record<string, unknown>, incoming);
+          finalContent = `${JSON.stringify(merged, null, 2)}\n`;
         }
-        if (
-          existing.mcpServers &&
-          typeof existing.mcpServers === 'object' &&
-          incoming.mcpServers &&
-          typeof incoming.mcpServers === 'object'
-        ) {
-          merged.mcpServers = {
-            ...(existing.mcpServers as Record<string, unknown>),
-            ...(incoming.mcpServers as Record<string, unknown>)
-          };
-        }
-        finalContent = `${JSON.stringify(merged, null, 2)}\n`;
       } catch {
         // Fallback to clean template write if existing file is unparseable
       }
