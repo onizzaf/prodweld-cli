@@ -8,6 +8,7 @@ export interface PublicTargetGuardOk {
 export interface PublicTargetGuardBlock {
   ok: false;
   reason: string;
+  code?: 'SSRF_BLOCKED' | 'DNS_ERROR' | 'INVALID_URL';
 }
 
 export type PublicTargetGuardResult = PublicTargetGuardOk | PublicTargetGuardBlock;
@@ -158,51 +159,51 @@ export function validatePublicWebUrlSync(
   const allowLoopback = Boolean(opts.allowLoopback);
   const trimmed = rawUrl.trim();
   if (!trimmed || trimmed.length > 512) {
-    return { ok: false, reason: 'URL must be a non-empty string up to 512 characters.' };
+    return { ok: false, code: 'INVALID_URL', reason: 'URL must be a non-empty string up to 512 characters.' };
   }
   if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) {
-    return { ok: false, reason: 'URL contains forbidden control characters or whitespace.' };
+    return { ok: false, code: 'INVALID_URL', reason: 'URL contains forbidden control characters or whitespace.' };
   }
 
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    return { ok: false, reason: 'Invalid URL format.' };
+    return { ok: false, code: 'INVALID_URL', reason: 'Invalid URL format.' };
   }
 
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    return { ok: false, reason: 'Only http:// and https:// URLs are permitted.' };
+    return { ok: false, code: 'INVALID_URL', reason: 'Only http:// and https:// URLs are permitted.' };
   }
   if (parsed.username || parsed.password) {
-    return { ok: false, reason: 'Embedded URL credentials are not permitted.' };
+    return { ok: false, code: 'SSRF_BLOCKED', reason: 'Embedded URL credentials are not permitted.' };
   }
 
   const host = parsed.hostname.toLowerCase().trim();
   if (!host) {
-    return { ok: false, reason: 'Missing hostname.' };
+    return { ok: false, code: 'INVALID_URL', reason: 'Missing hostname.' };
   }
   if (host.endsWith('.')) {
-    return { ok: false, reason: 'Trailing-dot FQDNs are blocked.' };
+    return { ok: false, code: 'SSRF_BLOCKED', reason: 'Trailing-dot FQDNs are blocked.' };
   }
   if (allowLoopback && isLoopbackHostLiteral(host)) {
     return { ok: true, url: parsed };
   }
   if (BLOCKED_EXACT_HOSTNAMES.has(host)) {
-    return { ok: false, reason: 'Loopback, metadata, or reserved hostnames are blocked.' };
+    return { ok: false, code: 'SSRF_BLOCKED', reason: 'Loopback, metadata, or reserved hostnames are blocked.' };
   }
   if (BLOCKED_HOSTNAME_SUFFIXES.some((sfx) => host.endsWith(sfx))) {
-    return { ok: false, reason: 'Internal or local network hostnames are blocked.' };
+    return { ok: false, code: 'SSRF_BLOCKED', reason: 'Internal or local network hostnames are blocked.' };
   }
   if (isBlockedIpv6Address(host, allowLoopback)) {
-    return { ok: false, reason: 'Private, loopback, transition, or reserved IPv6 addresses are blocked.' };
+    return { ok: false, code: 'SSRF_BLOCKED', reason: 'Private, loopback, transition, or reserved IPv6 addresses are blocked.' };
   }
   const v4 = parseIpv4Octets(host);
   if (v4 && isBlockedIpv4Address(host, allowLoopback)) {
-    return { ok: false, reason: 'Private, loopback, or reserved IPv4 addresses are blocked.' };
+    return { ok: false, code: 'SSRF_BLOCKED', reason: 'Private, loopback, or reserved IPv4 addresses are blocked.' };
   }
   if (!host.includes('.') && !host.includes(':')) {
-    return { ok: false, reason: 'Single-label internal hostnames are blocked.' };
+    return { ok: false, code: 'SSRF_BLOCKED', reason: 'Single-label internal hostnames are blocked.' };
   }
 
   return { ok: true, url: parsed };
@@ -236,21 +237,21 @@ export async function validatePublicWebUrl(
   try {
     const records = await lookupFn(host);
     if (!Array.isArray(records) || records.length === 0) {
-      return { ok: false, reason: `DNS resolution returned no addresses for "${host}".` };
+      return { ok: false, code: 'DNS_ERROR', reason: `DNS resolution returned no addresses for "${host}".` };
     }
     for (const rec of records) {
       const ip = rec.address.trim();
       if (rec.family === 6 || ip.includes(':')) {
         if (isBlockedIpv6Address(ip, opts.allowLoopback)) {
-          return { ok: false, reason: `Hostname "${host}" resolved to blocked IPv6 address (${ip}).` };
+          return { ok: false, code: 'SSRF_BLOCKED', reason: `Hostname "${host}" resolved to blocked IPv6 address (${ip}).` };
         }
       } else if (isBlockedIpv4Address(ip, opts.allowLoopback)) {
-        return { ok: false, reason: `Hostname "${host}" resolved to blocked IPv4 address (${ip}).` };
+        return { ok: false, code: 'SSRF_BLOCKED', reason: `Hostname "${host}" resolved to blocked IPv4 address (${ip}).` };
       }
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return { ok: false, reason: `DNS lookup failed for "${host}": ${msg}` };
+    return { ok: false, code: 'DNS_ERROR', reason: `DNS lookup failed for "${host}": ${msg}` };
   }
 
   return syncResult;

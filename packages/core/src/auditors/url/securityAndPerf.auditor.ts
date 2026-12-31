@@ -1430,7 +1430,7 @@ export function createSecurityAndPerfAuditor(deps?: {
       const forceCanaryProbes =
         (ctx as { probeActiveCanaries?: boolean }).probeActiveCanaries === true;
 
-      if (parsedEffective && !isLocalDesktop && (hasQueryParams || forceCanaryProbes)) {
+      if (!ctx.passiveOnly && parsedEffective && !isLocalDesktop && (hasQueryParams || forceCanaryProbes)) {
         const REDIRECT_PARAM_RE = /^(?:next|redirect|redirect_to|returnto|callback|continue|url|to)$/i;
         const firstParam = [...parsedEffective.searchParams.keys()][0] ?? 'q';
         const redirectParam =

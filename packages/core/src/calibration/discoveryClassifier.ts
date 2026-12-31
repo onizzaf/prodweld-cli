@@ -97,8 +97,8 @@ export interface DiscoveryFeed {
 const DEFAULT_CWE_TOKENS: Readonly<Record<string, readonly string[]>> = {
   'CWE-20': ['api-input-validation', 'mass-assignment', 'mcp-tool-unvalidated-sink'],
   'CWE-22': ['path-prefix-traversal', 'zip-slip', 'traversal'],
-  'CWE-59': ['path-prefix-traversal', 'path-traversal'],
-  'CWE-73': ['path-prefix-traversal', 'path-traversal'],
+  'CWE-59': ['path-prefix-traversal', 'path-traversal', 'symlink-webroot-escape'],
+  'CWE-73': ['path-prefix-traversal', 'path-traversal', 'symlink-webroot-escape'],
   'CWE-78': ['command-injection', 'unsafe-media-command-interpolation'],
   'CWE-79': ['xss', 'content-script-unsafe-dom'],
   'CWE-88': ['command-injection', 'unsafe-media-command-interpolation'],
@@ -118,7 +118,8 @@ const DEFAULT_CWE_TOKENS: Readonly<Record<string, readonly string[]>> = {
   'CWE-346': ['host-header-dns-rebinding', 'untrusted-host-header-url', 'postmessage-missing-origin-check', 'cors-wildcard'],
   'CWE-347': ['jwt-unverified-decode', 'unverified-stripe-webhook', 'non-constant-time-secret-compare'],
   'CWE-352': ['csrf', 'origin'],
-  'CWE-367': ['path-prefix-traversal', 'webhook-missing-idempotency'],
+  'CWE-362': ['lockless-state-file-race', 'non-atomic-balance-race'],
+  'CWE-367': ['path-prefix-traversal', 'symlink-webroot-escape', 'webhook-missing-idempotency'],
   'CWE-384': ['session-fixation'],
   'CWE-400': ['rate-limit', 'unbounded', 'redos', 'unbounded-response-stream-and-callback-ordering'],
   'CWE-436': ['spoofable-ip-header-trust', 'host-header-dns-rebinding', 'untrusted-host-header-url'],
@@ -284,6 +285,8 @@ const BUG_CLASS_TO_AUDITOR_HINT: Readonly<Record<string, string>> = {
   'mass-assignment-orm-write': 'injection-and-upload',
   'unsafe-file-upload-handling': 'injection-and-upload',
   'path-prefix-traversal': 'injection-and-upload',
+  'symlink-webroot-escape': 'injection-and-upload',
+  'url-userinfo-credential-or-bypass': 'injection-and-upload',
   'js-template-sandbox-escape': 'injection-and-upload',
   'vm2-sandbox-escape-usage': 'injection-and-upload',
   'dynamic-function-code-sink': 'injection-and-upload',
@@ -292,6 +295,9 @@ const BUG_CLASS_TO_AUDITOR_HINT: Readonly<Record<string, string>> = {
   'dns-rebinding-unguarded-local-server': 'api-abuse-cors',
   'spoofable-ip-header-trust': 'api-abuse-cors',
   'unbounded-response-stream-and-callback-ordering': 'edge-cache-and-resilience',
+  'promise-all-batch-wipeout': 'edge-cache-and-resilience',
+  'fake-verified-test-stub': 'false-green',
+  'lockless-state-file-race': 'vibe-code-structural',
   'secret-exposure': 'secrets',
   'committed-env': 'secrets',
   'log-secret-leakage': 'secrets',
@@ -405,7 +411,7 @@ function inferForgeChainsForText(haystack: string): string[] {
   if (/\b(?:secret|token|credential|log|pii|leak|storage)\b/i.test(haystack)) hits.add('ForgeSiphon');
   if (/\b(?:stripe|billing|webhook|checkout|payment|refund)\b/i.test(haystack)) hits.add('ForgeAssay');
   if (/\b(?:ssrf|cors|host|dns\s+rebind|websocket|origin|csrf|redirect)\b/i.test(haystack)) hits.add('ForgeBreach');
-  if (/\b(?:llm|mcp|rag|agent|prompt|ai)\b/i.test(haystack)) hits.add('ForgeOverlord');
+  if (/\b(?:llm|mcp|model\s+context\s+protocol|rag\b|prompt\s+(?:injection|hijack|poison|leak)|ai\s+agent|agent\s+tool|agentic)\b/i.test(haystack)) hits.add('ForgeOverlord');
   if (/\b(?:docker|k8s|iam|iac|upload|archive|zip|parse|sandbox|template)\b/i.test(haystack)) hits.add('ForgeFoundry');
   if (/\b(?:electron|tauri|desktop|local\s+server|ipc|loopback)\b/i.test(haystack)) hits.add('ForgeSpindle');
   if (/\b(?:ci|test|false[- ]green|crlf|supply[- ]chain|lockfile|cve)\b/i.test(haystack)) hits.add('ForgeTemper');
@@ -436,6 +442,19 @@ function resolveCoveringAuditors(
   return [...set].sort();
 }
 
+function escapeTokenRegex(token: string): string {
+  return token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function hasAnchoredTokenMatch(haystack: string, token: string): boolean {
+  const low = token.toLowerCase().trim();
+  if (!low) return false;
+  if (low.length <= 5 && /^[a-z0-9-]+$/.test(low)) {
+    return new RegExp(`(?:^|[^a-z0-9])${escapeTokenRegex(low)}(?:$|[^a-z0-9])`, 'i').test(haystack);
+  }
+  return haystack.includes(low);
+}
+
 function matchRulesByTokens(
   tokens: readonly string[],
   ctx: DiscoveryClassifierContext
@@ -450,7 +469,7 @@ function matchRulesByTokens(
     const low = token.toLowerCase();
     for (const entry of catalogEntries) {
       const hay = `${entry.ruleId} ${entry.ruleFamily}`.toLowerCase();
-      if (hay.includes(low)) {
+      if (hasAnchoredTokenMatch(hay, low)) {
         matched.add(entry.ruleId);
       }
     }

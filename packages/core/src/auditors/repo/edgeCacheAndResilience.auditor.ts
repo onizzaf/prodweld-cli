@@ -5,6 +5,7 @@ import {
   walkAst
 } from '../../analysis/astHelper.js';
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
+import { batchPromiseResilienceChecks } from './checks/batchPromiseResilienceChecks.js';
 import { crlfHashDriftChecks } from './checks/crlfHashDriftChecks.js';
 import { streamAndCallbackOrderChecks } from './checks/streamAndCallbackOrderChecks.js';
 import { findLineNumber, getStrippedCode } from './lexingHelpers.js';
@@ -899,11 +900,13 @@ export const auditor: ProdWeldRepoAuditor = {
     BUG_COLLAPSED_DOWNLOAD_ERROR,
     BUG_FETCH_JSON_UNCHECKED,
     ...crlfHashDriftChecks.bugClasses,
-    ...streamAndCallbackOrderChecks.bugClasses
+    ...streamAndCallbackOrderChecks.bugClasses,
+    ...batchPromiseResilienceChecks.bugClasses
   ],
   async run(ctx) {
     const crlfOut = await crlfHashDriftChecks.run(ctx);
     const streamOrderOut = await streamAndCallbackOrderChecks.run(ctx);
+    const batchOut = await batchPromiseResilienceChecks.run(ctx);
     const hostBugClasses = [
       BUG_CACHE_AUTH_LEAK,
       BUG_FETCH_TIMEOUT,
@@ -926,7 +929,8 @@ export const auditor: ProdWeldRepoAuditor = {
           bugClasses: hostBugClasses
         },
         { output: crlfOut, bugClasses: crlfHashDriftChecks.bugClasses },
-        { output: streamOrderOut, bugClasses: streamAndCallbackOrderChecks.bugClasses }
+        { output: streamOrderOut, bugClasses: streamAndCallbackOrderChecks.bugClasses },
+        { output: batchOut, bugClasses: batchPromiseResilienceChecks.bugClasses }
       ]);
     }
 
@@ -1200,7 +1204,8 @@ export const auditor: ProdWeldRepoAuditor = {
     return mergeRepoAuditorOutputs(AUDITOR_ID, [
       { output: hostOut, bugClasses: hostBugClasses },
       { output: crlfOut, bugClasses: crlfHashDriftChecks.bugClasses },
-      { output: streamOrderOut, bugClasses: streamAndCallbackOrderChecks.bugClasses }
+      { output: streamOrderOut, bugClasses: streamAndCallbackOrderChecks.bugClasses },
+      { output: batchOut, bugClasses: batchPromiseResilienceChecks.bugClasses }
     ]);
   }
 };

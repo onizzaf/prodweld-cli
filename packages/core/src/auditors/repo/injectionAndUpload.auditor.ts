@@ -9,6 +9,7 @@ import { getImportedSanitizersForFile } from '../../runner/appContextGraph.js';
 import type { ArcContextGraphV2, AuditFinding, DbSchemaGraph, ProdWeldRepoAuditor } from '../../types.js';
 import { fileParsingAndPrototypeChecks } from './checks/fileParsingAndPrototypeChecks.js';
 import { jsSandboxTemplateChecks } from './checks/jsSandboxTemplateChecks.js';
+import { symlinkAndUserinfoChecks } from './checks/symlinkAndUserinfoChecks.js';
 import { getStrippedCode, stripJsCommentsPreserveLines } from './lexingHelpers.js';
 import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
 import { getProductionFiles } from '../../runner/posixPathUtils.js';
@@ -1019,7 +1020,8 @@ export const auditor: ProdWeldRepoAuditor = {
     'path-prefix-traversal',
     'js-template-sandbox-escape',
     ...jsSandboxTemplateChecks.bugClasses,
-    ...fileParsingAndPrototypeChecks.bugClasses
+    ...fileParsingAndPrototypeChecks.bugClasses,
+    ...symlinkAndUserinfoChecks.bugClasses
   ],
   async run(ctx) {
     const findings: AuditFinding[] = [];
@@ -1227,6 +1229,7 @@ export const auditor: ProdWeldRepoAuditor = {
     };
     const sandboxOut = await jsSandboxTemplateChecks.run(ctx);
     const parseOut = await fileParsingAndPrototypeChecks.run(ctx);
+    const symlinkUserinfoOut = await symlinkAndUserinfoChecks.run(ctx);
     return mergeRepoAuditorOutputs(AUDITOR_ID, [
       {
         output: hostOut,
@@ -1241,7 +1244,8 @@ export const auditor: ProdWeldRepoAuditor = {
         ]
       },
       { output: sandboxOut, bugClasses: jsSandboxTemplateChecks.bugClasses },
-      { output: parseOut, bugClasses: fileParsingAndPrototypeChecks.bugClasses }
+      { output: parseOut, bugClasses: fileParsingAndPrototypeChecks.bugClasses },
+      { output: symlinkUserinfoOut, bugClasses: symlinkAndUserinfoChecks.bugClasses }
     ]);
   }
 };

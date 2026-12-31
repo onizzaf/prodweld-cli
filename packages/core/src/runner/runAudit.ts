@@ -75,6 +75,7 @@ import {
   type AuditProgressEvent,
   type AuditProgressFindingSummary,
   type AuditReport,
+  type AuditReportSummary,
   type AuditorResult,
   type AuditTier,
   type BrowserEngineName,
@@ -3105,6 +3106,17 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
     }
   }
 
+  const zeroUnverifiedCategorySubscores = (targetSummary: AuditReportSummary): void => {
+    if (!targetSummary.categorySubscores) return;
+    const sub = targetSummary.categorySubscores;
+    targetSummary.categorySubscores = {
+      security: { ...sub.security, score: 0, grade: 'F', unverified: true },
+      packagesReliability: { ...sub.packagesReliability, score: 0, grade: 'F', unverified: true },
+      accessibilityMobile: { ...sub.accessibilityMobile, score: 0, grade: 'F', unverified: true },
+      launchPerf: { ...sub.launchPerf, score: 0, grade: 'F', unverified: true }
+    };
+  };
+
   const summary = computeScoreSummary(activeResults, finalFindings, compoundChains, {
     strictCve: options.strictCve
   });
@@ -3113,6 +3125,7 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
     summary.score = 0;
     summary.grade = 'F';
     summary.unverifiedSurface = true;
+    zeroUnverifiedCategorySubscores(summary);
   }
   if (hasBlockingInvariantViolation) {
     summary.status = 'FAIL';
@@ -3172,6 +3185,7 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
       summary.status = 'FAIL';
       summary.score = 0;
       summary.grade = 'F';
+      zeroUnverifiedCategorySubscores(summary);
     }
   }
 

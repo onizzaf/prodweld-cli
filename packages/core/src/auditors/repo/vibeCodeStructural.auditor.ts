@@ -9,6 +9,7 @@ import type {
 } from '../../types.js';
 import { disabledButtonA11yChecks } from './checks/disabledButtonA11yChecks.js';
 import { hashRouterQueryChecks } from './checks/hashRouterQueryChecks.js';
+import { stateFileConcurrencyChecks } from './checks/stateFileConcurrencyChecks.js';
 import { extractDelimitedWindow, getStrippedCode, stripJsCommentsPreserveLines } from './lexingHelpers.js';
 import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
 import { getProductionFiles } from '../../runner/posixPathUtils.js';
@@ -2635,7 +2636,8 @@ export const auditor: ProdWeldRepoAuditor = {
     'stealth-subprocessor-claim-contradiction',
     'ui-stub-cta-or-fake-backend',
     ...hashRouterQueryChecks.bugClasses,
-    ...disabledButtonA11yChecks.bugClasses
+    ...disabledButtonA11yChecks.bugClasses,
+    ...stateFileConcurrencyChecks.bugClasses
   ],
   async run(ctx) {
     const findings: AuditFinding[] = [];
@@ -3288,6 +3290,7 @@ export const auditor: ProdWeldRepoAuditor = {
     };
     const hashOut = await hashRouterQueryChecks.run(ctx);
     const btnOut = await disabledButtonA11yChecks.run(ctx);
+    const stateLockOut = await stateFileConcurrencyChecks.run(ctx);
     return mergeRepoAuditorOutputs(AUDITOR_ID, [
       {
         output: hostOut,
@@ -3310,7 +3313,8 @@ export const auditor: ProdWeldRepoAuditor = {
         ]
       },
       { output: hashOut, bugClasses: hashRouterQueryChecks.bugClasses },
-      { output: btnOut, bugClasses: disabledButtonA11yChecks.bugClasses }
+      { output: btnOut, bugClasses: disabledButtonA11yChecks.bugClasses },
+      { output: stateLockOut, bugClasses: stateFileConcurrencyChecks.bugClasses }
     ]);
   }
 };

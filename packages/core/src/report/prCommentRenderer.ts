@@ -484,7 +484,7 @@ export function renderPrCommentMarkdown(
         summary.categorySubscores.accessibilityMobile,
         summary.categorySubscores.launchPerf
       ]
-        .map((s) => `${s.label}: ${s.score}/100 (${s.grade})`)
+        .map((s) => `${s.label}: ${s.score}/100 (${s.grade}${s.unverified ? ' · Unverified' : ''})`)
         .join(' · ')}`
     : '';
 

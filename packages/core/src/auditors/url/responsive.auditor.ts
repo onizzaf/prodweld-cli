@@ -1102,114 +1102,119 @@ export const auditor: ProdWeldUrlAuditor = {
           });
         }
 
-        try {
-          const secProbe = (await ctx.page.evaluate(SECONDARY_TAB_TOUCH_PROBE_SCRIPT)) as {
-            issues?: SecondaryTabTouchIssue[];
-            queryTabUrls?: Array<{ url: string; label: string }>;
-          } | null;
-          const secondaryIssues: SecondaryTabTouchIssue[] = Array.isArray(secProbe?.issues)
-            ? [...secProbe.issues]
-            : [];
-          const queryTabUrls = Array.isArray(secProbe?.queryTabUrls) ? secProbe.queryTabUrls : [];
+        if (!ctx.passiveOnly) {
+          try {
+            const secProbe = (await ctx.page.evaluate(SECONDARY_TAB_TOUCH_PROBE_SCRIPT)) as {
+              issues?: SecondaryTabTouchIssue[];
+              queryTabUrls?: Array<{ url: string; label: string }>;
+            } | null;
+            const secondaryIssues: SecondaryTabTouchIssue[] = Array.isArray(secProbe?.issues)
+              ? [...secProbe.issues]
+              : [];
+            const queryTabUrls = Array.isArray(secProbe?.queryTabUrls) ? secProbe.queryTabUrls : [];
 
-          if (queryTabUrls.length > 0 && secondaryIssues.length < 10) {
-            const returnUrl = ctx.page.url() || ctx.url;
-            try {
-              for (const qTab of queryTabUrls) {
-                if (secondaryIssues.length >= 10) break;
-                await ctx.page.goto(qTab.url, { waitUntil: 'load', timeout: 10000 });
-                await ctx.page.waitForTimeout(80);
-                const qProbe = await ctx.page.evaluate<ViewportProbePayload>(
-                  buildViewportProbeScript(true, 'mobile', 43.5)
-                );
-                for (const t of qProbe.tinyTargets ?? []) {
-                  secondaryIssues.push({
-                    tabLabel: qTab.label,
-                    controlLabel: t.label,
-                    w: t.w,
-                    h: t.h,
-                    isSvg: false
-                  });
+            if (queryTabUrls.length > 0 && secondaryIssues.length < 10) {
+              const returnUrl = ctx.page.url() || ctx.url;
+              try {
+                for (const qTab of queryTabUrls) {
+                  if (secondaryIssues.length >= 10) break;
+                  await ctx.page.goto(qTab.url, { waitUntil: 'load', timeout: 10000 });
+                  await ctx.page.waitForTimeout(80);
+                  const qProbe = await ctx.page.evaluate<ViewportProbePayload>(
+                    buildViewportProbeScript(true, 'mobile', 43.5)
+                  );
+                  for (const t of qProbe.tinyTargets ?? []) {
+                    secondaryIssues.push({
+                      tabLabel: qTab.label,
+                      controlLabel: t.label,
+                      w: t.w,
+                      h: t.h,
+                      isSvg: false
+                    });
+                  }
+                  for (const t of qProbe.svgTinyTargets ?? []) {
+                    secondaryIssues.push({
+                      tabLabel: qTab.label,
+                      controlLabel: t.label,
+                      w: t.w,
+                      h: t.h,
+                      isSvg: true
+                    });
+                  }
                 }
-                for (const t of qProbe.svgTinyTargets ?? []) {
-                  secondaryIssues.push({
-                    tabLabel: qTab.label,
-                    controlLabel: t.label,
-                    w: t.w,
-                    h: t.h,
-                    isSvg: true
-                  });
-                }
+              } finally {
+                await ctx.page.goto(returnUrl, { waitUntil: 'load', timeout: 10000 });
+                await ctx.page.waitForTimeout(60);
               }
-            } finally {
-              await ctx.page.goto(returnUrl, { waitUntil: 'load', timeout: 10000 });
-              await ctx.page.waitForTimeout(60);
             }
-          }
 
-          if (secondaryIssues.length > 0) {
-            checksEvaluated++;
-            for (const [idx, issue] of secondaryIssues.slice(0, 6).entries()) {
-              findings.push({
-                id: `responsive-secondary-tab-touch-${idx}`,
-                auditorId: 'responsive',
-                bugClass: 'secondary-tab-and-svg-touch-target-floor',
-                severity: 'P1',
-                title: `Undersized ${issue.isSvg ? 'SVG ' : ''}touch target "${issue.controlLabel}" (${issue.w}×${issue.h}px) in secondary tab "${issue.tabLabel}"`,
-                detail: `Interactive control inside secondary tab "${issue.tabLabel}" shrinks below the 44×44px mobile touch-target floor at 390×844.`,
-                evidence: `tab="${issue.tabLabel}" control="${issue.controlLabel}" ${issue.w}×${issue.h}px (svg=${issue.isSvg})`,
-                url: ctx.url,
-                viewport: '390x844',
-                recommendation:
-                  'Enforce >= 44×44px touch targets on buttons and scaled SVG role="button" elements across every secondary tab view.'
-              });
+            if (secondaryIssues.length > 0) {
+              checksEvaluated++;
+              for (const [idx, issue] of secondaryIssues.slice(0, 6).entries()) {
+                findings.push({
+                  id: `responsive-secondary-tab-touch-${idx}`,
+                  auditorId: 'responsive',
+                  bugClass: 'secondary-tab-and-svg-touch-target-floor',
+                  severity: 'P1',
+                  title: `Undersized ${issue.isSvg ? 'SVG ' : ''}touch target "${issue.controlLabel}" (${issue.w}×${issue.h}px) in secondary tab "${issue.tabLabel}"`,
+                  detail: `Interactive control inside secondary tab "${issue.tabLabel}" shrinks below the 44×44px mobile touch-target floor at 390×844.`,
+                  evidence: `tab="${issue.tabLabel}" control="${issue.controlLabel}" ${issue.w}×${issue.h}px (svg=${issue.isSvg})`,
+                  url: ctx.url,
+                  viewport: '390x844',
+                  recommendation:
+                    'Enforce >= 44×44px touch targets on buttons and scaled SVG role="button" elements across every secondary tab view.'
+                });
+              }
             }
+          } catch {
+            // Non-fatal in minimal mock page environments
           }
-        } catch {
-          // Non-fatal in minimal mock page environments
         }
 
         // Soft-keyboard viewport compression check (390x460), strictly restored to 390x844 (+ blur) in try/finally
-        try {
-          await ctx.page.setViewportSize({ width: 390, height: 460 });
-          await ctx.page.waitForTimeout(80);
-          const kbProbe = (await ctx.page.evaluate(MOBILE_KEYBOARD_OCCLUSION_PROBE_SCRIPT)) as {
-            checked?: boolean;
-            occluded?: boolean;
-            reason?: string;
-            label?: string;
-          } | null;
-          if (kbProbe?.checked) {
-            checksEvaluated++;
-            if (kbProbe.occluded) {
-              findings.push({
-                id: 'responsive-mobile-keyboard-occludes-primary-cta',
-                auditorId: 'responsive',
-                bugClass: 'mobile-keyboard-occludes-primary-cta',
-                severity: 'P1',
-                title: `Mobile soft keyboard occludes primary CTA "${kbProbe.label || 'Submit'}" (390×460)`,
-                detail:
-                  kbProbe.reason ||
-                  'Focusing a form input under a mobile soft-keyboard viewport (390×460) traps or covers the primary submit/pay button.',
-                evidence: kbProbe.reason || '390x460 soft-keyboard CTA occlusion detected',
-                url: ctx.url,
-                viewport: '390x460',
-                recommendation:
-                  'Avoid locking form wrappers with height: 100vh and overflow: hidden; use min-height: 100dvh and scrollable containers so users can reach Pay/Submit buttons while typing on mobile.'
-              });
-            }
-          }
-        } catch {
-          // Non-fatal in minimal mock page environments
-        } finally {
+        // Skipped in passiveOnly mode to avoid synthetic .focus()/.blur() DOM events on read-only targets.
+        if (!ctx.passiveOnly) {
           try {
-            await ctx.page.evaluate(
-              '(() => { if (document.activeElement && typeof document.activeElement.blur === "function") document.activeElement.blur(); })()'
-            );
+            await ctx.page.setViewportSize({ width: 390, height: 460 });
+            await ctx.page.waitForTimeout(80);
+            const kbProbe = (await ctx.page.evaluate(MOBILE_KEYBOARD_OCCLUSION_PROBE_SCRIPT)) as {
+              checked?: boolean;
+              occluded?: boolean;
+              reason?: string;
+              label?: string;
+            } | null;
+            if (kbProbe?.checked) {
+              checksEvaluated++;
+              if (kbProbe.occluded) {
+                findings.push({
+                  id: 'responsive-mobile-keyboard-occludes-primary-cta',
+                  auditorId: 'responsive',
+                  bugClass: 'mobile-keyboard-occludes-primary-cta',
+                  severity: 'P1',
+                  title: `Mobile soft keyboard occludes primary CTA "${kbProbe.label || 'Submit'}" (390×460)`,
+                  detail:
+                    kbProbe.reason ||
+                    'Focusing a form input under a mobile soft-keyboard viewport (390×460) traps or covers the primary submit/pay button.',
+                  evidence: kbProbe.reason || '390x460 soft-keyboard CTA occlusion detected',
+                  url: ctx.url,
+                  viewport: '390x460',
+                  recommendation:
+                    'Avoid locking form wrappers with height: 100vh and overflow: hidden; use min-height: 100dvh and scrollable containers so users can reach Pay/Submit buttons while typing on mobile.'
+                });
+              }
+            }
           } catch {
-            // ignore blur failures
+            // Non-fatal in minimal mock page environments
+          } finally {
+            try {
+              await ctx.page.evaluate(
+                '(() => { if (document.activeElement && typeof document.activeElement.blur === "function") document.activeElement.blur(); })()'
+              );
+            } catch {
+              // ignore blur failures
+            }
+            await ctx.page.setViewportSize({ width: 390, height: 844 });
           }
-          await ctx.page.setViewportSize({ width: 390, height: 844 });
         }
       }
 

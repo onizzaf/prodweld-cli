@@ -44,10 +44,13 @@ When auditing a live URL or static build directory (`check:release --url ...` or
 
 ```bash
 npx prodweld check:release --repo . --url https://your-app.example.com --out out/audit
+npx prodweld check:release --url https://your-app.example.com --passive-only --out out/audit
 ```
+
+Use `--passive-only` for non-intrusive, read-only URL checks (skips active probes, fuzzing, BOLA checks, and synthetic DOM clicks).
 
 ## License, Free Founder Audits & Documentation
 
-- **MIT Open-Source CLI:** <!-- pw-cap:cli-open-core-line -->All 38 CLI auditors (`25` repo + `13` URL, `285` bug classes), `36` deterministic codemods + `6` multi-file patch recipes, and the 18-tool local stdio MCP server (plus slim 3-tool `--profile agent`)<!-- /pw-cap:cli-open-core-line --> are free & MIT-licensed (`npx prodweld`). Full CLI docs and source: [https://github.com/onizzaf/prodweld-cli](https://github.com/onizzaf/prodweld-cli).
+- **MIT Open-Source CLI:** <!-- pw-cap:cli-open-core-line -->All 38 CLI auditors (`25` repo + `13` URL, `290` bug classes), `36` deterministic codemods + `6` multi-file patch recipes, and the 18-tool local stdio MCP server (plus slim 3-tool `--profile agent`)<!-- /pw-cap:cli-open-core-line --> are free & MIT-licensed (`npx prodweld`). Full CLI docs and source: [https://github.com/onizzaf/prodweld-cli](https://github.com/onizzaf/prodweld-cli).
 - **Optional Done-For-You Sprint:** Fixed-price `$499` Hardening Sprint (by request, signed 1-page SOW first) at [https://prodweld.com](https://prodweld.com).
 - **5 Free Founder Audits:** Launching an AI-built public repo? Open a [Free Founder Audit issue](https://github.com/onizzaf/prodweld-cli/issues/new?template=free-founder-audit.yml) for a read-only scrubbed scorecard + top 3 fixes.

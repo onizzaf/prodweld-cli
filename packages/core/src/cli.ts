@@ -66,6 +66,7 @@ import {
   getFlag,
   getRequiredFlagValue,
   hasFlag,
+  hasHelpFlag,
   hasPublicModeFlag,
   loadCliRepoConfig,
   maybeEmitVerifiedBadge,
@@ -85,13 +86,13 @@ Core Developer Commands:
   --version, -v
   check:fast [repoPath] [--changed-files a,b] [--base-ref ref] [--git-history-limit N] [--verify-secrets] [--export-graph] [--strict-cve] [--trust-target-scripts] [--untrusted] [--exclude dir] [--out dir] [--public | --weldshield] [--sarif] [--pr-comment] [--format audit-exchange-v1] [--exchange-dir dir]
   check:push [repoPath] [--changed-files a,b] [--base-ref ref] [--git-history-limit N] [--verify-secrets] [--export-graph] [--strict-cve] [--trust-target-scripts] [--untrusted] [--exclude dir] [--out dir] [--online] [--semgrep] [--public | --weldshield] [--sarif] [--pr-comment] [--format audit-exchange-v1] [--exchange-dir dir]
-  check:release [--repo path] [--url url | --dir staticDir] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--browsers chromium,firefox,webkit] [--perf-budget] [--check-print] [--changed-files a,b] [--base-ref ref] [--git-history-limit N] [--verify-secrets] [--export-graph] [--strict-cve] [--bola] [--trust-target-scripts] [--untrusted] [--exclude dir] [--out dir] [--storage-state path] [--online] [--semgrep] [--public | --weldshield] [--pdf] [--sarif] [--pr-comment] [--fix-plan] [--red-team] [--badge] [--badge-url url] [--webhook url] [--format audit-exchange-v1] [--exchange-dir dir]
+  check:release [--repo path] [--url url | --dir staticDir] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--browsers chromium,firefox,webkit] [--perf-budget] [--check-print] [--changed-files a,b] [--base-ref ref] [--git-history-limit N] [--verify-secrets] [--export-graph] [--strict-cve] [--bola] [--passive-only] [--trust-target-scripts] [--untrusted] [--exclude dir] [--out dir] [--storage-state path] [--online] [--semgrep] [--public | --weldshield] [--pdf] [--sarif] [--pr-comment] [--fix-plan] [--red-team] [--badge] [--badge-url url] [--webhook url] [--format audit-exchange-v1] [--exchange-dir dir]
   autofix <repoPath> [--dir staticDir] [--apply]
   mcp [--profile full|agent] [--allowed-root <path>]
   bench:verify [--file <path>] [--json]
 
 Advanced Audit, Guardrails & Verification:
-  audit [--repo path] [--tier fast|push|release] [--url url | --dir staticDir] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--browsers chromium,firefox,webkit] [--perf-budget] [--check-print] [--exclude dir] [--storage-state path] [--online] [--semgrep] [--export-graph] [--strict-cve] [--bola] [--trust-target-scripts] [--untrusted] [--public | --weldshield] [--format audit-exchange-v1] [--exchange-dir dir] [--out path]
+  audit [--repo path] [--tier fast|push|release] [--url url | --dir staticDir] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--browsers chromium,firefox,webkit] [--perf-budget] [--check-print] [--exclude dir] [--storage-state path] [--online] [--semgrep] [--export-graph] [--strict-cve] [--bola] [--passive-only] [--trust-target-scripts] [--untrusted] [--public | --weldshield] [--format audit-exchange-v1] [--exchange-dir dir] [--out path]
   guard [--file <path> | --staged | --stdin-hook <claude|cursor>] [--phase pre-tool|post-edit|pre-commit] [--auto-heal] [--json] [--repo <path>]
   init-hooks --ide <claude|cursor|windsurf|antigravity|git> [--mcp-tool] [--write] [--repo <path>]
   suppress --bug-class <id> --reason "<why>" --owner "<team>" --expires <YYYY-MM-DD> [--file <relPath>] [--repo <path>]
@@ -133,8 +134,8 @@ Operator Loops, Cloud Bridge & Local Console:
   loop:finalize [--out dir] [--no-pdf]
   loop:patch --workspace <dir> --edits <edits.json> [--bug-class <id>] [--max-lines N] [--max-files N]
   prospect <url> [--client Name] [--repo path] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--out dir] [--storage-state path] [--online] [--public | --weldshield] [--fix-plan] [--red-team] [--badge] [--badge-url url]
-  prospect:batch <listFile> [--out dir] [--crawl] [--max-pages N] [--concurrency N] [--passive-only] [--public | --weldshield] [--no-pdf]
-  web:corpus [--corpus core|pool|all|path] [--bucket name] [--lane all|passive-polite|active-authorized] [--include-local-docker] [--rotate-slice N] [--offset N] [--max-sites N] [--concurrency N] [--host-delay-ms N] [--url-timeout-ms N] [--out dir] [--exchange-dir dir] [--fresh] [--no-triage] [--ingest] [--verify-urls] [--online]
+  prospect:batch <listFile> [--out dir] [--crawl] [--max-pages N] [--concurrency N] [--passive-only] [--online] [--enforce-public-guard] [--public | --weldshield] [--no-pdf]
+  web:corpus [--corpus core|pool|all|path] [--bucket name] [--lane all|passive-polite|active-authorized] [--include-local-docker] [--local-docker-ids id1,id2] [--rotate-slice N] [--offset N] [--max-sites N] [--concurrency N] [--host-delay-ms N] [--url-timeout-ms N] [--out dir] [--exchange-dir dir] [--fresh] [--no-triage] [--ingest] [--verify-urls] [--online]
   watch [--url url | --dir staticDir] [--routes /,/pricing] [--state file] [--out dir] [--webhook url]
   lab:index --repo <path> [--deploys <json>] [--target-id <id>] [--max-commits N] --out <timeline.json>
   lab:replay --timeline <timeline.json> [--repo <path>] [--max-pairs 25] [--anchors 8] [--concurrency 2] [--cache dir] [--out dir]
@@ -155,6 +156,11 @@ async function main(): Promise<void> {
   }
 
   const [command, ...rest] = rawArgs;
+
+  if (hasHelpFlag(rest) || command === 'help') {
+    printFullOpsUsage();
+    return;
+  }
 
   if (command === 'ingest-gaps') {
     const ingestArgs = expandEqualsFlags(rest);
@@ -612,29 +618,34 @@ async function main(): Promise<void> {
   }
 
   if (command === 'prospect:batch') {
-    const listFile = rest[0];
+    const batchArgs = expandEqualsFlags(rest);
+    const listFile = batchArgs[0];
     if (!listFile || listFile.startsWith('--')) {
-      throw new Error('Usage: prodweld prospect:batch <listFile> [--out dir] [--crawl] [--max-pages N] [--concurrency N] [--public | --weldshield] [--no-pdf]');
+      throw new Error('Usage: prodweld prospect:batch <listFile> [--out dir] [--crawl] [--max-pages N] [--concurrency N] [--passive-only] [--online] [--enforce-public-guard] [--public | --weldshield] [--no-pdf]');
     }
     const content = fs.readFileSync(path.resolve(listFile), 'utf8');
     const entries = parseProspectList(content);
     if (entries.length === 0) {
       throw new Error(`No prospect URLs found in "${listFile}".`);
     }
-    const crawl = hasFlag(rest, '--crawl');
-    const maxPages = parseMaxPagesFlag(rest);
-    const publicMode = hasPublicModeFlag(rest);
-    const passiveOnly = hasFlag(rest, '--passive-only');
-    const outDir = path.resolve(getFlag(rest, '--out') ?? path.join('out', 'prospect-batch'));
+    const crawl = hasFlag(batchArgs, '--crawl');
+    const maxPages = parseMaxPagesFlag(batchArgs);
+    const publicMode = hasPublicModeFlag(batchArgs);
+    const passiveOnly = hasFlag(batchArgs, '--passive-only');
+    const online = hasFlag(batchArgs, '--online');
+    const enforcePublicGuard = hasFlag(batchArgs, '--enforce-public-guard');
+    const outDir = path.resolve(getFlag(batchArgs, '--out') ?? path.join('out', 'prospect-batch'));
     const res = await runProspectBatch({
       entries,
       outDir,
-      concurrency: parseConcurrencyFlag(getFlag(rest, '--concurrency')),
-      renderPdf: !rest.includes('--no-pdf'),
+      concurrency: parseConcurrencyFlag(getFlag(batchArgs, '--concurrency')),
+      renderPdf: !batchArgs.includes('--no-pdf'),
       ...(crawl ? { crawl: true } : {}),
       ...(maxPages !== undefined ? { maxPages } : {}),
       ...(publicMode ? { publicMode: true } : {}),
-      ...(passiveOnly ? { passiveOnly: true } : {})
+      ...(passiveOnly ? { passiveOnly: true } : {}),
+      ...(online ? { online: true } : {}),
+      ...(enforcePublicGuard ? { enforcePublicGuard: true } : {})
     });
     console.log(`\n=== ProdWeld Prospect Triage Board (${res.total} audited) ===`);
     for (const r of res.rows) {
@@ -851,6 +862,7 @@ async function main(): Promise<void> {
         ? rawLane
         : 'all';
     const includeLocalDocker = hasFlag(wcArgs, '--include-local-docker');
+    const localDockerIds = parseCsvFlag(getFlag(wcArgs, '--local-docker-ids'));
     const rotateSliceRaw = getFlag(wcArgs, '--rotate-slice');
     const offsetRaw = getFlag(wcArgs, '--offset');
     const maxSitesRaw = getFlag(wcArgs, '--max-sites');
@@ -864,6 +876,7 @@ async function main(): Promise<void> {
       ...(bucket ? { bucket } : {}),
       lane,
       includeLocalDocker,
+      ...(localDockerIds ? { localDockerIds } : {}),
       ...(rotateSliceRaw ? { rotateSlice: Number.parseInt(rotateSliceRaw, 10) } : {}),
       ...(offsetRaw ? { offset: Number.parseInt(offsetRaw, 10) } : {}),
       ...(maxSitesRaw ? { maxSites: Number.parseInt(maxSitesRaw, 10) } : {}),
@@ -888,6 +901,12 @@ async function main(): Promise<void> {
         (summary.triageMarkdownPath ? `\n  Triage: ${summary.triageMarkdownPath}` : '') +
         '\n'
     );
+    if (summary.totalAttempted > 0 && summary.counts.done === 0) {
+      console.error(
+        `[ProdWeld ERROR] web:corpus failed closed: 0/${summary.totalAttempted} site(s) completed (DONE=0). Rotating pool cursor and audit-exchange history were preserved.`
+      );
+      process.exitCode = 1;
+    }
     return;
   }
 

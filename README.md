@@ -2,7 +2,7 @@
 
 **Open-core, anti-false-green pre-deploy security, reliability, and compound exploit-chain auditing for modern web and AI-built applications.**
 
-- **Engine:** `38` deterministic auditors (`25` repo + `13` URL) covering `285` bug classes
+- **Engine:** `38` deterministic auditors (`25` repo + `13` URL) covering `290` bug classes
 - **Auto-Fix & MCP:** `36` deterministic codemods, `6` multi-file chain-breaker recipes, and an **18-tool local stdio MCP server** (plus slim `3`-tool `--profile agent`)
 - **License:** **MIT** for the full local CLI, core auditors, and local MCP server
 
@@ -67,7 +67,7 @@ npx prodweld bench:verify
 
 | Capability | License / Tier |
 | :--- | :--- |
-| Full `prodweld` CLI (`38` auditors, `285` bug classes, SARIF 2.1.0, CycloneDX SBOM, compound exploit chains) | **Free & MIT** (`npx prodweld`) |
+| Full `prodweld` CLI (`38` auditors, `290` bug classes, SARIF 2.1.0, CycloneDX SBOM, compound exploit chains) | **Free & MIT** (`npx prodweld`) |
 | 18-tool local stdio MCP server (plus `3`-tool `--profile agent`) + pre-ship hooks + `WeldBench v2` offline scorecard schema/digest check | **Free & MIT** (`npx prodweld mcp`) |
 | Hosted Cloud Console, GitHub App automated PR loops, continuous Drift Watch & done-for-you hardening sprints | **Proprietary / Paid** ([prodweld.com](https://prodweld.com)) |
 

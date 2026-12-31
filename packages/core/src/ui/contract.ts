@@ -503,6 +503,10 @@ export interface DashboardServerOptions {
   approvalsCommandRunner?: import('./approvalsService.js').ApprovalCommandRunner;
   /** Optional custom FeedHarvestManager (used by tests for deterministic fast harvest runs). */
   feedHarvestManager?: import('./feedHarvestManager.js').FeedHarvestManager;
+  /** Optional custom EvoLabZeroQuotaRunner (used by tests for isolated zero-quota runner checks). */
+  evoLabRunner?: import('./evoLabZeroQuotaRunner.js').EvoLabZeroQuotaRunner;
+  /** Optional Evo Lab base directory override (used by tests). */
+  evoLabBaseDir?: string;
   /** Optional custom fetch implementation for explicit on-demand ArcBeacon intel refresh (used by tests). */
   beaconFetchFn?: typeof fetch;
   onLog?: (message: string) => void;
@@ -719,6 +723,261 @@ export interface FeedHarvestStartResponse {
   jobId: string;
   status: 'RUNNING';
   job: FeedHarvestJobState;
+}
+
+export type EvoLabRunnerEngine =
+  | 'local-zero-quota'
+  | 'gemini-flash-api'
+  | 'local-llm-openai-compat';
+
+export interface EvoLabDeliverableCounts {
+  gapFiles: number;
+  fpFiles: number;
+  weldbenchFiles: number;
+  prBundles: number;
+  winnerPatches: number;
+}
+
+export interface EvoLabHubSummary {
+  hubSlug: string;
+  updatedAtUtc: string | null;
+  paused: boolean;
+  championId: string | null;
+  bestFitness: number | null;
+  activeRunningCount: number;
+  cyclesCompleted: number;
+  maxCycles: number;
+  deliverableCounts: EvoLabDeliverableCounts;
+}
+
+export interface EvoLabBloodlineNode {
+  lineageId: string;
+  generation: number;
+  parentIds: string[];
+  status: string;
+  bestFitness: number | null;
+  avgFitness: number | null;
+  runsCount: number;
+  experimentSummary: string | null;
+  repoSlug: string | null;
+}
+
+export interface EvoLabRunSummary {
+  role: string;
+  lineageId: string;
+  repoSlug: string | null;
+  status: string;
+  startedAtUtc: string | null;
+  completedAtUtc: string | null;
+  resultChildId: string | null;
+  fitness: number | null;
+  failureReason: string | null;
+}
+
+export interface EvoLabLatestBout {
+  repoSlug: string;
+  runDirLabel: string | null;
+  compVersion: number | null;
+  lineageId: string;
+  childId: string | null;
+  fitnessTotal: number | null;
+  breakdown: {
+    patchYield?: number;
+    bugSignal?: number;
+    discipline?: number;
+    leanEfficiency?: number;
+  } | null;
+  confirmedP0: number;
+  confirmedP1: number;
+  confirmedP2: number;
+  winnerPatchStatus: string | null;
+  evaluatedAtUtc: string | null;
+}
+
+export interface EvoLabFactoryDeliverables {
+  counts: EvoLabDeliverableCounts;
+  gapFiles: string[];
+  fpFiles: string[];
+  weldbenchFiles: string[];
+  prBundleFiles: string[];
+  winnerPatchFiles: string[];
+}
+
+export interface EvoLabLiveSnapshot {
+  hubSlug: string;
+  updatedAtUtc: string | null;
+  paused: boolean;
+  maxConcurrent: number;
+  maxCycles: number;
+  cyclesCompleted: number;
+  championId: string | null;
+  scopedChampions: Record<string, string>;
+  bloodlineSummary: EvoLabBloodlineNode[];
+  activeRunsCount: number;
+  recentRuns: EvoLabRunSummary[];
+  latestBout: EvoLabLatestBout | null;
+  factoryDeliverables: EvoLabFactoryDeliverables;
+}
+
+export interface EvoLabRunnerConfig {
+  engine: EvoLabRunnerEngine;
+  maxConcurrent: number;
+  localEndpointUrl: string;
+  modelName: string;
+  hasGeminiApiKeyEnv: boolean;
+}
+
+export interface EvoLabRosterTarget {
+  repoSlug: string;
+  slug: string;
+  repoUrl: string;
+  installCmd: string | null;
+  buildCmd: string | null;
+  testCmd: string | null;
+  category: string;
+  notes: string | null;
+  alreadyCloned: boolean;
+  lastRunAtUtc: string | null;
+}
+
+export interface EvoLabEngineReadinessItem {
+  engine: EvoLabRunnerEngine;
+  label: string;
+  ready: boolean;
+  statusLabel: string;
+  detail: string;
+}
+
+export interface EvoLabEngineReadiness {
+  defaultEngine: EvoLabRunnerEngine;
+  hasGeminiApiKeyEnv: boolean;
+  localEndpointUrl: string;
+  engines: EvoLabEngineReadinessItem[];
+}
+
+export interface EvoLabHistoryEntry {
+  schemaVersion: 'apex-crucible-evo-history/v1';
+  runId: string;
+  completedAtUtc: string;
+  hubSlug: string;
+  repoSlug: string;
+  commitSha: string;
+  engine: string;
+  score: number | null;
+  grade: string | null;
+  p0Count: number;
+  p1Count: number;
+  p2Count: number;
+  stagedGapCount: number;
+  stagedFpCount: number;
+  weldbenchCount: number;
+  bundleRelPath: string | null;
+  winnerPatchRelPath: string | null;
+  autoIngested: boolean;
+  verifiedPatch: boolean;
+}
+
+export type EvoLabRunJobStatus = 'IDLE' | 'RUNNING' | 'COMPLETED' | 'CANCELLED' | 'FAILED';
+
+export interface EvoLabRunJobState {
+  jobId: string | null;
+  mode: 'single' | 'batch' | null;
+  status: EvoLabRunJobStatus;
+  hubSlug: string | null;
+  engine: EvoLabRunnerEngine | null;
+  autoIngest: boolean;
+  currentTargetSlug: string | null;
+  currentTargetRepoSlug: string | null;
+  completedCount: number;
+  totalCount: number;
+  startedAtUtc: string | null;
+  completedAtUtc: string | null;
+  error: string | null;
+  lastCompletedRunIds: string[];
+  logs: string[];
+}
+
+export interface EvoLabStartRunRequest {
+  hubSlug: string;
+  targetSlug: string;
+  engine?: EvoLabRunnerEngine;
+  autoIngest?: boolean;
+}
+
+export interface EvoLabStartBatchRequest {
+  hubSlug: string;
+  count: number;
+  engine?: EvoLabRunnerEngine;
+  autoIngest?: boolean;
+}
+
+export interface EvoLabStartRunResponse {
+  ok: true;
+  job: EvoLabRunJobState;
+}
+
+export interface EvoLabOverviewResponse {
+  available: boolean;
+  message?: string;
+  configuredViaEnv: boolean;
+  updatedAtUtc: string | null;
+  activeHubSlug: string | null;
+  hubs: EvoLabHubSummary[];
+  activeHub: EvoLabLiveSnapshot | null;
+  runnerConfig: EvoLabRunnerConfig;
+  roster?: EvoLabRosterTarget[];
+  runJob?: EvoLabRunJobState;
+  engineReadiness?: EvoLabEngineReadiness;
+  history?: EvoLabHistoryEntry[];
+}
+
+export interface EvoLabDeliverablePreviewResponse {
+  hubSlug: string;
+  file: string;
+  kind: 'markdown' | 'patch' | 'text';
+  sizeBytes: number;
+  truncated: boolean;
+  content: string;
+}
+
+export interface EvoLabActionResponse {
+  ok: boolean;
+  action: 'sync-feed' | 'pause' | 'resume';
+  hubSlug: string | null;
+  paused?: boolean;
+  message: string;
+  overview: EvoLabOverviewResponse;
+}
+
+export interface EvoLabBridgeIngestResponse {
+  ok: boolean;
+  hubSlug: string;
+  status: 'COMPLETED' | 'NO_PACKETS';
+  ranAt: string;
+  durationMs: number;
+  filesScanned: number;
+  gaps: {
+    filesScanned: number;
+    totalReceived: number;
+    ingestedNew: number;
+    mergedExisting: number;
+    aliasedToCatalog: number;
+    ignoredAlreadyClosed: number;
+    skippedCount: number;
+  };
+  fps: {
+    filesScanned: number;
+    totalReceived: number;
+    ingestedNew: number;
+    mergedExisting: number;
+    ignoredAlreadyClosed: number;
+    skippedCount: number;
+    openCount: number;
+    closedCount: number;
+    totalInInbox: number;
+  };
+  message: string;
+  warnings: string[];
 }
 
 export class DashboardHttpError extends Error {

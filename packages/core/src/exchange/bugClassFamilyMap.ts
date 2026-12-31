@@ -47,6 +47,7 @@ export const BUG_CLASS_FAMILY_MAP: Readonly<Record<string, string>> = {
   'skipped-test-suite': 'test-integrity',
   'masked-ci-failure': 'ci-gate-integrity',
   'vacuous-source-substring-test': 'test-integrity',
+  'fake-verified-test-stub': 'test-integrity',
 
   // graphql-trpc-security
   'graphql-batching-or-csrf-unprotected': 'graphql-hardening',
@@ -330,6 +331,10 @@ export const BUG_CLASS_FAMILY_MAP: Readonly<Record<string, string>> = {
   'dns-rebinding-unguarded-local-server': 'host-header-rebinding',
   'spoofable-ip-header-trust': 'host-header-rebinding',
   'unbounded-response-stream-and-callback-ordering': 'edge-cache-and-resilience',
+  'promise-all-batch-wipeout': 'edge-cache-and-resilience',
+  'symlink-webroot-escape': 'path-traversal',
+  'url-userinfo-credential-or-bypass': 'ssrf-protection',
+  'lockless-state-file-race': 'transaction-race-condition',
 
   // semantic DOM preservation diff
   'semantic-dom-regression': 'semantic-dom-preservation',

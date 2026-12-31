@@ -62,6 +62,70 @@ export function isAutomatedCiConfigPath(relPath: string): boolean {
   const normalized = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
   return CI_CONFIG_PATH_PATTERNS.some((re) => re.test(normalized));
 }
+
+const MISSING_CI_ANCHOR_CANDIDATES: readonly string[] = [
+  'pyproject.toml',
+  'requirements.txt',
+  'Cargo.toml',
+  'go.mod',
+  'composer.json',
+  'Gemfile',
+  'pom.xml',
+  'build.gradle',
+  'build.gradle.kts',
+  'README.md',
+  'readme.md',
+  '.gitignore'
+];
+
+function findFirstNonCommentLine(text: string): number {
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('#') || trimmed.startsWith('//')) continue;
+    return i + 1;
+  }
+  return 1;
+}
+
+function selectMissingCiAnchor(
+  files: ReadonlyArray<{ relPath: string; readText: () => string }>,
+  pkgFile: { relPath: string; readText: () => string } | undefined
+): { filePath: string; line: number } | undefined {
+  let chosen = pkgFile;
+  if (!chosen) {
+    const byRel = new Map<string, { relPath: string; readText: () => string }>();
+    for (const f of files) {
+      byRel.set(f.relPath.replace(/\\/g, '/'), f);
+    }
+    for (const candidate of MISSING_CI_ANCHOR_CANDIDATES) {
+      const hit = byRel.get(candidate);
+      if (hit) {
+        chosen = hit;
+        break;
+      }
+    }
+  }
+  if (!chosen) {
+    const nestedPkgs = files
+      .filter((f) => /(?:^|\/)package\.json$/.test(f.relPath.replace(/\\/g, '/')))
+      .sort((a, b) => a.relPath.length - b.relPath.length || a.relPath.localeCompare(b.relPath));
+    chosen = nestedPkgs[0];
+  }
+  if (!chosen && files.length > 0) {
+    const sorted = [...files].sort((a, b) => a.relPath.localeCompare(b.relPath));
+    chosen = sorted[0];
+  }
+  if (!chosen) return undefined;
+  let line = 1;
+  try {
+    line = findFirstNonCommentLine(chosen.readText());
+  } catch {
+    line = 1;
+  }
+  return { filePath: chosen.relPath.replace(/\\/g, '/'), line };
+}
 const NPM_AUDIT_TIMEOUT_MS = 45_000;
 const NPM_AUDIT_MAX_BUFFER = 10 * 1024 * 1024;
 
@@ -523,6 +587,7 @@ export function createDependenciesAuditor(deps?: {
         checksEvaluated++;
         const hasCi = ctx.files.some((f) => isAutomatedCiConfigPath(f.relPath));
         if (!hasCi) {
+          const ciAnchor = selectMissingCiAnchor(ctx.files, pkgFile);
           findings.push({
             id: 'deps-missing-ci-gate',
             auditorId: 'dependencies',
@@ -533,6 +598,7 @@ export function createDependenciesAuditor(deps?: {
               'No automated CI configuration (.github/workflows/, .gitlab-ci.yml, .circleci/config.yml, Jenkinsfile, etc.) was detected to block broken pull requests before deploy.',
             evidence:
               '0 automated CI config files found (.github/workflows/, .gitlab-ci.yml, .circleci/config.yml, etc.)',
+            ...(ciAnchor ? { filePath: ciAnchor.filePath, line: ciAnchor.line } : {}),
             recommendation:
               'Install a pre-deploy CI workflow (e.g. GitHub Actions, GitLab CI, or CircleCI) running ProdWeld so regressions fail automatically on every push/PR.'
           });

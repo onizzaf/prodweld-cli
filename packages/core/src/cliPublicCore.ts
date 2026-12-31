@@ -143,6 +143,53 @@ export function hasFlag(args: string[], flag: string): boolean {
   return args.includes(flag);
 }
 
+export function hasHelpFlag(args: readonly string[]): boolean {
+  for (const arg of args) {
+    if (arg === '--') break;
+    if (arg === '--help' || arg === '-h') return true;
+  }
+  return false;
+}
+
+export function hasHelpAllFlag(args: readonly string[]): boolean {
+  for (const arg of args) {
+    if (arg === '--') break;
+    if (arg === '--help-all') return true;
+  }
+  return false;
+}
+
+const PUBLIC_CLI_COMMANDS = new Set<string>([
+  'audit',
+  'check:fast',
+  'check:push',
+  'check:release',
+  'autofix',
+  'mcp',
+  'bench:verify',
+  'guard',
+  'init-hooks',
+  'suppress',
+  'invariants:infer',
+  'invariants:check',
+  'patch:rollback',
+  'verify:patch',
+  'keystone:simulate',
+  'canary',
+  'diff',
+  'list-rules',
+  '--list-rules',
+  'taxonomy:report',
+  'init-client-kit',
+  'version',
+  '--version',
+  '-v',
+  '-V',
+  'help',
+  'help-all',
+  '--help-all'
+]);
+
 export function getFlag(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
   if (idx === -1) return undefined;
@@ -260,7 +307,6 @@ const AUDIT_VALUE_FLAGS = new Set([
   '--exclude',
   '--storage-state',
   '--fuzz-seed',
-  '--passive-only',
   '--changed-files',
   '--base-ref',
   '--git-history-limit',
@@ -392,22 +438,34 @@ export function printSummary(report: AuditReport, outDir?: string): void {
   console.log(`Score: ${summary.score}/100  Grade: ${summary.grade}  Status: ${summary.status}`);
   if (summary.categorySubscores) {
     const sub = summary.categorySubscores;
+    const fmt = (s: { label: string; score: number; unverified?: boolean }) =>
+      `${s.label} ${s.score}/100${s.unverified ? ' (unverified)' : ''}`;
     console.log(
-      `Subscores: ${sub.security.label} ${sub.security.score}/100 | ${sub.packagesReliability.label} ${sub.packagesReliability.score}/100 | ${sub.accessibilityMobile.label} ${sub.accessibilityMobile.score}/100 | ${sub.launchPerf.label} ${sub.launchPerf.score}/100`
+      `Subscores: ${fmt(sub.security)} | ${fmt(sub.packagesReliability)} | ${fmt(sub.accessibilityMobile)} | ${fmt(sub.launchPerf)}`
     );
   }
   console.log(`P0: ${summary.p0Count} | P1: ${summary.p1Count} | P2: ${summary.p2Count} | Checks: ${summary.totalChecksEvaluated}`);
   console.log(`Auditors: ${summary.auditorsRun} run (${summary.auditorsPassed} pass, ${summary.auditorsFailed} fail, ${summary.auditorsSkipped} skip, ${summary.auditorsErrored} error)`);
-  if (
+  if (report.wafBlocked?.blocked) {
+    console.log(
+      `Note: Target URL was blocked by a bot-protection/WAF challenge (${report.wafBlocked.vendor ?? 'WAF'}: ${report.wafBlocked.indicator}) — audit score is unverified (anti-false-green guard).`
+    );
+  } else if (
     summary.score === 0 &&
     summary.p0Count === 0 &&
     summary.p1Count === 0 &&
     summary.p2Count === 0 &&
     summary.status === 'FAIL'
   ) {
-    console.log(
-      `Note: No scannable application source files were found in this directory (anti-false-green guard prevents a fake 100/100 pass).`
-    );
+    if (report.target.url && !report.target.repoPath) {
+      console.log(
+        `Note: Target URL surface could not be verified (anti-false-green guard prevents a fake 100/100 pass).`
+      );
+    } else {
+      console.log(
+        `Note: No scannable application source files were found in this directory (anti-false-green guard prevents a fake 100/100 pass).`
+      );
+    }
   }
 
   const keystones = report.keystoneFixes ?? [];
@@ -508,13 +566,13 @@ Core Developer Commands:
   --version, -v
   check:fast [repoPath] [--changed-files a,b] [--base-ref ref] [--git-history-limit N] [--verify-secrets] [--export-graph] [--strict-cve] [--trust-target-scripts] [--untrusted] [--exclude dir] [--out dir] [--public | --weldshield] [--sarif] [--pr-comment] [--format audit-exchange-v1] [--exchange-dir dir]
   check:push [repoPath] [--changed-files a,b] [--base-ref ref] [--git-history-limit N] [--verify-secrets] [--export-graph] [--strict-cve] [--trust-target-scripts] [--untrusted] [--exclude dir] [--out dir] [--online] [--semgrep] [--public | --weldshield] [--sarif] [--pr-comment] [--format audit-exchange-v1] [--exchange-dir dir]
-  check:release [--repo path] [--url url | --dir staticDir] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--browsers chromium,firefox,webkit] [--perf-budget] [--check-print] [--changed-files a,b] [--base-ref ref] [--git-history-limit N] [--verify-secrets] [--export-graph] [--strict-cve] [--bola] [--trust-target-scripts] [--untrusted] [--exclude dir] [--out dir] [--storage-state path] [--online] [--semgrep] [--public | --weldshield] [--pdf] [--sarif] [--pr-comment] [--fix-plan] [--red-team] [--badge] [--badge-url url] [--webhook url] [--format audit-exchange-v1] [--exchange-dir dir]
+  check:release [--repo path] [--url url | --dir staticDir] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--browsers chromium,firefox,webkit] [--perf-budget] [--check-print] [--changed-files a,b] [--base-ref ref] [--git-history-limit N] [--verify-secrets] [--export-graph] [--strict-cve] [--bola] [--passive-only] [--trust-target-scripts] [--untrusted] [--exclude dir] [--out dir] [--storage-state path] [--online] [--semgrep] [--public | --weldshield] [--pdf] [--sarif] [--pr-comment] [--fix-plan] [--red-team] [--badge] [--badge-url url] [--webhook url] [--format audit-exchange-v1] [--exchange-dir dir]
   autofix <repoPath> [--dir staticDir] [--apply]
   mcp [--profile full|agent] [--allowed-root <path>]
   bench:verify [--file <path>] [--json]
 
 Advanced Audit, Guardrails & Verification:
-  audit [--repo path] [--tier fast|push|release] [--url url | --dir staticDir] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--browsers chromium,firefox,webkit] [--perf-budget] [--check-print] [--exclude dir] [--storage-state path] [--online] [--semgrep] [--export-graph] [--strict-cve] [--bola] [--trust-target-scripts] [--untrusted] [--public | --weldshield] [--format audit-exchange-v1] [--exchange-dir dir] [--out path]
+  audit [--repo path] [--tier fast|push|release] [--url url | --dir staticDir] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--browsers chromium,firefox,webkit] [--perf-budget] [--check-print] [--exclude dir] [--storage-state path] [--online] [--semgrep] [--export-graph] [--strict-cve] [--bola] [--passive-only] [--trust-target-scripts] [--untrusted] [--public | --weldshield] [--format audit-exchange-v1] [--exchange-dir dir] [--out path]
   guard [--file <path> | --staged | --stdin-hook <claude|cursor>] [--phase pre-tool|post-edit|pre-commit] [--auto-heal] [--json] [--repo <path>]
   init-hooks --ide <claude|cursor|windsurf|antigravity|git> [--mcp-tool] [--write] [--repo <path>]
   suppress --bug-class <id> --reason "<why>" --owner "<team>" --expires <YYYY-MM-DD> [--file <relPath>] [--repo <path>]
@@ -883,17 +941,30 @@ export async function dispatchPublicCommand(
   options: { onHelpAll?: () => void } = {}
 ): Promise<boolean> {
   const [command, ...rest] = rawArgs;
-  if (!command || command === '--help' || command === '-h') {
+  if (!command || command === '--help' || command === '-h' || (command === 'help' && rest.length === 0)) {
     printPublicUsage();
     return true;
   }
 
-  if (command === '--help-all' || command === 'help-all') {
+  if (command === '--help-all' || command === 'help-all' || hasHelpAllFlag(rest)) {
     if (options.onHelpAll) {
       options.onHelpAll();
     } else {
       printPublicFullUsage();
     }
+    return true;
+  }
+
+  if (hasHelpFlag(rest) || (command === 'help' && rest.length > 0)) {
+    const targetCmd = command === 'help' ? rest[0]! : command;
+    if (PUBLIC_CLI_COMMANDS.has(targetCmd)) {
+      printPublicFullUsage();
+      return true;
+    }
+    if (options.onHelpAll) {
+      return false;
+    }
+    printPublicUsage();
     return true;
   }
 

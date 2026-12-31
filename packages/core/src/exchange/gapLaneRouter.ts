@@ -48,6 +48,35 @@ function normalizeSlug(raw: string): string {
     .replace(/^-+|-+$/g, '');
 }
 
+export interface DomainAnchorRule {
+  anchors: readonly RegExp[];
+  signals?: readonly RegExp[];
+  exclude?: readonly RegExp[];
+}
+
+/**
+ * Pure domain-anchored keyword matcher: prevents single generic tokens
+ * (such as "stdout", "json", "agent", or "prompt") from matching a
+ * specialized protocol/domain route without an explicit domain anchor.
+ */
+export function matchesDomainAnchored(corpus: string, rule: DomainAnchorRule): boolean {
+  const hasAnchor = rule.anchors.some((re) => re.test(corpus));
+  if (!hasAnchor) return false;
+  if (rule.exclude && rule.exclude.some((re) => re.test(corpus))) {
+    return false;
+  }
+  if (rule.signals && rule.signals.length > 0) {
+    return rule.signals.some((re) => re.test(corpus));
+  }
+  return true;
+}
+
+const MCP_LLM_DOMAIN_ANCHOR_RULE: DomainAnchorRule = {
+  anchors: [
+    /\b(?:mcp|model\s+context\s+protocol|llm|large\s+language\s+model|prompt\s+(?:injection|hijack|poisoning)|rag\s+tenant|tool\s+poisoning|ai\s+agent|agentic)\b/
+  ]
+};
+
 function buildSearchCorpus(gap: RuleGapProposal): string {
   return [
     gap.gapId,
@@ -184,6 +213,7 @@ const UPGRADE_ROUTE_RULES: readonly UpgradeRouteRule[] = [
       /\bnode-scoped-a11y-audit\b/.test(c) ||
       /\bcross-tab-error-bleed-and-vacuous-audit-regex\b/.test(c) ||
       /\bfalse-green\b/.test(c) ||
+      /\bfake[- ]?verified[- ]?(?:test|proof)[- ]?stub\b/.test(c) ||
       /\bcircular\s+mock\b/.test(c),
     rationale:
       'Fold into ArcPlumb (false-green): fake-pass, vacuous whole-file substring, or circular-mock test integrity rule.'
@@ -228,6 +258,8 @@ const UPGRADE_ROUTE_RULES: readonly UpgradeRouteRule[] = [
       /\brestricted-browser-api-resilience\b/.test(c) ||
       /\bunguarded-browser-feature-detect\b/.test(c) ||
       /\bconditional-aria-live-mount\b/.test(c) ||
+      /\blockless-state-file-race\b/.test(c) ||
+      /\badvisory\s+lock\b.*\b(?:json|state|rename)\b/.test(c) ||
       /\bjs-smooth-scroll-reduced-motion\b/.test(c) ||
       /\bunchecked-clipboard-copy\b/.test(c) ||
       /\bprint-portal-afterprint\b/.test(c) ||
@@ -255,6 +287,8 @@ const UPGRADE_ROUTE_RULES: readonly UpgradeRouteRule[] = [
       /\bapi-json-response-validation\b/.test(c) ||
       /\bcache-key-metadata-completeness\b/.test(c) ||
       /\bpdf-eof-trailer\b/.test(c) ||
+      /\bpromise-all-batch-wipeout\b/.test(c) ||
+      /\bpromise\.all\b.*\b(?:wipeout|allsettled|single\s+item|one\s+bad)\b/.test(c) ||
       /%%eof\b/.test(c) ||
       /\bbinary-trailer\b/.test(c) ||
       /\bcache-control\b.*\bno-store\b/.test(c) ||
@@ -358,16 +392,16 @@ const UPGRADE_ROUTE_RULES: readonly UpgradeRouteRule[] = [
     rationale:
       'Fold into WeldEdge (security-perf): live HTTP edge header, CSP, cookie, or performance check.'
   },
-  // ArcCrucible (injection-and-upload) — SQLi, SSRF, open redirect, mass assignment, path prefix, upload
+  // ArcCrucible (injection-and-upload) — SQLi, SSRF, open redirect, mass assignment, path prefix, upload, URL userinfo
   {
     auditorId: 'injection-and-upload',
     proprietaryName: 'ArcCrucible',
     test: (c) =>
-      /\b(?:sql\s+injection|sqli|ssrf|open\s+redirect|mass\s+assignment|file\s+upload|path\s+traversal|path-prefix)\b/.test(
+      /\b(?:sql\s+injection|sqli|ssrf|open\s+redirect|mass\s+assignment|file\s+upload|path\s+traversal|path-prefix|symlink-webroot-escape|url-userinfo-credential-or-bypass|url\s+userinfo)\b/.test(
         c
       ),
     rationale:
-      'Fold into ArcCrucible (injection-and-upload): untrusted input sink, traversal, or upload validation check.'
+      'Fold into ArcCrucible (injection-and-upload): untrusted input sink, traversal, URL userinfo bypass, or upload validation check.'
   },
   // ArcCrucible (injection-and-upload) — Numeric parsing, Zip-Slip, prototype pollution, XXE, ReDoS, Unicode Tags / \p{Nd}
   {
@@ -383,14 +417,13 @@ const UPGRADE_ROUTE_RULES: readonly UpgradeRouteRule[] = [
     rationale:
       'Fold into ArcCrucible (injection-and-upload): input parser, Unicode obfuscation/digit folding, archive extraction, object-merge, or regex safety check.'
   },
-  // ArcGovernor (llm-agent-security) — LLM / MCP / RAG / prompt injection / tool calling
+  // ArcGovernor (llm-agent-security) — Domain-anchored LLM / MCP / RAG / prompt injection / tool calling
   {
     auditorId: 'llm-agent-security',
     proprietaryName: 'ArcGovernor',
-    test: (c) =>
-      /\b(?:mcp|llm|prompt\s+injection|rag\s+tenant|tool\s+poisoning|ai\s+agent)\b/.test(c),
+    test: (c) => matchesDomainAnchored(c, MCP_LLM_DOMAIN_ANCHOR_RULE),
     rationale:
-      'Fold into ArcGovernor (llm-agent-security): AI agent, MCP, or LLM safety guardrail.'
+      'Fold into ArcGovernor (llm-agent-security): domain-anchored AI agent, MCP, or LLM safety guardrail.'
   },
   // WeldMedia (media-export-pipeline) — PDF generation, Unicode glyph preservation, pagination overflow
   {

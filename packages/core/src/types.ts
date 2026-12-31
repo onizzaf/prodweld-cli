@@ -549,6 +549,7 @@ export interface AuditCategorySubscore {
   p0Count: number;
   p1Count: number;
   p2Count: number;
+  unverified?: boolean;
 }
 
 export interface AuditCategorySubscores {

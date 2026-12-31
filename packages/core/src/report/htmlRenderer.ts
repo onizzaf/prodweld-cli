@@ -1377,7 +1377,7 @@ export function renderScorecardHtml(
       ]
         .map(
           (s) =>
-            `<div class="subscore-card"><div class="kpi-label">${esc(s.label)}</div><div class="subscore-val ${s.p0Count > 0 ? 'kpi-p0' : s.p1Count > 0 ? 'kpi-p1' : 'kpi-pass'}">${s.score}/100 · ${esc(s.grade)}</div><div class="subscore-meta">${s.p0Count} P0 · ${s.p1Count} P1 · ${s.p2Count} P2</div></div>`
+            `<div class="subscore-card"><div class="kpi-label">${esc(s.label)}</div><div class="subscore-val ${s.unverified || s.p0Count > 0 ? 'kpi-p0' : s.p1Count > 0 ? 'kpi-p1' : 'kpi-pass'}">${s.score}/100 · ${esc(s.grade)}${s.unverified ? ' (Unverified)' : ''}</div><div class="subscore-meta">${s.p0Count} P0 · ${s.p1Count} P1 · ${s.p2Count} P2</div></div>`
         )
         .join('\n      ')}
     </div>` : ''}

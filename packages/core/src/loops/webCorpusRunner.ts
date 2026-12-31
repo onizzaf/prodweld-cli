@@ -97,6 +97,7 @@ export interface WebCorpusBenchmarkSummary {
   corpusLabel: string;
   totalSelected: number;
   totalAttempted: number;
+  allSitesFailed?: boolean;
   counts: {
     done: number;
     wafBlocked: number;
@@ -150,6 +151,7 @@ export interface RunWebCorpusOptions {
   bucket?: string;
   lane?: WebCorpusLane | 'all';
   includeLocalDocker?: boolean;
+  localDockerIds?: readonly string[];
   offset?: number;
   maxSites?: number;
   rotateSlice?: number;
@@ -323,6 +325,63 @@ function sleep(ms: number): Promise<void> {
   return ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve();
 }
 
+async function fetchPublicWithSafeRedirects(
+  initialUrl: string,
+  init: RequestInit,
+  opts: {
+    fetchFn: typeof fetch;
+    allowLoopback: boolean;
+    resolveDns: boolean;
+    lookupFn?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+    maxRedirects?: number;
+  }
+): Promise<Response> {
+  const maxRedirects = opts.maxRedirects ?? 5;
+  let currentUrl = initialUrl;
+  let method = (init.method ?? 'GET').toUpperCase();
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const res = await opts.fetchFn(currentUrl, {
+      ...init,
+      method,
+      redirect: 'manual'
+    });
+    const isRedirect =
+      res.status === 301 ||
+      res.status === 302 ||
+      res.status === 303 ||
+      res.status === 307 ||
+      res.status === 308;
+    const location = isRedirect ? res.headers.get('location')?.trim() || null : null;
+    if (!isRedirect || !location) {
+      return res;
+    }
+    void res.body?.cancel?.().catch(() => {});
+    if (hop === maxRedirects) {
+      throw new Error(`Too many redirects (>${maxRedirects})`);
+    }
+    let nextUrl: string;
+    try {
+      nextUrl = new URL(location, currentUrl).href;
+    } catch {
+      throw new Error(`Invalid redirect Location "${location}"`);
+    }
+    const guard = await validatePublicWebUrl(nextUrl, {
+      allowLoopback: opts.allowLoopback,
+      resolveDns: opts.resolveDns,
+      ...(opts.lookupFn ? { lookupFn: opts.lookupFn } : {})
+    });
+    if (!guard.ok) {
+      throw new Error(`SSRF redirect blocked: ${guard.reason}`);
+    }
+    if (res.status === 303 && method !== 'HEAD') {
+      method = 'GET';
+    }
+    currentUrl = guard.url.href;
+  }
+  throw new Error(`Too many redirects (>${maxRedirects})`);
+}
+
 export async function verifyWebCorpusUrls(
   targets: readonly WebCorpusTarget[],
   opts: {
@@ -346,9 +405,10 @@ export async function verifyWebCorpusUrls(
       const i = nextIdx++;
       if (i >= targets.length) break;
       const t = targets[i]!;
+      const allowLoopback = Boolean(t.localDocker && t.lane !== 'passive-polite');
       const guard = await validatePublicWebUrl(t.url, {
-        allowLoopback: Boolean(t.localDocker),
-        resolveDns: !t.localDocker,
+        allowLoopback,
+        resolveDns: !allowLoopback,
         ...(opts.lookupFn ? { lookupFn: opts.lookupFn } : {})
       });
       if (!guard.ok) {
@@ -356,20 +416,38 @@ export async function verifyWebCorpusUrls(
         continue;
       }
       try {
-        let res = await fetchFn(t.url, {
-          method: 'HEAD',
-          redirect: 'follow',
-          headers: { 'User-Agent': ua },
-          signal: AbortSignal.timeout(6_000)
-        });
-        if (res.status === 405 || res.status === 501) {
-          res = await fetchFn(t.url, {
-            method: 'GET',
-            redirect: 'follow',
+        let res = await fetchPublicWithSafeRedirects(
+          t.url,
+          {
+            method: 'HEAD',
             headers: { 'User-Agent': ua },
             signal: AbortSignal.timeout(6_000)
-          });
+          },
+          {
+            fetchFn,
+            allowLoopback,
+            resolveDns: !allowLoopback,
+            ...(opts.lookupFn ? { lookupFn: opts.lookupFn } : {})
+          }
+        );
+        if (res.status === 405 || res.status === 501) {
+          void res.body?.cancel?.().catch(() => {});
+          res = await fetchPublicWithSafeRedirects(
+            t.url,
+            {
+              method: 'GET',
+              headers: { 'User-Agent': ua },
+              signal: AbortSignal.timeout(6_000)
+            },
+            {
+              fetchFn,
+              allowLoopback,
+              resolveDns: !allowLoopback,
+              ...(opts.lookupFn ? { lookupFn: opts.lookupFn } : {})
+            }
+          );
         }
+        void res.body?.cancel?.().catch(() => {});
         rows[i] = { id: t.id, url: t.url, bucket: t.bucket, ok: res.ok, status: res.status };
       } catch (err) {
         rows[i] = {
@@ -405,6 +483,14 @@ export function renderWebCorpusHealthMarkdown(summary: WebCorpusBenchmarkSummary
     `- **DONE:** ${summary.counts.done} · **WAF_BLOCKED:** ${summary.counts.wafBlocked} · **ROBOTS_DISALLOWED:** ${summary.counts.robotsDisallowed} · **SSRF_BLOCKED:** ${summary.counts.ssrfBlocked} · **TIMEOUT:** ${summary.counts.timeout} · **ERROR:** ${summary.counts.error}`,
     ''
   ];
+
+  if (summary.allSitesFailed || (summary.totalAttempted > 0 && summary.counts.done === 0)) {
+    lines.push(
+      '> **FAIL-CLOSED OUTAGE:** 0/' +
+        `${summary.totalAttempted} attempted site(s) completed (\`DONE=0\`). The rotating pool cursor and \`audit-exchange/\` history were preserved without advancement.`,
+      ''
+    );
+  }
 
   if (summary.previousRunDelta) {
     const d = summary.previousRunDelta;
@@ -492,6 +578,9 @@ export async function runWebCorpus(options: RunWebCorpusOptions = {}): Promise<W
   }
   if (!options.includeLocalDocker) {
     selected = selected.filter((t) => !t.localDocker);
+  } else if (options.localDockerIds && options.localDockerIds.length > 0) {
+    const allowedDockerIds = new Set(options.localDockerIds.map((id) => id.trim().toLowerCase()).filter(Boolean));
+    selected = selected.filter((t) => !t.localDocker || allowedDockerIds.has(t.id.toLowerCase()));
   }
 
   let nextPoolCursor: number | undefined;
@@ -542,32 +631,75 @@ export async function runWebCorpus(options: RunWebCorpusOptions = {}): Promise<W
     options.launchBrowserFn ??
     (async () => (await launchBrowserSafe('chromium')) as unknown as PlaywrightBrowserLike);
 
-  let sharedBrowser: PlaywrightBrowserLike | undefined;
-  let browserLock: Promise<PlaywrightBrowserLike> | undefined;
-  let scansOnCurrentBrowser = 0;
+  interface ManagedBrowser {
+    browser: PlaywrightBrowserLike;
+    scansStarted: number;
+    inFlight: number;
+    retired: boolean;
+    closed: boolean;
+  }
 
-  const acquireBrowser = async (): Promise<PlaywrightBrowserLike> => {
-    if (sharedBrowser && scansOnCurrentBrowser >= browserRecycleEvery) {
-      const stale = sharedBrowser;
-      sharedBrowser = undefined;
-      scansOnCurrentBrowser = 0;
-      await stale.close().catch(() => {});
+  const activeBrowsers = new Set<ManagedBrowser>();
+  let currentBrowser: ManagedBrowser | undefined;
+  let browserLock: Promise<ManagedBrowser> | undefined;
+
+  const closeManagedBrowser = async (handle: ManagedBrowser): Promise<void> => {
+    if (handle.closed) return;
+    handle.closed = true;
+    activeBrowsers.delete(handle);
+    await handle.browser.close().catch(() => {});
+  };
+
+  const checkoutBrowser = async (): Promise<ManagedBrowser> => {
+    while (true) {
+      if (
+        currentBrowser &&
+        (currentBrowser.scansStarted >= browserRecycleEvery ||
+          (currentBrowser.browser.isConnected && !currentBrowser.browser.isConnected()))
+      ) {
+        const prev = currentBrowser;
+        prev.retired = true;
+        currentBrowser = undefined;
+        if (prev.inFlight === 0) {
+          await closeManagedBrowser(prev);
+          continue;
+        }
+      }
+      if (currentBrowser && !currentBrowser.retired && !currentBrowser.closed) {
+        currentBrowser.scansStarted++;
+        currentBrowser.inFlight++;
+        return currentBrowser;
+      }
+      if (!browserLock) {
+        browserLock = (async () => {
+          const browser = await launchBrowserFn();
+          if (browser.isConnected && !browser.isConnected()) {
+            await browser.close().catch(() => {});
+            throw new Error('Launched browser is already disconnected');
+          }
+          const handle: ManagedBrowser = {
+            browser,
+            scansStarted: 0,
+            inFlight: 0,
+            retired: false,
+            closed: false
+          };
+          activeBrowsers.add(handle);
+          currentBrowser = handle;
+          return handle;
+        })().finally(() => {
+          browserLock = undefined;
+        });
+      }
+      await browserLock;
     }
-    if (sharedBrowser && (!sharedBrowser.isConnected || sharedBrowser.isConnected())) {
-      scansOnCurrentBrowser++;
-      return sharedBrowser;
+  };
+
+  const releaseBrowser = async (handle: ManagedBrowser): Promise<void> => {
+    handle.inFlight = Math.max(0, handle.inFlight - 1);
+    if (handle.retired && handle.inFlight === 0) {
+      await closeManagedBrowser(handle);
     }
-    if (!browserLock) {
-      browserLock = (async () => {
-        const b = await launchBrowserFn();
-        sharedBrowser = b;
-        scansOnCurrentBrowser = 1;
-        return b;
-      })().finally(() => {
-        browserLock = undefined;
-      });
-    }
-    return browserLock;
   };
 
   const robotsCache = new Map<string, Promise<{ body: string; ok: boolean }>>();
@@ -578,13 +710,24 @@ export async function runWebCorpus(options: RunWebCorpusOptions = {}): Promise<W
     if (existing) return existing;
     const promise = (async () => {
       try {
-        const res = await fetchFn(`${origin}/robots.txt`, {
-          method: 'GET',
-          redirect: 'follow',
-          headers: { 'User-Agent': userAgent },
-          signal: AbortSignal.timeout(5_000)
-        });
-        if (!res.ok) return { body: '', ok: false };
+        const res = await fetchPublicWithSafeRedirects(
+          `${origin}/robots.txt`,
+          {
+            method: 'GET',
+            headers: { 'User-Agent': userAgent },
+            signal: AbortSignal.timeout(5_000)
+          },
+          {
+            fetchFn,
+            allowLoopback: false,
+            resolveDns: true,
+            ...(options.lookupFn ? { lookupFn: options.lookupFn } : {})
+          }
+        );
+        if (!res.ok) {
+          void res.body?.cancel?.().catch(() => {});
+          return { body: '', ok: false };
+        }
         const text = (await res.text()).slice(0, ROBOTS_TXT_MAX_BYTES);
         return { body: text, ok: true };
       } catch {
@@ -627,7 +770,7 @@ export async function runWebCorpus(options: RunWebCorpusOptions = {}): Promise<W
             lane: target.lane,
             bucket: target.bucket,
             isCleanControl: Boolean(target.isCleanControl),
-            status: 'SSRF_BLOCKED',
+            status: guard.code === 'DNS_ERROR' ? 'ERROR' : 'SSRF_BLOCKED',
             recordedAt: now(),
             reason: guard.reason,
             durationMs: Date.now() - startMs
@@ -686,13 +829,14 @@ export async function runWebCorpus(options: RunWebCorpusOptions = {}): Promise<W
         // 3. Execute bounded audit with AbortController hard timeout
         const controller = new AbortController();
         const hardTimer = setTimeout(() => controller.abort(), urlTimeoutMs);
+        let managed: ManagedBrowser | undefined;
         try {
-          const browser = await acquireBrowser();
+          managed = await checkoutBrowser();
           const rawReport = await auditFn({
             label: target.url,
             tier: 'release',
             url: target.url,
-            browser,
+            browser: managed.browser,
             signal: controller.signal,
             ...(options.online ? { online: true } : {}),
             ...(isPassive
@@ -788,23 +932,20 @@ export async function runWebCorpus(options: RunWebCorpusOptions = {}): Promise<W
           appendCheckpoint(checkpointPath, entry);
         } finally {
           clearTimeout(hardTimer);
+          if (managed) {
+            await releaseBrowser(managed);
+          }
         }
       }
     });
     await Promise.all(workers);
   } finally {
-    if (sharedBrowser) {
-      await sharedBrowser.close().catch(() => {});
+    for (const handle of [...activeBrowsers]) {
+      if (handle.closed) continue;
+      handle.closed = true;
+      activeBrowsers.delete(handle);
+      await handle.browser.close().catch(() => {});
     }
-  }
-
-  // Advance rotating pool cursor after completion
-  if (nextPoolCursor !== undefined) {
-    saveCorpusState(exchangeDir, {
-      schemaVersion: '1.0.0',
-      poolCursor: nextPoolCursor,
-      updatedAt: now()
-    });
   }
 
   // Summarize all checkpointed entries for the selected targets
@@ -868,6 +1009,17 @@ export async function runWebCorpus(options: RunWebCorpusOptions = {}): Promise<W
     }
   }
 
+  const allSitesFailed = entries.length > 0 && counts.done === 0;
+
+  // Advance rotating pool cursor only when at least one site completed and ingest is not explicitly disabled
+  if (nextPoolCursor !== undefined && !allSitesFailed && options.ingest !== false) {
+    saveCorpusState(exchangeDir, {
+      schemaVersion: '1.0.0',
+      poolCursor: nextPoolCursor,
+      updatedAt: now()
+    });
+  }
+
   const auditorErrorHotspots = [...errorStats.entries()]
     .map(([auditorId, info]) => ({ auditorId, count: info.count, sampleMessage: info.sampleMessage }))
     .sort((a, b) => b.count - a.count);
@@ -907,7 +1059,7 @@ export async function runWebCorpus(options: RunWebCorpusOptions = {}): Promise<W
   let gapProposalsIngested = 0;
   let historyRecorded = false;
 
-  if (options.ingest) {
+  if (options.ingest && !allSitesFailed) {
     const recordedAt = now();
     if (cleanControlDrift.length > 0) {
       const fpProposals: FalsePositiveProposal[] = cleanControlDrift.map((d) => ({
@@ -990,6 +1142,7 @@ export async function runWebCorpus(options: RunWebCorpusOptions = {}): Promise<W
     corpusLabel: loaded.label,
     totalSelected: selected.length,
     totalAttempted: entries.length,
+    ...(allSitesFailed ? { allSitesFailed: true } : {}),
     counts,
     wafByVendor,
     auditorErrorHotspots,

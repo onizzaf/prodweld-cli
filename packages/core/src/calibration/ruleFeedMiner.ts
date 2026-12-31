@@ -115,7 +115,10 @@ const SINK_CLASSIFIERS: ReadonlyArray<{ re: RegExp; sink: string }> = [
   { re: /(?:^|[^a-z0-9])(?:cookie|cookies|csrf|samesite)(?:$|[^a-z0-9])/i, sink: 'cookie::session-flag' },
   { re: /(?:^|[^a-z0-9])(?:redos|regex-dos)(?:$|[^a-z0-9])/i, sink: 'regex::redos-pattern' },
   { re: /(?:^|[^a-z0-9])(?:xss|innerhtml|svelte)(?:$|[^a-z0-9])/i, sink: 'dom::html-sink' },
-  { re: /(?:^|[^a-z0-9])(?:mcp|llm|prompt|prompts)(?:$|[^a-z0-9])/i, sink: 'ai-agent::tool-sink' }
+  {
+    re: /(?:^|[^a-z0-9])(?:mcp|llm|ai-agent|prompt-injection|prompt-hijack|jailbreak)(?:$|[^a-z0-9])|(?:^|[^a-z0-9])(?:ai|llm|agent|rag|mcp|model)(?:[^a-z0-9]+[\w-]+){0,4}[^a-z0-9]+prompts?(?:$|[^a-z0-9])/i,
+    sink: 'ai-agent::tool-sink'
+  }
 ];
 
 function matchFrameworkOrSink(text: string): string | null {

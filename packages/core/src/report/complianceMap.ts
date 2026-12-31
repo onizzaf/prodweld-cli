@@ -371,6 +371,11 @@ export const COMPLIANCE_MAP: Record<string, ComplianceControl> = {
   'dns-rebinding-unguarded-local-server': { owasp: 'A05:2021 Security Misconfiguration', soc2: 'CC6.6 Boundary Protection' },
   'spoofable-ip-header-trust': { owasp: 'A01:2021 Broken Access Control', soc2: 'CC6.6 Boundary Protection' },
   'unbounded-response-stream-and-callback-ordering': { owasp: 'A04:2021 Insecure Design', soc2: 'A1.2 Availability' },
+  'promise-all-batch-wipeout': { owasp: 'A04:2021 Insecure Design', soc2: 'A1.2 Availability' },
+  'symlink-webroot-escape': { owasp: 'A01:2021 Broken Access Control', soc2: 'CC6.1 Logical Access' },
+  'url-userinfo-credential-or-bypass': { owasp: 'A10:2021 Server-Side Request Forgery', soc2: 'CC6.6 Boundary Protection' },
+  'fake-verified-test-stub': { soc2: 'CC8.1 Change Management', launch: 'Launch / Anti-False-Green Test Integrity' },
+  'lockless-state-file-race': { owasp: 'A04:2021 Insecure Design', soc2: 'A1.2 Availability' },
 
   // Edge teaser / instant scan checks
   'edge-https-transport': { owasp: 'A02:2021 Cryptographic Failures', soc2: 'CC6.7 Transmission Security', pci: 'PCI Req 4.2.1 HTTPS Transport', pciScope: 'all' },

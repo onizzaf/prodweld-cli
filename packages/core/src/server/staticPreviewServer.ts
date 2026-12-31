@@ -81,6 +81,7 @@ export async function startStaticPreviewServer(rootDir: string): Promise<Ephemer
   if (!fs.existsSync(resolvedRoot) || !fs.statSync(resolvedRoot).isDirectory()) {
     throw new Error(`Static preview directory does not exist: ${resolvedRoot}`);
   }
+  const realRoot = fs.realpathSync(resolvedRoot);
 
   const headersPath = path.join(resolvedRoot, '_headers');
   const headerRules = fs.existsSync(headersPath)
@@ -148,6 +149,28 @@ export async function startStaticPreviewServer(rootDir: string): Promise<Ephemer
       res.end('Not Found');
       return;
     }
+
+    // Prevent symlink or Windows junction escapes outside realRoot
+    let realFilePath: string;
+    try {
+      realFilePath = fs.realpathSync(filePath);
+    } catch {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not Found');
+      return;
+    }
+    const realRootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+    if (realFilePath !== realRoot && !realFilePath.startsWith(realRootPrefix)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Forbidden');
+      return;
+    }
+    if (!fs.statSync(realFilePath).isFile()) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not Found');
+      return;
+    }
+    filePath = realFilePath;
 
     const ext = path.extname(filePath).toLowerCase();
     const outHeaders: Record<string, string> = {

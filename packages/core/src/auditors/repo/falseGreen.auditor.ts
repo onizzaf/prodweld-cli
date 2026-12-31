@@ -1,5 +1,6 @@
 import { parseSourceFile } from '../../analysis/astHelper.js';
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
+import { fakeVerifiedStubChecks } from './checks/fakeVerifiedStubChecks.js';
 import {
   analyzeAuditorTestCoverage,
   mutationGuardChecks,
@@ -1183,7 +1184,8 @@ export const auditor: ProdWeldRepoAuditor = {
     'masked-ci-failure',
     'vacuous-source-substring-test',
     ...testEnvIsolationChecks.bugClasses,
-    ...mutationGuardChecks.bugClasses
+    ...mutationGuardChecks.bugClasses,
+    ...fakeVerifiedStubChecks.bugClasses
   ],
   async run(ctx) {
     const findings: AuditFinding[] = [];
@@ -1303,13 +1305,15 @@ export const auditor: ProdWeldRepoAuditor = {
     };
     const envOut = await testEnvIsolationChecks.run(ctx);
     const mutOut = await mutationGuardChecks.run(ctx);
+    const stubOut = await fakeVerifiedStubChecks.run(ctx);
     return mergeRepoAuditorOutputs('false-green', [
       {
         output: hostOut,
         bugClasses: ['false-green-test', 'skipped-test-suite', 'masked-ci-failure', 'vacuous-source-substring-test']
       },
       { output: envOut, bugClasses: testEnvIsolationChecks.bugClasses },
-      { output: mutOut, bugClasses: mutationGuardChecks.bugClasses }
+      { output: mutOut, bugClasses: mutationGuardChecks.bugClasses },
+      { output: stubOut, bugClasses: fakeVerifiedStubChecks.bugClasses }
     ]);
   }
 };
