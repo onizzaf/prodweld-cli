@@ -12,7 +12,84 @@ import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'auth-crypto';
 const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
-const SKIP_PATH_RE = /(?:^|\/)node_modules\/|\.(?:test|spec)\.[^/]+$|\.auditor\.ts$/i;
+const PY_EXT_RE = /\.py$/i;
+const SKIP_PATH_RE = /(?:^|\/)(?:node_modules|packages\/core\/src\/auditors)\/|\.(?:test|spec)\.[^/]+$|\.auditor\.ts$/i;
+
+const WEAK_TLS_RE =
+  /\b(?:PROTOCOL_SSLv2|PROTOCOL_SSLv3|PROTOCOL_TLSv1(?!_[23])|PROTOCOL_TLSv1_1|TLSVersion\.TLSv1(?!_[23])|TLSVersion\.TLSv1_1)\b|minVersion\s*:\s*['"]TLSv1(?:\.1)?['"]|secureProtocol\s*:\s*['"](?:SSLv2|SSLv3|TLSv1(?:_1)?)/;
+const WEAK_DSA_RE =
+  /\bdsa\.generate_private_key\s*\(|\bDSA\.generate\s*\(|\bgenerateKeyPair(?:Sync)?\s*\(\s*['"]dsa['"]/i;
+const WEAK_EC_CURVE_RE =
+  /\b(?:SECP192R1|SECP224R1|SECT163[A-Z0-9]*|prime192v1|secp224r1)\b|['"]P-(?:192|224)['"]/;
+const PY_RSA_KEY_SIZE_RE = /\b(?:rsa\.generate_private_key|RSA\.generate)\s*\(([^)]{0,200})\)/;
+const JS_RSA_MODULUS_RE = /\bmodulusLength\s*:\s*(\d+)/;
+
+function stripPyCommentsPreserveLinesCrypto(code: string): string {
+  return code
+    .split(/\r?\n/)
+    .map((line) => {
+      const idx = line.indexOf('#');
+      if (idx === -1) return line;
+      const before = line.slice(0, idx);
+      const singles = (before.match(/'/g) ?? []).length;
+      const doubles = (before.match(/"/g) ?? []).length;
+      if (singles % 2 === 1 || doubles % 2 === 1) return line;
+      return before + ' '.repeat(line.length - idx);
+    })
+    .join('\n');
+}
+
+function detectWeakCryptoMinimum(cleanCode: string): { index: number; evidence: string; reason: string } | null {
+  const tlsHit = WEAK_TLS_RE.exec(cleanCode);
+  if (tlsHit) {
+    return {
+      index: tlsHit.index,
+      evidence: tlsHit[0].slice(0, 100),
+      reason: 'Legacy SSL/TLS protocol version below TLS 1.2 (prefer TLS 1.3).'
+    };
+  }
+  const dsaHit = WEAK_DSA_RE.exec(cleanCode);
+  if (dsaHit) {
+    return {
+      index: dsaHit.index,
+      evidence: dsaHit[0].slice(0, 100),
+      reason: 'DSA key generation is deprecated; migrate to Ed25519, ECDSA P-384, or RSA-3072+.'
+    };
+  }
+  const ecHit = WEAK_EC_CURVE_RE.exec(cleanCode);
+  if (ecHit) {
+    return {
+      index: ecHit.index,
+      evidence: ecHit[0].slice(0, 100),
+      reason: 'Elliptic curve below modern strength minimum (use P-256/P-384+ or Ed25519).'
+    };
+  }
+  const pyRsaHit = PY_RSA_KEY_SIZE_RE.exec(cleanCode);
+  if (pyRsaHit) {
+    const args = pyRsaHit[1] ?? '';
+    const sizeMatch = /(?:key_size\s*=\s*|^\s*)(\d{3,5})\b/.exec(args);
+    const bits = sizeMatch ? Number(sizeMatch[1]) : NaN;
+    if (Number.isFinite(bits) && bits < 3072) {
+      return {
+        index: pyRsaHit.index,
+        evidence: pyRsaHit[0].replace(/\s+/g, ' ').slice(0, 100),
+        reason: `RSA key size ${bits} bits is below the recommended 3072-bit minimum.`
+      };
+    }
+  }
+  const jsRsaHit = JS_RSA_MODULUS_RE.exec(cleanCode);
+  if (jsRsaHit) {
+    const bits = Number(jsRsaHit[1]);
+    if (Number.isFinite(bits) && bits < 2048) {
+      return {
+        index: jsRsaHit.index,
+        evidence: jsRsaHit[0],
+        reason: `RSA modulusLength ${bits} bits is below the 2048-bit minimum.`
+      };
+    }
+  }
+  return null;
+}
 
 const SECURITY_GATE_CTX_RE =
   /(?:verify|validate|check|require|authenticate|authorize|guard|turnstile|recaptcha|hcaptcha|captcha|webhook|cron|signature|hmac|csrf|bearer|token)/i;
@@ -545,6 +622,11 @@ const MANUAL_JWT_PAYLOAD_RE =
   /JSON\.parse\s*\(\s*(?:atob|Buffer\.from)\s*\([^)]*split\s*\(\s*['"]\.['"]\s*\)\s*\[\s*1\s*\]/;
 const JWT_ALG_NONE_RE = /\balgorithms\s*:\s*\[\s*['"]none['"]\s*\]/i;
 const JWT_IGNORE_EXP_RE = /\bignoreExpiration\s*:\s*true\b/;
+const BROWSER_RUNTIME_SIGNAL_RE =
+  /\b(?:sessionStorage|localStorage)\s*\.|\bdocument\.cookie\b|\bwindow\.location\b|^\s*['"]use client['"]|\bimport\.meta\.env\b/m;
+// Match server frameworks/handlers without tripping on Fetch API `res.json()` (0 args).
+const SERVER_RUNTIME_SIGNAL_RE =
+  /\b(?:NextRequest|NextResponse|getServerSession|express|fastify|Hono)\b|['"](?:next\/headers|jsonwebtoken|jose|node:[^'"]+)['"]|['"]use server['"]|\bBuffer\.from\s*\(|\b(?:createHash|createHmac|timingSafeEqual)\s*\(|\b(?:cookies|headers)\s*\(\s*\)|\bprocess\.env\.(?!NEXT_PUBLIC_|VITE_|REACT_APP_|PUBLIC_)[A-Z0-9_]+\b|\breq\.(?:headers|cookies|body|query|params)\b|\brequest\.headers\b|\bres\.(?:status|send|cookie|setHeader)\s*\(|\bres\.json\s*\(\s*[^)\s]|\bexport\s+(?:async\s+)?function\s+(?:GET|POST|PUT|PATCH|DELETE|middleware)\b/;
 
 const WEAK_HASH_RE = /\bcreateHash\s*\(\s*['"](?:md5|sha1|sha256|sha-256)['"]\s*\)/gi;
 const PASSWORD_CTX_RE = /\b(?:password|passwd|pwd|passHash|hashedPassword|userPass)\b/i;
@@ -566,7 +648,22 @@ const SECRET_CMP_OP_RE = /===|!==/g;
 const SECRET_IDENT_RE =
   /\b(?:signature|hmac|digest|webhookSecret|apiKey|secretKey|expectedSig|computedSig|cronSecret|portalToken|sessionToken|csrfToken|authToken|adminToken|accessToken|resetToken|inviteToken|verifyToken|bearerToken|webhookToken|(?:expected|computed|provided|received|actual|stored|valid)(?:Digest|Hmac|Signature|Sig|Secret|Token))\b|process\.env\.[A-Z0-9_]*(?:SECRET|API_KEY|WEBHOOK_SECRET|CRON_SECRET|_TOKEN)\b/;
 const TRIVIAL_LITERAL_RE =
-  /^\s*(?:['"`]{2}|null|undefined|true|false|0|'string'|"string"|'object'|"object"|'undefined'|"undefined"|'boolean'|"boolean"|'number'|"number")\s*$/;
+  /^\s*(?:['"`]{2}|null|undefined|void\s*\(?\s*0\s*\)?|true|false|0|'string'|"string"|'object'|"object"|'undefined'|"undefined"|'boolean'|"boolean"|'number'|"number")\s*$/;
+// Quoted boolean/feature-flag literals (`'true'`, `"0"`, `'enabled'`) are never secret material.
+const FLAG_LITERAL_RE =
+  /^\s*(['"`])(?:true|false|1|0|yes|no|on|off|enabled|disabled|y|n)\1\s*$/i;
+// Public metadata fields hanging off a signature/token container (e.g. `signature.alg`,
+// `token.type`, `sig.kid`). Comparing these against a constant leaks nothing secret.
+const SECRET_METADATA_FIELD_END_RE =
+  /\??\.(?:alg|algorithm|kid|keyId|key_id|kty|typ|type|kind|version|ver|canon|canonicalization|format|scheme|encoding|enc|status|state|mode|name|issuer|iss|aud|audience|sub|createdAt|signedAt|issuedAt|expiresAt|exp|iat|nbf|length|byteLength)$/;
+
+function isSecretMetadataFieldExpr(codeExpr: string): boolean {
+  const s = stripOuterParens(codeExpr);
+  const m = SECRET_METADATA_FIELD_END_RE.exec(s);
+  if (!m) return false;
+  // The secret identifier must live in the container, not in the trailing metadata property.
+  return SECRET_IDENT_RE.test(s.slice(0, m.index)) || !SECRET_IDENT_RE.test(s);
+}
 const LENGTH_PROP_END_RE = /\.(?:length|byteLength)$/;
 const BUFFER_BYTE_LENGTH_CALL_RE = /^(?:Buffer\.)?byteLength\s*\([\s\S]*\)$/;
 const LENGTH_ATOM_RE =
@@ -578,6 +675,97 @@ function isDigestOnlyExpr(codeExpr: string): boolean {
   const s = stripOuterParens(codeExpr);
   if (!/(?:^|\.)digest$/.test(s)) return false;
   return !SECRET_IDENT_RE.test(s.replace(/\bdigest\b/g, ' '));
+}
+
+const SERVER_SECRET_VERIFY_OPERAND_RE =
+  /\b(?:process\.env|env\.|expected|computed|stored|valid|signature|hmac|digest|webhookSecret|cronSecret|secretKey|privateKey|signingSecret|req\.|request\.|headers)\b/i;
+const AUTH_REJECT_BRANCH_RE =
+  /\b(?:throw|return\s+false|unauthorized|forbidden|401|403|invalid|reject)\b/i;
+
+function findMatchingParenEnd(text: string, openIdx: number, maxLen: number): number {
+  let depth = 0;
+  const limit = Math.min(text.length, openIdx + maxLen);
+  let quote: string | null = null;
+  for (let i = openIdx; i < limit; i++) {
+    const ch = text[i]!;
+    if (quote) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function isConfigStateSyncDirtyCheck(
+  rawLines: readonly string[],
+  lineIdx: number,
+  lhsRaw: string,
+  rhsRaw: string,
+  op: string
+): boolean {
+  if (op !== '!==') return false;
+  const lhs = stripOuterParens(lhsRaw);
+  const rhs = stripOuterParens(rhsRaw);
+  if (!lhs || !rhs) return false;
+  if (SERVER_SECRET_VERIFY_OPERAND_RE.test(lhs) || SERVER_SECRET_VERIFY_OPERAND_RE.test(rhs)) {
+    return false;
+  }
+
+  const startLine = Math.max(0, lineIdx - 4);
+  const endLine = Math.min(rawLines.length, lineIdx + 10);
+  const snippetLines = rawLines.slice(startLine, endLine);
+  let lineOffset = 0;
+  for (let i = 0; i < lineIdx - startLine; i++) {
+    lineOffset += snippetLines[i]!.length + 1;
+  }
+  const snippet = snippetLines.join('\n');
+  const opPosInLine = snippetLines[lineIdx - startLine]?.indexOf('!==') ?? -1;
+  if (opPosInLine < 0) return false;
+  const cmpOffset = lineOffset + opPosInLine;
+
+  // Verify `lhs !== rhs` is strictly inside an `if (...)` condition whose immediately following `{ ... }`
+  // body performs the state-sync assignment (not an unrelated `if` or nested block).
+  const ifRe = /\bif\s*\(/g;
+  let enclosingCloseParen = -1;
+  let ifMatch: RegExpExecArray | null;
+  while ((ifMatch = ifRe.exec(snippet)) !== null) {
+    const openParen = ifMatch.index + ifMatch[0].length - 1;
+    if (openParen >= cmpOffset) break;
+    const closeParen = findMatchingParenEnd(snippet, openParen, 500);
+    if (closeParen > cmpOffset) {
+      enclosingCloseParen = closeParen;
+    }
+  }
+  if (enclosingCloseParen < 0) return false;
+
+  let bodyOpenBrace = enclosingCloseParen + 1;
+  while (bodyOpenBrace < snippet.length && /\s/.test(snippet[bodyOpenBrace]!)) {
+    bodyOpenBrace++;
+  }
+  if (snippet[bodyOpenBrace] !== '{') return false;
+
+  const body = extractDelimitedWindow(snippet, bodyOpenBrace, '{', '}', 500);
+  if (!body || AUTH_REJECT_BRANCH_RE.test(body)) return false;
+
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const wrapExpr = (s: string) =>
+    `${/^[\w$]/.test(s) ? '\\b' : '(?<![\\w$])'}${esc(s)}${/[\w$]$/.test(s) ? '\\b' : '(?![\\w$])'}`;
+  const assignRhsFromLhs = new RegExp(`${wrapExpr(rhs)}\\s*(?<!=)=(?!=)\\s*${wrapExpr(lhs)}`);
+  const assignLhsFromRhs = new RegExp(`${wrapExpr(lhs)}\\s*(?<!=)=(?!=)\\s*${wrapExpr(rhs)}`);
+  return assignRhsFromLhs.test(body) || assignLhsFromRhs.test(body);
 }
 
 function isNextJsDigestComparison(
@@ -766,6 +954,7 @@ export const auditor: ProdWeldRepoAuditor = {
     'client-token-localstorage',
     'non-constant-time-secret-compare',
     'fail-open-missing-secret-default',
+    'weak-crypto-key-or-tls-minimum',
     ...oauthSessionSecurityChecks.bugClasses
   ],
   async run(ctx) {
@@ -912,8 +1101,14 @@ export const auditor: ProdWeldRepoAuditor = {
         verifiedRouteFiles.has(normPath.replace(/^\.\//, ''));
       const algNoneMatch = JWT_ALG_NONE_RE.exec(text);
       const ignoreExpMatch = JWT_IGNORE_EXP_RE.exec(text);
-      const decodeMatch = !hasJwtVerify ? JWT_DECODE_RE.exec(text) : null;
-      const manualMatch = !hasJwtVerify ? MANUAL_JWT_PAYLOAD_RE.exec(text) : null;
+      // Browser-only token readers (SPA / client auth helpers) decode the access token to schedule refresh or
+      // pick UI chrome; the resource server still verifies it, so an unverified client-side decode is not a
+      // forgery path. alg:none / ignoreExpiration are still always flagged.
+      const strippedCode = getStrippedCode(file);
+      const isBrowserOnlyTokenReader =
+        BROWSER_RUNTIME_SIGNAL_RE.test(strippedCode) && !SERVER_RUNTIME_SIGNAL_RE.test(strippedCode);
+      const decodeMatch = !hasJwtVerify && !isBrowserOnlyTokenReader ? JWT_DECODE_RE.exec(text) : null;
+      const manualMatch = !hasJwtVerify && !isBrowserOnlyTokenReader ? MANUAL_JWT_PAYLOAD_RE.exec(text) : null;
       const jwtHit = algNoneMatch ?? ignoreExpMatch ?? decodeMatch ?? manualMatch;
 
       if (jwtHit && !isCommentLine(text, jwtHit.index)) {
@@ -1030,6 +1225,9 @@ export const auditor: ProdWeldRepoAuditor = {
             if (!lhs || !rhs) continue;
             if (hasTypeofPrefix(lhsMasked) || hasTypeofPrefix(rhsMasked)) continue;
             if (TRIVIAL_LITERAL_RE.test(lhs) || TRIVIAL_LITERAL_RE.test(rhs)) continue;
+            // Feature-flag env/config toggles (`process.env.AUTH_EXPOSE_RESET_TOKEN === 'true'`) are
+            // never secret material, even when the variable name contains TOKEN/SECRET.
+            if (FLAG_LITERAL_RE.test(lhs) || FLAG_LITERAL_RE.test(rhs)) continue;
             // Exclude PNG/binary file magic-byte array comparisons (e.g. bytes[i] !== expectedSig[i])
             if (
               hasMagicByteArraySig &&
@@ -1054,7 +1252,18 @@ export const auditor: ProdWeldRepoAuditor = {
             if (isNextJsDigestComparison(lhs, rhs, lhsCode, rhsCode)) {
               continue;
             }
-            const hasSecretMatch = SECRET_IDENT_RE.test(lhsCode) || SECRET_IDENT_RE.test(rhsCode);
+            // Exclude public metadata comparisons such as `signature.alg !== 'ed25519'` or
+            // `token.type === 'recovery'`: every secret-looking operand is a metadata field access.
+            const lhsSecret = SECRET_IDENT_RE.test(lhsCode);
+            const rhsSecret = SECRET_IDENT_RE.test(rhsCode);
+            if (
+              (lhsSecret || rhsSecret) &&
+              (!lhsSecret || isSecretMetadataFieldExpr(lhsCode)) &&
+              (!rhsSecret || isSecretMetadataFieldExpr(rhsCode))
+            ) {
+              continue;
+            }
+            const hasSecretMatch = lhsSecret || rhsSecret;
             const combinedCode = `${lhsCode} ${rhsCode}`;
 
             // Exclude public SRI / file-integrity checksum comparisons only when neither operand
@@ -1070,6 +1279,12 @@ export const auditor: ProdWeldRepoAuditor = {
               (/(?:integrity|checksum)/i.test(combinedCode) && !hasSecretMatch) ||
               isSriIntegrityDigest
             ) {
+              continue;
+            }
+
+            // Exclude client/SDK config dirty-checks like:
+            //   if (config.accessToken !== currentAccessToken) { currentAccessToken = config.accessToken; ... }
+            if (isConfigStateSyncDirtyCheck(rawStrippedLines, lineIdx, lhs, rhs, m[0])) {
               continue;
             }
 
@@ -1120,6 +1335,35 @@ export const auditor: ProdWeldRepoAuditor = {
       }
     }
 
+    // 6. Crypto key-size / curve / DSA / legacy TLS minimums across JS/TS and Python files
+    for (const file of prodFiles) {
+      const normPath = file.relPath.replace(/\\/g, '/');
+      if (SKIP_PATH_RE.test(normPath)) continue;
+      const isPy = PY_EXT_RE.test(normPath);
+      if (!CODE_EXT_RE.test(normPath) && !isPy) continue;
+      const text = file.readText();
+      if (!text) continue;
+      checksEvaluated++;
+      const cleanForCrypto = isPy ? stripPyCommentsPreserveLinesCrypto(text) : getStrippedCode(file);
+      const cryptoHit = detectWeakCryptoMinimum(cleanForCrypto);
+      if (cryptoHit) {
+        const line = findLineNumber(text, cryptoHit.index);
+        findings.push({
+          id: `weak-crypto-key-or-tls-minimum-${normPath}-${line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: 'weak-crypto-key-or-tls-minimum',
+          severity: 'P2',
+          title: `Weak cryptographic key size, curve, algorithm, or TLS minimum in ${normPath}`,
+          detail: cryptoHit.reason,
+          evidence: cryptoHit.evidence,
+          filePath: normPath,
+          line,
+          recommendation:
+            'Enforce TLS 1.3 (or minimum TLS 1.2), replace DSA with Ed25519 or ECDSA P-384+, and use RSA-3072+ (minimum 2048 for legacy JS interop).'
+        });
+      }
+    }
+
     const hasFail = findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
     const hostOut = {
       status: (hasFail ? 'FAIL' : 'PASS') as 'FAIL' | 'PASS',
@@ -1135,7 +1379,8 @@ export const auditor: ProdWeldRepoAuditor = {
           'weak-password-hashing',
           'client-token-localstorage',
           'non-constant-time-secret-compare',
-          'fail-open-missing-secret-default'
+          'fail-open-missing-secret-default',
+          'weak-crypto-key-or-tls-minimum'
         ]
       },
       { output: oauthOut, bugClasses: oauthSessionSecurityChecks.bugClasses }

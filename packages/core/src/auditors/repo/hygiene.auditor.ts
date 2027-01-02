@@ -27,6 +27,44 @@ const CANONICAL_SSR_STYLE_CALL_NAMES = new Set([
   'constructStyleTagsFromChunks'
 ]);
 
+const NON_EXECUTABLE_SCRIPT_TYPE_RE = /\btype\s*=\s*["']?\s*(?:application\/ld\+json|application\/json|importmap|speculationrules|text\/template)\s*["']?/i;
+
+function maskToSpacesPreserveLines(segment: string): string {
+  return segment.replace(/[^\r\n]/g, ' ');
+}
+
+function extractHtmlExecutableScriptAndHandlersPreserveLines(html: string): string {
+  const out = html.split('');
+  for (let i = 0; i < out.length; i++) {
+    if (out[i] !== '\r' && out[i] !== '\n') out[i] = ' ';
+  }
+  const copyRange = (start: number, end: number) => {
+    for (let i = Math.max(0, start); i < Math.min(html.length, end); i++) {
+      out[i] = html[i]!;
+    }
+  };
+  const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
+  let sm: RegExpExecArray | null;
+  while ((sm = scriptRe.exec(html)) !== null) {
+    const attrs = sm[1] ?? '';
+    if (NON_EXECUTABLE_SCRIPT_TYPE_RE.test(attrs)) continue;
+    const bodyOffset = sm[0].indexOf('>') + 1;
+    copyRange(sm.index + bodyOffset, sm.index + bodyOffset + (sm[2]?.length ?? 0));
+  }
+  const handlerRe = /\bon[a-z]+\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+  let hm: RegExpExecArray | null;
+  while ((hm = handlerRe.exec(html)) !== null) {
+    const val = hm[1] ?? hm[2] ?? '';
+    const quoteIdx = hm[0].indexOf(val);
+    if (quoteIdx >= 0) {
+      copyRange(hm.index + quoteIdx, hm.index + quoteIdx + val.length);
+    }
+  }
+  // Keep helper referenced cleanly to avoid unused warning if refactored later
+  void maskToSpacesPreserveLines;
+  return out.join('');
+}
+
 function findFirstNonCommentLine(text: string): number {
   const lines = text.split(/\r?\n/);
   let firstNonBlank = 0;
@@ -283,6 +321,118 @@ function maskCanonicalSsrStyleAttrs(code: string, filePath: string): string {
   }
   return out + code.slice(cursor);
 }
+
+/**
+ * Masks non-runtime occurrences of `dangerouslySetInnerHTML` using TypeScript AST:
+ * - Type-only declarations (`interface`/`type` PropertySignature, TypeLiteralNode)
+ * - String literal comparisons (`key === 'dangerouslySetInnerHTML'`, `case 'dangerouslySetInnerHTML':`)
+ * Never masks real JSX attributes, object literal assignments, or bare runtime identifier references.
+ */
+function maskNonRuntimeDangerouslySetInnerHtml(code: string, filePath: string): string {
+  if (!code.includes('dangerouslySetInnerHTML')) return code;
+  const parsed = parseSourceFile(filePath, code);
+  if (!parsed) return code;
+  const { ts, sourceFile } = parsed;
+  const maskRanges: Array<{ start: number; end: number }> = [];
+
+  const isStringLiteralToken = (n: any): boolean =>
+    Boolean(
+      n &&
+        (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) &&
+        n.text === 'dangerouslySetInnerHTML'
+    );
+
+  const visit = (node: any): void => {
+    // 1. Type-only property signatures (e.g., JSX intrinsic element type definitions)
+    if (ts.isPropertySignature(node) && node.name) {
+      const pname =
+        ts.isIdentifier(node.name) || ts.isStringLiteral(node.name) ? node.name.text : '';
+      if (pname === 'dangerouslySetInnerHTML') {
+        maskRanges.push({ start: node.getStart(sourceFile), end: node.getEnd() });
+        return;
+      }
+    }
+    // 2. String literal equality / switch-case checks inside JSX renderers/runtimes.
+    //    Mask ONLY the literal operand so a real runtime sink on the opposite operand is preserved.
+    if (ts.isBinaryExpression(node)) {
+      const op = node.operatorToken?.kind;
+      const isComparison =
+        op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+        op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+        op === ts.SyntaxKind.EqualsEqualsToken ||
+        op === ts.SyntaxKind.ExclamationEqualsToken;
+      if (isComparison) {
+        if (isStringLiteralToken(node.left)) {
+          maskRanges.push({ start: node.left.getStart(sourceFile), end: node.left.getEnd() });
+        }
+        if (isStringLiteralToken(node.right)) {
+          maskRanges.push({ start: node.right.getStart(sourceFile), end: node.right.getEnd() });
+        }
+      }
+    }
+    if (ts.isCaseClause(node) && isStringLiteralToken(node.expression)) {
+      maskRanges.push({
+        start: node.expression.getStart(sourceFile),
+        end: node.expression.getEnd()
+      });
+    }
+    // 3. Property-key lookup string literal in prop-filter helpers (e.g. `set.has('dangerouslySetInnerHTML')` / `list.includes('dangerouslySetInnerHTML')`).
+    //    Note: `new Set(['dangerouslySetInnerHTML'])` literals are intentionally left unmasked (conservative flagging).
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      (node.expression.name.text === 'has' || node.expression.name.text === 'includes') &&
+      node.arguments.length === 1 &&
+      isStringLiteralToken(node.arguments[0])
+    ) {
+      maskRanges.push({
+        start: node.arguments[0].getStart(sourceFile),
+        end: node.arguments[0].getEnd()
+      });
+    }
+    // 4. `delete props['dangerouslySetInnerHTML']` / `delete props.dangerouslySetInnerHTML`.
+    //    Mask ONLY the property name or string literal argument so the receiver expression stays inspected.
+    if (ts.isDeleteExpression(node) && node.expression) {
+      const target = node.expression;
+      if (
+        ts.isPropertyAccessExpression(target) &&
+        target.name.text === 'dangerouslySetInnerHTML'
+      ) {
+        maskRanges.push({ start: target.name.getStart(sourceFile), end: target.name.getEnd() });
+      } else if (
+        ts.isElementAccessExpression(target) &&
+        isStringLiteralToken(target.argumentExpression)
+      ) {
+        maskRanges.push({
+          start: target.argumentExpression.getStart(sourceFile),
+          end: target.argumentExpression.getEnd()
+        });
+      }
+    }
+    // 5. `'dangerouslySetInnerHTML' in props`
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken?.kind === ts.SyntaxKind.InKeyword &&
+      isStringLiteralToken(node.left)
+    ) {
+      maskRanges.push({ start: node.left.getStart(sourceFile), end: node.left.getEnd() });
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sourceFile);
+  if (maskRanges.length === 0) return code;
+
+  maskRanges.sort((a, b) => a.start - b.start);
+  let out = '';
+  let cursor = 0;
+  for (const r of maskRanges) {
+    if (r.start < cursor) continue;
+    out += code.slice(cursor, r.start) + code.slice(r.start, r.end).replace(/[^\r\n]/g, ' ');
+    cursor = r.end;
+  }
+  return out + code.slice(cursor);
+}
 const SKIP_HYGIENE_FILE_RE =
   /\.(?:md|test\.[a-z]+|spec\.[a-z]+|stor(?:y|ies)\.[a-z]+|auditor\.[a-z]+|min\.js|bundle\.js)$/i;
 const BLANK_LINK_RE = /<a\b[^>]*target=["']_blank["'][^>]*>/gi;
@@ -370,14 +520,19 @@ export const auditor: ProdWeldRepoAuditor = {
         hasDangerously || text.includes('eval') || text.includes('Function');
       let xssMatch: RegExpExecArray | null = null;
       if (hasPotentialXssSink) {
-        const stripped = isHtml ? stripHtmlCommentsPreserveLines(text) : getStrippedCode(file);
-        let textWithoutSafeInline = hasDangerously
+        const stripped = isHtml
+          ? extractHtmlExecutableScriptAndHandlersPreserveLines(stripHtmlCommentsPreserveLines(text))
+          : getStrippedCode(file);
+        let textWithoutSafeInline = hasDangerously && !isHtml
           ? stripped
               .replace(CANONICAL_JSON_LD_JSX_RE, (m) => m.replace(/[^\r\n]/g, ' '))
               .replace(CANONICAL_SHADCN_CHART_STYLE_RE, (m) => m.replace(/[^\r\n]/g, ' '))
           : stripped;
         if (hasDangerously && NEXT_DOCUMENT_FILE_RE.test(file.relPath.replace(/\\/g, '/'))) {
           textWithoutSafeInline = maskCanonicalSsrStyleAttrs(textWithoutSafeInline, file.relPath);
+        }
+        if (hasDangerously && !isHtml) {
+          textWithoutSafeInline = maskNonRuntimeDangerouslySetInnerHtml(textWithoutSafeInline, file.relPath);
         }
         xssMatch = XSS_SINK_RE.exec(textWithoutSafeInline);
       }

@@ -124,8 +124,83 @@ function isEmptyCollectionExpression(ts: any, expr: any): boolean {
   return false;
 }
 
-function catchBlockWipesOutBatch(ts: any, catchBlock: any): boolean {
-  if (!catchBlock || !Array.isArray(catchBlock.statements)) return false;
+// Sinks that hand the failure to the caller/user (UI error state, HTTP error response, promise
+// rejection, error-middleware, error events). These make the catch an intentional fail-fast.
+const USER_VISIBLE_SINK_RE =
+  /(?:^|\.)(?:setError|setErrors|setFailure|setErrorMessage|setStatus|showError|showToast|toast|notify|onError|handleError|reject|fail|next|emit)$/;
+// Sinks that only record the failure for operators (console, logger, telemetry). The batch is
+// still wiped out for the user, but it is no longer *silent*.
+const LOG_ONLY_SINK_RE =
+  /^(?:console\.(?:error|warn|log|info)|(?:[\w$]+\.)*(?:logger|log|logging|Sentry|sentry|telemetry|reporter|errorReporter)\.[\w$]+|(?:[\w$]+\.)*(?:captureException|captureError|reportError|logError))$/;
+
+type CatchSurfacing = 'user' | 'log' | 'none';
+
+function isHttpErrorStatusCall(ts: any, node: any, callee: string): boolean {
+  if (!/^(?:res|response|reply|ctx)\.(?:status|code|sendStatus)$/.test(callee)) return false;
+  const arg = node.arguments[0];
+  if (!arg) return false;
+  // `res.status(200)` / `res.status(204)` is not surfacing an error; non-literal codes get the benefit of the doubt.
+  if (ts.isNumericLiteral(arg)) return Number(arg.text) >= 400;
+  return true;
+}
+
+function classifyCatchSurfacing(ts: any, catchClause: any): CatchSurfacing {
+  if (!catchClause || !ts.isCatchClause?.(catchClause)) return 'none';
+  const block = catchClause.block;
+  const binding =
+    catchClause.variableDeclaration && ts.isIdentifier(catchClause.variableDeclaration.name)
+      ? catchClause.variableDeclaration.name.text
+      : null;
+  let result: CatchSurfacing = 'none';
+  walkAst(ts, block, (node) => {
+    if (result === 'user') return 'stop';
+    if (node !== block && isNestedFunctionNode(ts, node)) return false;
+    if (!ts.isCallExpression(node)) return;
+    const expr = node.expression;
+    const callee = ts.isIdentifier(expr)
+      ? expr.text
+      : ts.isPropertyAccessExpression(expr)
+        ? expr.getText().replace(/\s+/g, '')
+        : '';
+    if (!callee) return;
+    const argsMentionBinding =
+      !!binding && node.arguments.some((a: any) => new RegExp(`\\b${binding}\\b`).test(a.getText()));
+    if (isHttpErrorStatusCall(ts, node, callee)) {
+      result = 'user';
+      return 'stop';
+    }
+    if (USER_VISIBLE_SINK_RE.test(callee)) {
+      // Explicit error setters/rejecters count even without the binding; generic ones need it.
+      const explicit = /(?:^|\.)(?:setError|setErrors|setFailure|setErrorMessage|showError|reject|fail)$/.test(callee);
+      if (explicit || argsMentionBinding) {
+        result = 'user';
+        return 'stop';
+      }
+      return;
+    }
+    if (LOG_ONLY_SINK_RE.test(callee)) {
+      const explicitLog =
+        /^console\.error$/.test(callee) ||
+        /\.(?:error|fatal)$/.test(callee) ||
+        /(?:^|\.)(?:captureException|captureError|reportError|logError)$/.test(callee);
+      if (explicitLog || argsMentionBinding) result = 'log';
+    }
+  });
+  return result;
+}
+
+type WipeoutVerdict = 'none' | 'logged' | 'silent';
+
+function catchBlockWipesOutBatch(ts: any, catchBlock: any): WipeoutVerdict {
+  if (!catchBlock || !Array.isArray(catchBlock.statements)) return 'none';
+
+  // Intentional fail-fast: the catch hands the batch failure to the caller/user (UI error state,
+  // HTTP error response, reject/next/error event). That is a deliberate all-or-nothing design.
+  // Log/telemetry-only catches still blank the batch for the user, so they stay reportable but as
+  // a non-blocking advisory instead of a launch-blocking P1.
+  const surfacing = classifyCatchSurfacing(ts, catchBlock.parent);
+  if (surfacing === 'user') return 'none';
+  const wipeVerdict: WipeoutVerdict = surfacing === 'log' ? 'logged' : 'silent';
 
   // Rethrowing is NOT a silent wipeout
   let rethrows = false;
@@ -169,11 +244,11 @@ function catchBlockWipesOutBatch(ts: any, catchBlock: any): boolean {
     }
   });
 
-  if (rethrows) return false;
-  if (catchBlock.statements.length === 0) return true;
-  if (returnsEmpty) return true;
-  if (returnsNonEmpty) return false;
-  return assignsEmpty;
+  if (rethrows) return 'none';
+  if (catchBlock.statements.length === 0) return 'silent';
+  if (returnsEmpty) return wipeVerdict;
+  if (returnsNonEmpty) return 'none';
+  return assignsEmpty ? wipeVerdict : 'none';
 }
 
 export const batchPromiseResilienceChecks: ProdWeldRepoAuditor = {
@@ -222,7 +297,8 @@ export const batchPromiseResilienceChecks: ProdWeldRepoAuditor = {
 
       walkAst(ts, sourceFile, (node) => {
         if (!ts.isTryStatement(node) || !node.catchClause || reportedTryNodes.has(node)) return;
-        if (!catchBlockWipesOutBatch(ts, node.catchClause.block)) return;
+        const verdict = catchBlockWipesOutBatch(ts, node.catchClause.block);
+        if (verdict === 'none') return;
 
         // Collect single-hop local `const tasks = items.map(...)` bindings in scope
         const scopeContainer = node.parent && ts.isBlock(node.parent) ? node.parent : node.tryBlock;
@@ -254,20 +330,24 @@ export const batchPromiseResilienceChecks: ProdWeldRepoAuditor = {
         if (!badCall) return;
         reportedTryNodes.add(node);
         const line = lineOf(badCall);
+        const logged = verdict === 'logged';
         findings.push({
           id: `${BUG_PROMISE_ALL_BATCH_WIPEOUT}-${norm}-${line}`,
           auditorId: AUDITOR_ID,
           bugClass: BUG_PROMISE_ALL_BATCH_WIPEOUT,
-          severity: 'P1',
-          title: `One-bad-apple Promise.all() batch wipeout in ${norm}`,
-          detail:
-            'Wrapping Promise.all(items.map(...)) inside an outer try/catch that returns an empty fallback without per-item error isolation means a single rejected item (such as one 404 or timeout) silently discards results for every healthy item in the batch.',
+          severity: logged ? 'P2' : 'P1',
+          title: logged
+            ? `Logged Promise.all() batch fallback discards healthy items in ${norm}`
+            : `One-bad-apple Promise.all() batch wipeout in ${norm}`,
+          detail: logged
+            ? 'The catch around Promise.all(items.map(...)) records the failure (console/logger/telemetry) but still returns an empty fallback, so one rejected item hides every healthy result from the caller. Advisory: confirm all-or-nothing is intended, or isolate errors per item.'
+            : 'Wrapping Promise.all(items.map(...)) inside an outer try/catch that returns an empty fallback without per-item error isolation means a single rejected item (such as one 404 or timeout) silently discards results for every healthy item in the batch.',
           evidence: badCall.getText(sourceFile).replace(/\s+/g, ' ').slice(0, 140),
           filePath: norm,
           line,
           proofTier: 'AST_VERIFIED',
           proofBasis:
-            'AST confirmed Promise.all(collection.map(...)) lacks per-item try/catch or .catch() and its enclosing try/catch silently returns/assigns an empty fallback without rethrowing.',
+            'AST confirmed Promise.all(collection.map(...)) lacks per-item try/catch or .catch() and its enclosing try/catch returns/assigns an empty fallback without rethrowing or surfacing the error to the caller.',
           recommendation:
             'Use Promise.allSettled(items.map(...)) or isolate errors per item inside .map() so one bad item is recorded individually without blinding the rest of the batch.'
         });

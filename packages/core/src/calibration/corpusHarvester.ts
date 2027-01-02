@@ -19,6 +19,15 @@ import {
   type ProbabilisticPrediction
 } from './benchmarkMetrics.js';
 import { harvestGhsaAdvisories } from './ghsaHarvester.js';
+import {
+  MAX_GITHUB_DISCOVERY_PER_RUN,
+  discoverBalancedGitHubCandidates,
+  loadHeldOutBlindSlugs,
+  loadQuarantinedSlugsFromEvoLab,
+  mergeDiscoveryRosterCandidates,
+  type DiscoveryRosterCandidate,
+  type GitHubSearchFetcher
+} from './githubDiscoveryFeeder.js';
 
 export interface CorpusRepoTarget {
   id: string;
@@ -57,11 +66,21 @@ export interface CorpusHarvestOptions {
   exchangeDir?: string;
   maxRepos?: number;
   maxUrls?: number;
+  /** Non-negative rotation offset into archetype-ordered watchlists (wraps modulo list length). */
+  offset?: number;
   tier?: AuditTier;
   online?: boolean;
   /** When online is false, allow scanning already-cloned cached repos inside cacheDir without cloning. */
   useCachedReposWhenOffline?: boolean;
   ingest?: boolean;
+  /** Enable/disable capped GitHub discovery feeder (defaults to true when online=true). */
+  githubDiscovery?: boolean;
+  /** Cap for GitHub discovery feeder per run (hard-capped at 12). */
+  githubDiscoveryMaxRepos?: number;
+  /** Optional Evolution Lab directory for reading QUARANTINED_REPOS.json exclusions. */
+  evoLabDir?: string;
+  /** Injectable GitHub Search fetcher for deterministic offline testing. */
+  githubSearchFetcher?: GitHubSearchFetcher;
   passiveFetcher?: (url: string) => Promise<{ status: number; headers: Record<string, string>; body: string } | null>;
 }
 
@@ -237,6 +256,8 @@ export async function runCorpusHarvest(options: CorpusHarvestOptions = {}): Prom
   const outDir = options.outDir ?? path.join(root, 'calibration');
   const maxRepos = Math.max(0, options.maxRepos ?? 6);
   const maxUrls = Math.max(0, options.maxUrls ?? 10);
+  const rawOffset = Number(options.offset ?? 0);
+  const sliceOffset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
   const auditTier: AuditTier = options.tier ?? 'fast';
   const fetcher = options.passiveFetcher ?? passiveFetch;
 
@@ -264,19 +285,25 @@ export async function runCorpusHarvest(options: CorpusHarvestOptions = {}): Prom
   let persistedReportsCount = 0;
   const reportsOutDir = path.join(outDir, 'reports');
 
-  // Pick diverse archetypes first (1 per archetype until maxRepos reached)
+  // Order diverse archetypes first (1 per archetype), then remaining targets; rotate by sliceOffset
   const seenArch = new Set<string>();
-  const pickedRepos: CorpusRepoTarget[] = [];
+  const orderedRepos: CorpusRepoTarget[] = [];
   for (const t of ossTargets) {
-    if (pickedRepos.length >= maxRepos) break;
     if (!seenArch.has(t.archetype)) {
       seenArch.add(t.archetype);
-      pickedRepos.push(t);
+      orderedRepos.push(t);
     }
   }
   for (const t of ossTargets) {
-    if (pickedRepos.length >= maxRepos) break;
-    if (!pickedRepos.includes(t)) pickedRepos.push(t);
+    if (!orderedRepos.includes(t)) orderedRepos.push(t);
+  }
+  const pickedRepos: CorpusRepoTarget[] = [];
+  if (orderedRepos.length > 0 && maxRepos > 0) {
+    const startIdx = sliceOffset % orderedRepos.length;
+    const count = Math.min(maxRepos, orderedRepos.length);
+    for (let i = 0; i < count; i += 1) {
+      pickedRepos.push(orderedRepos[(startIdx + i) % orderedRepos.length]!);
+    }
   }
 
   const shouldScanRepos = (Boolean(options.online) || Boolean(options.useCachedReposWhenOffline)) && pickedRepos.length > 0;
@@ -351,7 +378,14 @@ export async function runCorpusHarvest(options: CorpusHarvestOptions = {}): Prom
   // Strictly passive, polite, read-only URL checks (1 req/sec per host, zero fuzzing)
   const urlResults: PassiveUrlCheckResult[] = [];
   if (options.online && maxUrls > 0) {
-    const pickedUrls = webTargets.slice(0, maxUrls);
+    const pickedUrls: CorpusWebTarget[] = [];
+    if (webTargets.length > 0) {
+      const startUrlIdx = sliceOffset % webTargets.length;
+      const urlCount = Math.min(maxUrls, webTargets.length);
+      for (let i = 0; i < urlCount; i += 1) {
+        pickedUrls.push(webTargets[(startUrlIdx + i) % webTargets.length]!);
+      }
+    }
     for (const target of pickedUrls) {
       const origin = new URL(target.url).origin;
       const home = await fetcher(target.url);
@@ -465,6 +499,90 @@ export async function runCorpusHarvest(options: CorpusHarvestOptions = {}): Prom
     renderCorpusReportMarkdown(summary, urlResults),
     'utf8'
   );
+
+  // Wire SPDX-allowlisted, non-blind discovery candidates into outDir/discovery-roster-candidates.json
+  // for downstream Evo Lab roster intake (skip default tracked calibration/ dir to avoid git noise).
+  const defaultTrackedCalDir = path.resolve(root, 'calibration');
+  if (options.outDir && path.resolve(outDir) !== defaultTrackedCalDir) {
+    const blindSlugs = loadHeldOutBlindSlugs(root);
+    const quarantinedSlugs = loadQuarantinedSlugsFromEvoLab(options.evoLabDir);
+    const failedSet = new Set(ossFailedSlugs.map((s) => s.trim().toLowerCase()));
+    const allowedUpper = new Set([...ALLOWED_CORPUS_V2_SPDX].map((l) => l.toUpperCase()));
+    const rosterCandidates: DiscoveryRosterCandidate[] = ossTargets
+      .filter((t) => {
+        if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(t.repoSlug)) return false;
+        const lowerSlug = t.repoSlug.trim().toLowerCase();
+        if (blindSlugs.has(lowerSlug) || quarantinedSlugs.has(lowerSlug) || failedSet.has(lowerSlug)) return false;
+        const lic = String(t.license ?? '').trim().toUpperCase();
+        return allowedUpper.has(lic);
+      })
+      .map((t) => ({
+        repoSlug: t.repoSlug,
+        category: t.archetype,
+        spdxLicense: String(t.license ?? ''),
+        source: 'corpus-harvest'
+      }));
+
+    // Additive merge with any prior discovery-roster-candidates.json entries
+    const candidatesPath = path.join(outDir, 'discovery-roster-candidates.json');
+    let existingTargets: DiscoveryRosterCandidate[] = [];
+    if (fs.existsSync(candidatesPath)) {
+      try {
+        const parsedExisting = JSON.parse(fs.readFileSync(candidatesPath, 'utf8')) as {
+          targets?: DiscoveryRosterCandidate[];
+        };
+        if (Array.isArray(parsedExisting.targets)) {
+          existingTargets = parsedExisting.targets;
+        }
+      } catch {
+        // ignore unreadable prior candidates file
+      }
+    }
+
+    // Capped GitHub discovery feeder (max 12 repos/run, balanced across supported-lane stacks)
+    const runGitHubDiscovery =
+      options.githubDiscovery !== false && (Boolean(options.online) || Boolean(options.githubDiscovery));
+    let githubDiscovered: DiscoveryRosterCandidate[] = [];
+    if (runGitHubDiscovery) {
+      const ghRes = await discoverBalancedGitHubCandidates({
+        prodweldDir: root,
+        evoLabDir: options.evoLabDir,
+        maxRepos: Math.min(MAX_GITHUB_DISCOVERY_PER_RUN, options.githubDiscoveryMaxRepos ?? MAX_GITHUB_DISCOVERY_PER_RUN),
+        blindSlugs,
+        quarantinedSlugs,
+        ...(options.githubSearchFetcher ? { fetcher: options.githubSearchFetcher } : {})
+      });
+      githubDiscovered = ghRes.candidates;
+      for (const w of ghRes.warnings) {
+        sanitizedWarnings.push(sanitizeTextForWeldShield(w));
+      }
+    }
+
+    const mergedTargets = mergeDiscoveryRosterCandidates(
+      existingTargets,
+      [...rosterCandidates, ...githubDiscovered],
+      {
+        blindSlugs,
+        quarantinedSlugs,
+        allowedSpdx: ALLOWED_CORPUS_V2_SPDX
+      }
+    );
+
+    fs.writeFileSync(
+      candidatesPath,
+      `${JSON.stringify(
+        {
+          schemaVersion: 'prodweld-discovery-roster/v1',
+          generatedAt: summary.generatedAt,
+          githubDiscoveryAdded: githubDiscovered.length,
+          targets: mergedTargets
+        },
+        null,
+        2
+      )}\n`,
+      'utf8'
+    );
+  }
 
   return summary;
 }

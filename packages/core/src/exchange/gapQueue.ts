@@ -4,13 +4,22 @@ import { discoverAuditors } from '../registry/auditorLoader.js';
 import type { ProdWeldAuditor } from '../types.js';
 import { buildRuleCatalog, findCatalogMatch, normalizeRuleToken } from './catalog.js';
 import {
+  assertAdditiveQueueIntegrity,
+  detectDeepOpSecOrPrivacyLeak,
+  scrubOpSecAndPrivacyText,
+  validateIncomingGapEvidence,
+  type LeakDetection
+} from './ingestGuard.js';
+import {
   buildStackGapProposals,
   type StackRadarReport
 } from './stackRadar.js';
 import {
   AUDIT_EXCHANGE_SCHEMA_VERSION,
+  inferGapProvenanceTier,
   validateRuleGapProposal,
   type ExchangeGapStatus,
+  type ExchangeProvenanceTier,
   type ExchangeRuleCatalogEntry,
   type ExchangeSchemaVersion,
   type ExchangeSeverity,
@@ -37,7 +46,13 @@ export interface RuleAliasesLedger {
   mappings: RuleAliasMapping[];
 }
 
-export type GapSkipReason = 'malformed' | 'non-generalizable' | 'privacy-leak';
+export type GapSkipReason =
+  | 'malformed'
+  | 'non-generalizable'
+  | 'privacy-leak'
+  | 'opsec-leak'
+  | 'low-signal-stub'
+  | 'unverified-claim';
 
 export interface SkippedGapEntry {
   index: number;
@@ -126,118 +141,13 @@ const SEVERITY_RANK: Record<ExchangeSeverity, number> = {
 
 const CLOSED_STATUSES = new Set<ExchangeGapStatus>(['implemented', 'wont-fix']);
 
-const PROPOSAL_STRING_FIELDS = [
-  'gapId',
-  'sourceTool',
-  'ruleFamily',
-  'title',
-  'genericPattern',
-  'whyMissed',
-  'sanitizedExample',
-  'suggestedRuleId',
-  'triageRationale'
-] as const;
-
-interface PrivacyRule {
-  label: string;
-  regex: RegExp;
-}
-
-// Sensitive token prefixes and PEM markers are assembled dynamically so repository secret scans do not self-flag.
-const PRIVACY_RULES: readonly PrivacyRule[] = [
-  {
-    label: 'absolute Windows drive path',
-    regex: /[A-Za-z]:\\[^\s"'`]+/
-  },
-  {
-    label: 'absolute Windows drive path',
-    regex: /(?<![A-Za-z0-9_])[A-Za-z]:\/(?!\/)[^\s"'`]+/
-  },
-  {
-    label: 'absolute POSIX user home path',
-    regex: /(?<![A-Za-z0-9_])\/(?:Users|home)\/[^\s"'`]+/
-  },
-  {
-    label: 'spaced user home path',
-    regex:
-      /[A-Za-z]:[\\/][Uu]sers[\\/][^\\/\s"'`]+[ \t]+[^\\/"'`]+[\\/][^\s"'`]+|(?<![A-Za-z0-9_])\/(?:Users|home)\/[^/\s"'`]+[ \t]+[^/"'`]+\/[^\s"'`]+/i
-  },
-  {
-    label: 'absolute POSIX system path',
-    regex: /(?<![A-Za-z0-9_])\/(?:etc|var|opt|root|srv|proc|mnt)\/[^\s"'`]+/
-  },
-  {
-    label: 'residual backslash path segment',
-    regex: /repo:\/\/[^\s"'`]*\\[^\s"'`]+/i
-  },
-  {
-    label: 'UNC network path',
-    regex: /\\\\[A-Za-z0-9._-]+\\[^\s"'`]+/
-  },
-  {
-    label: 'UNC network path',
-    regex: /(?<![A-Za-z0-9_:/])\/\/[A-Za-z0-9._-]+\/[^\s"'`]+/
-  },
-  {
-    label: 'provider secret token',
-    regex: new RegExp(
-      '\\b(?:' +
-        'sk' +
-        '_live_|' +
-        'rk' +
-        '_live_|' +
-        'whsec' +
-        '_|' +
-        'sk' +
-        '-ant-|' +
-        'sk' +
-        '-proj-|' +
-        'ghp' +
-        '_|' +
-        'github' +
-        '_pat_|' +
-        'xox' +
-        '[baprs]-)[A-Za-z0-9._-]{8,}'
-    )
-  },
-  {
-    label: 'Google/cloud API key',
-    regex: new RegExp('\\b' + 'AI' + 'za[0-9A-Za-z_-]{35}\\b')
-  },
-  {
-    label: 'AWS access key ID',
-    regex: new RegExp('\\b' + 'AK' + 'IA[0-9A-Z]{16}\\b')
-  },
-  {
-    label: 'JWT token',
-    regex: new RegExp(
-      '\\b' + 'ey' + 'J[0-9A-Za-z_-]{10,}\\.' + 'ey' + 'J[0-9A-Za-z_-]{10,}\\.[0-9A-Za-z_-]{10,}\\b'
-    )
-  },
-  {
-    label: 'PEM private key header',
-    regex: new RegExp('-----BEGIN\\s+(?:[A-Z0-9 ]+\\s+)?' + 'PRIVATE' + '\\s+' + 'KEY-----')
-  },
-  {
-    label: 'embedded URL credentials',
-    regex: /[a-z][a-z0-9+.-]*:\/\/[^:\s"'`/@]+:[^@\s"'`]+@[^\s"'`]+/i
-  },
-  {
-    label: 'partially redacted URL credentials',
-    regex: /:\/\/[^/\s"'`]+:\[REDACTED_EMAIL\]/i
-  },
-  {
-    label: 'Bearer authorization token',
-    regex: /\bBearer\s+[A-Za-z0-9._\-/+=]{16,}/i
-  },
-  {
-    label: 'hardcoded secret assignment',
-    regex: new RegExp(
-      '\\b(?:api[_-]?key|secret|password|auth[_-]?token|access[_-]?token|private[_-]?key)\\s*[:=]\\s*["\'][A-Za-z0-9._\\-/+=]{12,}["\']',
-      'i'
-    )
-  }
-];
+const PROVENANCE_TIER_TRUST_RANK: Record<ExchangeProvenanceTier, number> = {
+  'local-llm-unverified': 0,
+  'local-llm-patch-verified': 1,
+  'frontier-verified': 2,
+  'deterministic-advisory': 3,
+  'executable-repro': 4
+};
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -261,17 +171,38 @@ function getLedgerPaths(exchangeDir: string): {
   };
 }
 
-function detectPrivacyLeak(proposal: RuleGapProposal): string | undefined {
-  for (const field of PROPOSAL_STRING_FIELDS) {
-    const value = proposal[field];
-    if (typeof value !== 'string' || value.length === 0) continue;
-    for (const rule of PRIVACY_RULES) {
-      if (rule.regex.test(value)) {
-        return `${rule.label} in "${field}"`;
-      }
-    }
-  }
-  return undefined;
+function detectProposalLeak(rawProposal: unknown): LeakDetection | undefined {
+  return detectDeepOpSecOrPrivacyLeak(rawProposal) ?? undefined;
+}
+
+function pickRuleGapProposalFields(proposal: RuleGapProposal): RuleGapProposal {
+  return {
+    schemaVersion: proposal.schemaVersion,
+    gapId: proposal.gapId,
+    sourceTool: proposal.sourceTool,
+    discoveredAt: proposal.discoveredAt,
+    ruleFamily: proposal.ruleFamily,
+    severity: proposal.severity,
+    title: proposal.title,
+    genericPattern: proposal.genericPattern,
+    whyMissed: proposal.whyMissed,
+    sanitizedExample: proposal.sanitizedExample,
+    suggestedRuleId: proposal.suggestedRuleId,
+    status: proposal.status,
+    seenCount: Math.max(1, proposal.seenCount),
+    ...(proposal.generalizable !== undefined ? { generalizable: proposal.generalizable } : {}),
+    ...(proposal.triageRationale !== undefined ? { triageRationale: proposal.triageRationale } : {}),
+    ...(proposal.implementedByAuditorId !== undefined
+      ? { implementedByAuditorId: proposal.implementedByAuditorId }
+      : {}),
+    ...(proposal.implementedBugClass !== undefined
+      ? { implementedBugClass: proposal.implementedBugClass }
+      : {}),
+    ...(proposal.provenanceTier !== undefined ? { provenanceTier: proposal.provenanceTier } : {}),
+    ...(proposal.distinctRepos !== undefined ? { distinctRepos: proposal.distinctRepos } : {}),
+    ...(proposal.evidenceQuote !== undefined ? { evidenceQuote: proposal.evidenceQuote } : {}),
+    ...(proposal.reproCommand !== undefined ? { reproCommand: proposal.reproCommand } : {})
+  };
 }
 
 export function sortGapsForQueue(gaps: readonly RuleGapProposal[]): RuleGapProposal[] {
@@ -511,15 +442,45 @@ function writeUtf8NoBom(filePath: string, content: string): void {
   }
 }
 
+const BROAD_RULE_FAMILY_DENYLIST = new Set([
+  'api-framework-security',
+  'vibe-code-structural',
+  'auth-and-session',
+  'auth-and-cors',
+  'cache-control-header',
+  'injection-and-upload',
+  'file-parsing-prototype',
+  'media-and-pdf',
+  'a11y',
+  'accessibility',
+  'runtime-errors',
+  'console-warnings',
+  'security',
+  'web-security',
+  'static-analysis',
+  'performance',
+  'general',
+  'unknown',
+  'other',
+  'misc'
+]);
+
+const GENERIC_RUNTIME_CATALOG_IDS = new Set(['uncaught-exception', 'console-warnings']);
+
 function collectNonSelfAliases(
   proposal: RuleGapProposal,
   matchedRule: ExchangeRuleCatalogEntry
 ): string[] {
+  // Filter out coarse/broad category ruleFamily strings and block unrelated tokens
+  // from ever being aliased onto generic runtime catch-alls (uncaught-exception / console-warnings).
   const candidates = [proposal.suggestedRuleId.trim(), proposal.ruleFamily.trim()];
   const out: string[] = [];
   const seenNorm = new Set<string>();
   const selfRuleIdNorm = normalizeRuleToken(matchedRule.ruleId);
   const selfRuleFamilyNorm = normalizeRuleToken(matchedRule.ruleFamily);
+  const isGenericRuntimeRule =
+    GENERIC_RUNTIME_CATALOG_IDS.has(selfRuleIdNorm) ||
+    GENERIC_RUNTIME_CATALOG_IDS.has(selfRuleFamilyNorm);
 
   for (const rawCandidate of candidates) {
     if (!rawCandidate) continue;
@@ -528,6 +489,15 @@ function collectNonSelfAliases(
     }
     const candNorm = normalizeRuleToken(rawCandidate);
     if (!candNorm || candNorm === selfRuleIdNorm || candNorm === selfRuleFamilyNorm) {
+      continue;
+    }
+    if (BROAD_RULE_FAMILY_DENYLIST.has(candNorm)) {
+      continue;
+    }
+    if (
+      isGenericRuntimeRule &&
+      !/(?:uncaught|exception|console|runtime-error|unhandled-rejection|crash)/.test(candNorm)
+    ) {
       continue;
     }
     if (seenNorm.has(candNorm)) {
@@ -589,7 +559,9 @@ export async function ingestGapProposals(
     if (!validation.ok || !validation.value) {
       const maybeGapId =
         isPlainObject(raw) && typeof raw.gapId === 'string' ? raw.gapId.trim() : undefined;
-      const warning = `[ProdWeld GapFilter WARN] Skipped malformed gap entry at index ${index}: ${validation.errors.join('; ')}`;
+      const warning = scrubOpSecAndPrivacyText(
+        `[ProdWeld GapFilter WARN] Skipped malformed gap entry at index ${index}: ${validation.errors.join('; ')}`
+      );
       warnings.push(warning);
       skipped.push({
         index,
@@ -603,7 +575,9 @@ export async function ingestGapProposals(
     const proposal = validation.value;
 
     if (proposal.generalizable === false) {
-      const warning = `[ProdWeld GapFilter WARN] Skipped non-generalizable gap "${proposal.gapId}" (generalizable=false).`;
+      const warning = scrubOpSecAndPrivacyText(
+        `[ProdWeld GapFilter WARN] Skipped non-generalizable gap "${proposal.gapId}" (generalizable=false).`
+      );
       warnings.push(warning);
       skipped.push({
         index,
@@ -614,14 +588,34 @@ export async function ingestGapProposals(
       continue;
     }
 
-    const leakReason = detectPrivacyLeak(proposal);
-    if (leakReason) {
-      const warning = `[ProdWeld GapFilter WARN] Skipped gap "${proposal.gapId}" due to privacy leak (${leakReason}).`;
+    const leak = detectProposalLeak(raw);
+    if (leak) {
+      const skipReason: GapSkipReason = leak.category === 'opsec' ? 'opsec-leak' : 'privacy-leak';
+      const warning = scrubOpSecAndPrivacyText(
+        `[ProdWeld GapFilter WARN] Skipped gap "${proposal.gapId}" due to ${skipReason} (${leak.label} in "${leak.field}").`
+      );
       warnings.push(warning);
       skipped.push({
         index,
         gapId: proposal.gapId,
-        reason: 'privacy-leak',
+        reason: skipReason,
+        warning
+      });
+      continue;
+    }
+
+    const evidenceCheck = validateIncomingGapEvidence(proposal);
+    if (!evidenceCheck.ok) {
+      const skipReason: GapSkipReason =
+        evidenceCheck.reason === 'unverified-claim' ? 'unverified-claim' : 'low-signal-stub';
+      const warning = scrubOpSecAndPrivacyText(
+        `[ProdWeld GapFilter WARN] Skipped gap "${proposal.gapId}" due to ${skipReason}: ${evidenceCheck.detail}`
+      );
+      warnings.push(warning);
+      skipped.push({
+        index,
+        gapId: proposal.gapId,
+        reason: skipReason,
         warning
       });
       continue;
@@ -671,14 +665,30 @@ export async function ingestGapProposals(
       continue;
     }
 
+    const BROAD_DOMAIN_RULE_FAMILIES = new Set([
+      'web-api-security-pattern',
+      'api-framework-security',
+      'vibe-code-structural',
+      'injection-and-upload',
+      'auth-and-session',
+      'auth-idor',
+      'billing-and-webhooks',
+      'a11y',
+      'media-and-pdf',
+      'file-parsing-prototype',
+      'runtime-errors',
+      'security',
+      'reliability',
+      'edge-cache-and-resilience'
+    ]);
     const proposalFamilyLower = proposal.ruleFamily.trim().toLowerCase();
     const proposalSuggestedNorm = normalizeRuleToken(proposal.suggestedRuleId);
     const isExternalFeedProposal = /^prodweld-rule-feed-/i.test(proposal.sourceTool.trim());
-    const isGenericFeedFamily = proposalFamilyLower === 'web-api-security-pattern';
+    const isBroadDomainFamily = BROAD_DOMAIN_RULE_FAMILIES.has(proposalFamilyLower);
     const existingIdx = gaps.findIndex((g) => {
       if (g.gapId === proposal.gapId) return true;
       const existingIsExternalFeed = /^prodweld-rule-feed-/i.test(g.sourceTool.trim());
-      if (isExternalFeedProposal || existingIsExternalFeed || isGenericFeedFamily) {
+      if (isExternalFeedProposal || existingIsExternalFeed || isBroadDomainFamily) {
         return (
           proposalSuggestedNorm.length > 0 &&
           normalizeRuleToken(g.suggestedRuleId) === proposalSuggestedNorm
@@ -686,6 +696,12 @@ export async function ingestGapProposals(
       }
       return g.ruleFamily.trim().toLowerCase() === proposalFamilyLower;
     });
+
+    const incomingProvenance = inferGapProvenanceTier(proposal);
+    const incomingDistinctRepos =
+      typeof proposal.distinctRepos === 'number' && Number.isInteger(proposal.distinctRepos)
+        ? proposal.distinctRepos
+        : 1;
 
     if (existingIdx !== -1) {
       const existing = gaps[existingIdx]!;
@@ -695,6 +711,26 @@ export async function ingestGapProposals(
       }
 
       existing.seenCount += Math.max(1, proposal.seenCount);
+      const existingProvenance = inferGapProvenanceTier(existing);
+      if (
+        PROVENANCE_TIER_TRUST_RANK[incomingProvenance] >
+        PROVENANCE_TIER_TRUST_RANK[existingProvenance]
+      ) {
+        existing.provenanceTier = incomingProvenance;
+      } else if (!existing.provenanceTier) {
+        existing.provenanceTier = existingProvenance;
+      }
+      if (typeof proposal.distinctRepos === 'number' && Number.isInteger(proposal.distinctRepos)) {
+        existing.distinctRepos = Math.max(existing.distinctRepos ?? 1, proposal.distinctRepos);
+      } else if (existing.distinctRepos === undefined) {
+        existing.distinctRepos = 1;
+      }
+      if (!existing.evidenceQuote && proposal.evidenceQuote) {
+        existing.evidenceQuote = proposal.evidenceQuote;
+      }
+      if (!existing.reproCommand && proposal.reproCommand) {
+        existing.reproCommand = proposal.reproCommand;
+      }
       if (SEVERITY_RANK[proposal.severity] < SEVERITY_RANK[existing.severity]) {
         existing.severity = proposal.severity;
       }
@@ -706,8 +742,10 @@ export async function ingestGapProposals(
     }
 
     gaps.push({
-      ...proposal,
-      seenCount: Math.max(1, proposal.seenCount)
+      ...pickRuleGapProposalFields(proposal),
+      seenCount: Math.max(1, proposal.seenCount),
+      provenanceTier: incomingProvenance,
+      distinctRepos: incomingDistinctRepos
     });
     ingestedNew += 1;
   }
@@ -717,6 +755,17 @@ export async function ingestGapProposals(
     updatedAt: nowIso,
     gaps: sortGapsForQueue(gaps)
   };
+
+  assertAdditiveQueueIntegrity({
+    ledgerName: 'gap-inbox.json',
+    previousItems: existingInbox?.gaps ?? [],
+    nextItems: nextInbox.gaps,
+    getId: (g) => g.gapId,
+    isClosedStatus: (g) => CLOSED_STATUSES.has(g.status),
+    getStatus: (g) => g.status,
+    getClosedSignature: (g) =>
+      [g.status, g.implementedByAuditorId ?? '', g.implementedBugClass ?? ''].join('::')
+  });
 
   fs.mkdirSync(exchangeDir, { recursive: true });
   writeUtf8NoBom(inboxPath, `${JSON.stringify(nextInbox, null, 2)}\n`);

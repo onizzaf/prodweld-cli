@@ -131,6 +131,10 @@ const BUG_CLASS_CATEGORY_MAP: Readonly<Record<string, ExchangeRuleCategory>> = {
   'fuzz-uncaught-runtime-crash': 'reliability',
   'blind-comma-strip-numeric-parser': 'reliability',
   'unguarded-prefix-parseint-input': 'reliability',
+  'unicode-confusable-safety-bypass': 'security',
+  'missing-validation': 'security',
+  'http-handler-sync-subprocess-block': 'reliability',
+  'unauthenticated-sibling-status-route': 'security',
   'unvalidated-200-binary-download': 'reliability',
   'lazy-chunk-missing-transient-retry': 'reliability',
   'child-useeffect-unmount-clobbers-layout-policy': 'reliability',
@@ -157,7 +161,18 @@ const BUG_CLASS_CATEGORY_MAP: Readonly<Record<string, ExchangeRuleCategory>> = {
   'live-security-claim-header-drift': 'privacy',
   'spoofable-ip-header-trust': 'security',
   'fail-open-missing-secret-default': 'security',
-  'canary-frame-ancestors-wildcard-clickjacking': 'security'
+  'canary-frame-ancestors-wildcard-clickjacking': 'security',
+  'live-rendered-placeholder-text': 'reliability',
+  'live-unexplained-disabled-button': 'a11y',
+  'symlink-junction-root-escape': 'security',
+  'prototype-pollution-and-instance-hijack': 'security',
+  'object-prototype-collision-bypass': 'security',
+  'redos-quadratic-regex': 'security',
+  'exec-argv-eval-fork-loop': 'security',
+  'url-normalization-userinfo-drop-and-scheme-confusion': 'security',
+  'feature-flag-bypass': 'security',
+  'stateful-global-regexp-lastindex': 'reliability',
+  'ansi-control-char-injection': 'security'
 };
 
 const BUG_CLASS_STATIC_ALIASES: Readonly<Record<string, readonly string[]>> = {

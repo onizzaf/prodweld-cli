@@ -36,6 +36,22 @@ const SKIP_NOINDEX_PATH_RE =
   /(?:^|\/)(?:__tests__|fixtures?|test-results|playwright-report)\/|\.(?:test|spec)\.[^/]+$/i;
 const NON_INDEXABLE_ERROR_HTML_RE =
   /(?:^|\/)(?:404|500|offline|checkout-success|success|cancel|admin|preview|staging|draft)\.html$/i;
+const NON_INDEXABLE_NEXT_ROUTE_SEGMENT_RE =
+  /^(?:account|accounts|order|orders|checkout|cart|basket|admin|dashboard|settings|profile|billing|invoices|auth|login|signin|sign-in|signup|sign-up|register|forgot-password|reset-password|verify|verify-email|confirm|callback|oauth|sso|preview|staging|draft|drafts|internal|private|onboarding|unsubscribe|thank-you|success|cancel|search|not-found|error|404|500)$/i;
+
+function isNonIndexableNextRoute(normPath: string): boolean {
+  const m = /(?:^|\/)(?:src\/)?app\/(.*)\/(?:layout|page)\.(?:tsx|ts|jsx|js)$/i.exec(normPath);
+  if (!m?.[1]) return false;
+  const segments = m[1].split('/').filter(Boolean);
+  return segments.some((seg) => {
+    if (seg.startsWith('[') && seg.endsWith(']')) {
+      return false;
+    }
+    const normalized =
+      seg.startsWith('(') && seg.endsWith(')') ? seg.slice(1, -1) : seg;
+    return NON_INDEXABLE_NEXT_ROUTE_SEGMENT_RE.test(normalized);
+  });
+}
 
 function findUnconditionalHtmlNoindex(uncommentedHtml: string): string | null {
   META_TAG_RE.lastIndex = 0;
@@ -471,7 +487,9 @@ function scanAccidentalNoindexAndCanonical(
       if (!code || !/\b(?:metadata|generateMetadata)\b/.test(code)) continue;
       inspectedCount++;
 
-      const noindexHit = findUnconditionalNextMetadataNoindex(code, norm);
+      const noindexHit = isNonIndexableNextRoute(norm)
+        ? null
+        : findUnconditionalNextMetadataNoindex(code, norm);
       if (noindexHit) {
         findings.push({
           id: `manifest-next-noindex-${norm.replace(/[^a-z0-9]+/gi, '-')}`,

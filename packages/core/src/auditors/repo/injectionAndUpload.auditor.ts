@@ -10,13 +10,42 @@ import type { ArcContextGraphV2, AuditFinding, DbSchemaGraph, ProdWeldRepoAudito
 import { fileParsingAndPrototypeChecks } from './checks/fileParsingAndPrototypeChecks.js';
 import { jsSandboxTemplateChecks } from './checks/jsSandboxTemplateChecks.js';
 import { symlinkAndUserinfoChecks } from './checks/symlinkAndUserinfoChecks.js';
+import { weldBenchPromotedChecks } from './checks/weldBenchPromotedChecks.js';
 import { getStrippedCode, stripJsCommentsPreserveLines } from './lexingHelpers.js';
 import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
-import { getProductionFiles } from '../../runner/posixPathUtils.js';
+import { getProductionFiles, isEphemeralVerificationScriptPath } from '../../runner/posixPathUtils.js';
 
 const AUDITOR_ID = 'injection-and-upload';
 const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
-const SKIP_PATH_RE = /(?:^|\/)node_modules\/|\.(?:test|spec)\.[^/]+$|\.auditor\.ts$/i;
+const PY_EXT_RE = /\.py$/i;
+const SKIP_PATH_RE = /(?:^|\/)(?:node_modules|packages\/core\/src\/auditors)\/|\.(?:test|spec)\.[^/]+$|\.auditor\.ts$/i;
+
+const DECOMPRESS_OR_IMAGE_RE =
+  /\b(?:zlib\.(?:gunzip|gunzipSync|inflate|inflateSync|brotliDecompress|brotliDecompressSync)|createGunzip|createInflate|new\s+AdmZip|unzipper\.(?:Extract|Open)|zipfile\.ZipFile|Image\.open|sharp)\s*\(/;
+const UPLOAD_OR_REQ_CTX_RE =
+  /(?:req\.|request\.|multipart|formData|form_data|UploadFile|multer|formidable|handle_?upload|upload(?:ed|ing|file|image|zip|archive|handler)?\b|\b(?:POST|PUT|PATCH)\b|\/api\/|Content-Type)/i;
+const DECOMPRESS_CAP_GUARD_RE =
+  /\b(?:maxOutputLength|limitInputPixels|MAX_IMAGE_PIXELS|maxFileSize|maxBytes|maxSize|maxUncompressed|max_size|max_bytes|file_size|fileSize|byteLength|limits|MAX_UPLOAD|MAX_BYTES|maxPixels|MAX_DECOMPRESSED)\b/i;
+
+const ARCHIVE_EXTRACT_RE =
+  /\.(?:extractAllTo|extractEntryTo|extractall)\s*\(|\bunzipper\.Extract\s*\(|\btar\.(?:extract|x)\s*\(/;
+const ARCHIVE_CONTAINMENT_GUARD_RE =
+  /\b(?:preservePaths\s*:\s*false|commonpath|realpath|isAbsolute|is_absolute|entryName\.includes\s*\(\s*['"]\.\.['"]\)|path\.relative|startsWith\s*\(|filter\s*:)\b|\^\[A-Za-z\]:/;
+
+function stripPyCommentsPreserveLines(code: string): string {
+  return code
+    .split(/\r?\n/)
+    .map((line) => {
+      const idx = line.indexOf('#');
+      if (idx === -1) return line;
+      const before = line.slice(0, idx);
+      const singles = (before.match(/'/g) ?? []).length;
+      const doubles = (before.match(/"/g) ?? []).length;
+      if (singles % 2 === 1 || doubles % 2 === 1) return line;
+      return before + ' '.repeat(line.length - idx);
+    })
+    .join('\n');
+}
 
 // 1. SQL raw query interpolation
 const PRISMA_UNSAFE_RAW_RE = /\$(?:queryRawUnsafe|executeRawUnsafe)\s*\(/g;
@@ -229,7 +258,117 @@ function isWsCharCode(code: number): boolean {
 /**
  * Strictly O(N) raw SQL template-literal interpolation finder (zero length cap).
  */
-function findRawSqlTemplateCall(text: string): { index: number; evidence: string } | null {
+const SQL_IDENT_EXPR_NAME_RE =
+  /(?:^|[.\s_])(?:tables?|schema|schemaName|tableName|relation|qualified\w*|ident\w*)\b|tables?\.[A-Za-z_$][\w$]*$|(?:Table|Schema)(?:Name)?$/i;
+const SQL_IDENT_POSITION_BEFORE_RE = /\b(?:FROM|INTO|UPDATE|JOIN|TABLE|EXISTS|ONLY)\s*["`]?$/i;
+const SQL_IDENT_VALIDATOR_FN_NAMES =
+  'assertIdentifier|validateIdentifier|sanitizeIdentifier|quoteIdent|escapeIdentifier|escapeIdent|pgFormat';
+const SQL_IDENT_VALIDATOR_RE = new RegExp(
+  `\\b(?:${SQL_IDENT_VALIDATOR_FN_NAMES})\\s*\\(|\\^\\s*\\[a-zA-Z_\\]\\[a-zA-Z0-9_\\]\\*\\$`
+);
+const SQL_UNTRUSTED_REQUEST_CTX_RE =
+  /\b(?:req\.(?:body|query|params|headers)|request\.(?:body|query|params|headers)|searchParams\.get|ctx\.req)\b|\bexport\s+(?:async\s+)?function\s+(?:GET|POST|PUT|PATCH|DELETE)\s*\(/;
+
+function escapeRegexIdent(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Verifies that the specific interpolated identifier expression (`schema`, `tables.documentRevisions`)
+ * is backed by explicit identifier validation in `cleanCode` — not merely an unrelated validator
+ * elsewhere in the file or a `testing/` file path.
+ */
+function isSqlIdentifierExprValidated(expr: string, cleanCode: string): boolean {
+  const rawParts = expr.split(/\??\./);
+  const parts = rawParts[0] === 'this' && rawParts.length > 1 ? rawParts.slice(1) : rawParts;
+  const rootVar = parts[0]!;
+  const esc = escapeRegexIdent(rootVar);
+
+  // Direct validator call on the root variable: `assertIdentifier(schema)`, `quoteIdent(table)`
+  const directCallRe = new RegExp(
+    `\\b(?:${SQL_IDENT_VALIDATOR_FN_NAMES})\\s*\\([^)\\n]{0,80}\\b${esc}\\b`
+  );
+  if (directCallRe.test(cleanCode)) return true;
+
+  // Anchored regex test on the variable: `IDENTIFIER_PATTERN.test(schema)` or `/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(schema)`
+  const regexTestRe = new RegExp(
+    `(?:\\b[A-Z0-9_]*IDENT[A-Z0-9_]*\\b|/\\^[^/\\n]+\\$/[a-z]*)\\.test\\s*\\(\\s*${esc}\\b`
+  );
+  if (regexTestRe.test(cleanCode)) return true;
+
+  // Variable assigned from an identifier validator or anchored `.regex(/^...$/).parse(...)` (e.g. Zod schema)
+  const validatedAssignRe = new RegExp(
+    `\\b(?:const|let|var)\\s+${esc}\\b[^;=]{0,80}=[\\s\\S]{0,160}?(?:(?:${SQL_IDENT_VALIDATOR_FN_NAMES})\\s*\\(|\\.regex\\s*\\(\\s*/\\^[^/\\n]+\\$/[a-z]*\\s*\\)\\s*\\.parse\\s*\\()`
+  );
+  if (validatedAssignRe.test(cleanCode)) return true;
+
+  // Dotted lookup into a schema/table map (`tables.documentRevisions`, `this.schema.tables.durableMetadata`)
+  // constructed/typed in a file with identifier validation
+  if (parts.length >= 2 && SQL_IDENT_VALIDATOR_RE.test(cleanCode)) {
+    const containerVar = parts[parts.length - 2]!;
+    const escContainer = escapeRegexIdent(containerVar);
+    const mapDeclRe = new RegExp(
+      `\\b(?:const|let|var)\\s+${escContainer}\\s*=\\s*(?:Object\\.fromEntries\\s*\\(|\\{)|\\breadonly\\s+${escContainer}\\s*:|\\b${escContainer}\\s*:\\s*[A-Za-z_$][\\w$]*Identifiers\\b`
+    );
+    if (mapDeclRe.test(cleanCode)) return true;
+  }
+
+  return false;
+}
+
+/**
+ * A raw SQL template whose every `${...}` is a validated table/schema identifier (`FROM ${tables.revisions}`,
+ * `INTO "${schema}".receipts`) while all values go through `$1`/`?` placeholders is identifier composition,
+ * not value interpolation. Requires per-symbol validation in the file and zero HTTP/request input —
+ * unvalidated `SELECT * FROM ${tableName}` always fires (even in files that validate a different identifier).
+ */
+function isValidatedIdentifierOnlySqlTemplate(
+  text: string,
+  literalStart: number,
+  cleanCode: string
+): boolean {
+  if (SQL_UNTRUSTED_REQUEST_CTX_RE.test(cleanCode)) return false;
+
+  let i = literalStart;
+  let literalSoFar = '';
+  let interpCount = 0;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === '\\') {
+      literalSoFar += text.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (ch === '`') break;
+    if (ch === '$' && text[i + 1] === '{') {
+      let depth = 1;
+      let j = i + 2;
+      while (j < text.length && depth > 0) {
+        if (text[j] === '{') depth++;
+        else if (text[j] === '}') depth--;
+        j++;
+      }
+      const expr = text.slice(i + 2, j - 1).trim();
+      if (!/^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*$/.test(expr)) return false;
+      if (/^(?:req|request|body|query|params|input|args|searchParams|ctx|event|payload|data)\b/.test(expr)) return false;
+      if (!SQL_IDENT_EXPR_NAME_RE.test(expr)) return false;
+      if (!SQL_IDENT_POSITION_BEFORE_RE.test(literalSoFar)) return false;
+      if (!isSqlIdentifierExprValidated(expr, cleanCode)) return false;
+      interpCount++;
+      literalSoFar += 'IDENT';
+      i = j;
+      continue;
+    }
+    literalSoFar += ch;
+    i++;
+  }
+  return interpCount > 0;
+}
+
+function findRawSqlTemplateCall(
+  text: string,
+  cleanCode: string
+): { index: number; evidence: string } | null {
   if (!text.includes('`') || !text.includes('${')) return null;
   RAW_SQL_TEMPLATE_PREFIX_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
@@ -253,6 +392,10 @@ function findRawSqlTemplateCall(text: string): { index: number; evidence: string
       i++;
     }
     if (hasInterp) {
+      if (isValidatedIdentifierOnlySqlTemplate(text, m.index + m[0].indexOf('`') + 1, cleanCode)) {
+        RAW_SQL_TEMPLATE_PREFIX_RE.lastIndex = Math.max(RAW_SQL_TEMPLATE_PREFIX_RE.lastIndex, i + 2);
+        continue;
+      }
       return { index: m.index, evidence: text.slice(m.index, Math.min(text.length, m.index + 140)) };
     }
     if (i > RAW_SQL_TEMPLATE_PREFIX_RE.lastIndex) {
@@ -398,7 +541,10 @@ function findBase64Uploads(text: string): Array<{ index: number; matchText: stri
   return results;
 }
 
-function detectSqlInterpolation(text: string): { index: number; evidence: string } | null {
+function detectSqlInterpolation(
+  text: string,
+  cleanCode: string
+): { index: number; evidence: string } | null {
   PRISMA_UNSAFE_RAW_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = PRISMA_UNSAFE_RAW_RE.exec(text)) !== null) {
@@ -422,7 +568,7 @@ function detectSqlInterpolation(text: string): { index: number; evidence: string
     }
   }
 
-  const tplHit = findRawSqlTemplateCall(text);
+  const tplHit = findRawSqlTemplateCall(text, cleanCode);
   if (tplHit) {
     return tplHit;
   }
@@ -480,6 +626,64 @@ function detectSsrf(
     ])
   ];
 
+  // Collect module-level `const NAME = 'static-literal'` bindings from comment-stripped source so
+  // static-constant template URLs (e.g., `https://api.github.com/repos/${GITHUB_REPO}/...`) are
+  // recognized when taint is only in init/body args — while excluding any identifier that is
+  // shadowed or re-declared dynamically inside the file or enclosing function.
+  const strippedForConsts = stripJsCommentsPreserveLines(text);
+  const staticLiteralConsts = new Set<string>();
+  const staticConstRe = /\bconst\s+([A-Za-z_$][\w$]*)\s*(?::\s*string\s*)?=\s*(['"`])(?:\\.|(?!\2)[^$`\\\r\n])*\2\s*(?:[;\r\n]|$)/g;
+  let cm: RegExpExecArray | null;
+  while ((cm = staticConstRe.exec(strippedForConsts)) !== null) {
+    if (cm[1]) staticLiteralConsts.add(cm[1]);
+  }
+  const isIdentShadowedInSnippet = (ident: string, snippet: string | null): boolean => {
+    if (!snippet) return false;
+    const esc = ident.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Parameter shadowing: `function f(a, REPO)` / `(a, REPO: string) =>`
+    const headerMatch = snippet.match(/^[^{=>]*/);
+    const header = headerMatch ? headerMatch[0] : '';
+    if (new RegExp(`[\\(,\\{\\s]${esc}\\s*(?:[:=,\\)\\}\\]])`).test(header)) {
+      return true;
+    }
+    // Local variable declaration shadowing inside the enclosing function body
+    const body = snippet.slice(header.length);
+    if (new RegExp(`\\b(?:let|var|const)\\s+${esc}\\b`).test(body)) {
+      return true;
+    }
+    return false;
+  };
+  const isStaticUrlArg = (expr: string, enclosingSnippet: string | null): boolean => {
+    if (/^'(?:\\.|[^'\\\r\n])*'$/.test(expr) || /^"(?:\\.|[^"\\\r\n])*"$/.test(expr)) {
+      return true;
+    }
+    if (
+      /^[A-Za-z_$][\w$]*$/.test(expr) &&
+      staticLiteralConsts.has(expr) &&
+      !isIdentShadowedInSnippet(expr, enclosingSnippet)
+    ) {
+      return true;
+    }
+    if (expr.startsWith('`') && expr.endsWith('`') && expr.length >= 2) {
+      const inner = expr.slice(1, -1);
+      // Reject concatenated backtick expressions like `` `a` + dynamicHost + `b` ``
+      if (inner.replace(/\\./g, '').includes('`')) return false;
+      const exprMatches = [...inner.matchAll(/\$\{([^}]*)\}/g)];
+      if (exprMatches.length === 0) return true;
+      // Ensure every `${...}` interpolation is strictly a known unshadowed static literal constant
+      if (inner.replace(/\$\{[^}]*\}/g, '').includes('${')) return false;
+      return exprMatches.every((em) => {
+        const ident = (em[1] ?? '').trim();
+        return (
+          /^[A-Za-z_$][\w$]*$/.test(ident) &&
+          staticLiteralConsts.has(ident) &&
+          !isIdentShadowedInSnippet(ident, enclosingSnippet)
+        );
+      });
+    }
+    return false;
+  };
+
   // AST-scoped SSRF check (direct untrusted args + variable-indirection taint tracking).
   // Guards and allowlists are scoped strictly to the sink's enclosing guard/function, never file-wide.
   const taintedHits = findTaintedSinkCalls(
@@ -493,17 +697,20 @@ function detectSsrf(
     if (hit.callee.endsWith('.fetch') && !OUTBOUND_FETCH_CALLEE_RE.test(hit.callee)) {
       return false;
     }
+    const fnSnippet = extractEnclosingFunctionSnippet(text, filePath, hit.line);
     // Second/third args to fetch(url, init) or axios.post(url, data, config) are body/init payloads, not the target URL,
-    // when the first argument is a static string literal.
+    // when the first argument is a static string literal or a template interpolating only static literal constants.
     if ((hit.argIndex ?? 0) > 0 && /^(?:fetch|axios\.(?:get|post|put|patch|delete))$/.test(hit.callee)) {
       const openIdx = hit.text.indexOf('(');
       const args = openIdx >= 0 ? splitTopLevelArgs(hit.text.slice(openIdx)) : [];
       const first = (args[0] ?? '').trim();
-      if (/^['"`][^$`]*['"`]$/.test(first)) {
+      const nonUrlArgsText = args.slice(1).join(' ');
+      const overridesAxiosTarget =
+        hit.callee.startsWith('axios.') && /\b(?:baseURL|url)\s*:/.test(nonUrlArgsText);
+      if (!overridesAxiosTarget && isStaticUrlArg(first, fnSnippet)) {
         return false;
       }
     }
-    const fnSnippet = extractEnclosingFunctionSnippet(text, filePath, hit.line);
     if (fnSnippet && hasExplicitUrlAllowlist(fnSnippet)) {
       return false;
     }
@@ -1004,6 +1211,523 @@ function detectJsTemplateSandboxEscape(
   return null;
 }
 
+// 10. Unicode confusable / zero-width safety filter bypass
+const UNICODE_SAFETY_REGEX_CALL_RE =
+  /\b([A-Za-z_$][\w$]*(?:unsafe|block(?:list)?|deny(?:list)?|forbid|ban(?:list|ned)?|moderat|safety|profan|slur|inject|pii|jailbreak|toxic|abuse|spam|(?:prompt|content|text|word|comment|message|input|chat)_?filter)[\w$]*)\.(?:test|exec)\s*\(\s*([A-Za-z_$][\w$.]*)\s*\)/gi;
+const UNICODE_SAFETY_EXCLUDE_NAME_RE =
+  /(?:url|path|email|uuid|semver|date|phone|hex|color|route|origin|host|file|ext|repo|relative|dir|folder|workspace|prefilter|auth_?guard|known_?guard|dev_?guard|command|claimed_?sanitizer|deny_?response)/i;
+const UNICODE_SAFETY_ARG_EXCLUDE_RE =
+  /(?:^|\.)(?:fnName|exprText|bodyText|rawExpr|targetLine|command|codeLine|astNode|nodeText|sourceLine|meaningfulCode|sourceCode|strippedCode|cleanCode|rawCode|fileText|fileContent)$/i;
+const UNICODE_SAFETY_FUNC_RE =
+  /\b(?:function\s+)?((?:check|validate|is|filter|sanitize|block|moderate|guard|screen)(?:Safe(?:Text|Input|Prompt|Content|Message|Comment|Name|Query|Chat|User)?|Text|Input|Prompt|Content|Message|Comment|Name|Query)(?:$|(?=[A-Z0-9_]))[\w$]*)\s*(?:=\s*(?:async\s*)?)?\([^)]*\)/g;
+const UNICODE_NORM_GUARD_RE =
+  /\.(?:normalize)\s*\(\s*['"]NFK[CD]['"]\s*\)|\\u200[bBcCdD]|\\uFEFF|\\p\{Cf\}|\\u\{E00|stripInvisible|removeZeroWidth|normalizeUnicode|foldConfusables|deconfuse/i;
+const ASCII_FILTER_TEST_RE =
+  /\/(?:\^)?[^/\n]*(?:[a-zA-Z0-9]|\\w|\\d)[^/\n]*\/\w*\.(?:test|exec)\s*\(|\.\s*match\s*\(\s*\/[^/\n]*(?:[a-zA-Z0-9]|\\w|\\d)[^/\n]*\//;
+
+function detectUnicodeConfusableSafetyBypass(
+  raw: string,
+  getStripped: () => string
+): { index: number; evidence: string } | null {
+  if (!/\.(?:test|exec|match)\s*\(/.test(raw)) return null;
+  const code = getStripped();
+  if (UNICODE_NORM_GUARD_RE.test(code)) return null;
+
+  UNICODE_SAFETY_REGEX_CALL_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = UNICODE_SAFETY_REGEX_CALL_RE.exec(code)) !== null) {
+    const reName = m[1] ?? '';
+    const argName = m[2] ?? '';
+    if (UNICODE_SAFETY_EXCLUDE_NAME_RE.test(reName)) continue;
+    if (UNICODE_SAFETY_ARG_EXCLUDE_RE.test(argName)) continue;
+    return { index: m.index, evidence: m[0].slice(0, 120) };
+  }
+
+  UNICODE_SAFETY_FUNC_RE.lastIndex = 0;
+  while ((m = UNICODE_SAFETY_FUNC_RE.exec(code)) !== null) {
+    const fnName = m[1] ?? '';
+    if (UNICODE_SAFETY_EXCLUDE_NAME_RE.test(fnName)) continue;
+    if (/^isSafe/i.test(fnName) && /Pattern|Relative|Drive|Redirect|Key|Token|Header|Cookie|Slug|Id$/i.test(fnName)) {
+      continue;
+    }
+    const bodyStart = m.index;
+    const bodyWin = code.slice(bodyStart, Math.min(code.length, bodyStart + 360));
+    const hit = ASCII_FILTER_TEST_RE.exec(bodyWin);
+    if (hit) {
+      if (/^\/\^\[a-zA-Z\]:/.test(hit[0])) continue;
+      return { index: bodyStart + hit.index, evidence: hit[0].slice(0, 120) };
+    }
+  }
+  return null;
+}
+
+// 11. Unvalidated dynamic path-segment interpolation inside outbound HTTP URLs
+const URL_PROP_PATH_INTERP_RE =
+  /\burl\s*:\s*`([^`]*)`/g;
+const OUTBOUND_CALL_PATH_INTERP_RE =
+  /(?<![.\w$])(?:fetch|axios(?:\.(?:get|post|put|patch|delete|head|request))?)\s*\(\s*`([^`]*)`/g;
+const PATH_INTERP_IDENT_RE = /\$\{\s*([A-Za-z_$][\w$]*)\s*\}/g;
+const UPPER_CONST_IDENT_RE = /^[A-Z][A-Z0-9_]*$/;
+const GENERIC_ENDPOINT_HELPER_PARAM_RE =
+  /^(?:endpoint|apiPath|subpath|pathname|route|uri|resourcePath|path)$/i;
+const SAFE_INIT_CALLEE_RE =
+  /^(?:encodeURIComponent|parseInt|Number|isValid\w*|validate\w*|assert\w*|sanitize\w*|normalize\w*)$/i;
+const SAFE_GUARD_CALLEE_RE =
+  /^(?:isValid\w*|validate\w*|assert\w*|check(?:Id|Slug|Uuid|Key|Path)\w*)$/i;
+const SAFE_THROWING_GUARD_CALLEE_RE =
+  /^(?:validate\w*|assert\w*|check(?:Id|Slug|Uuid|Key|Path)\w*)$/i;
+const SAFE_SCHEMA_RECEIVER_RE = /\b(?:z|schema|validator|idSchema|uuid)\b/i;
+const SAFE_ALLOWLIST_RECEIVER_RE = /^(?:ALLOWED_|ALLOWLIST|allow[Ll]ist|VALID_)|(?:Set|Allowlist|AllowList)$/;
+const SAFE_REGEX_IDENT_RE = /(?:RE|_RE|REGEX|PATTERN)$|^SAFE_|^VALID_/i;
+
+function isParamValidatedOrSafe(_code: string, _callIdx: number, ident: string): boolean {
+  return UPPER_CONST_IDENT_RE.test(ident);
+}
+
+const SAFE_STATIC_PATH_LITERAL_RE = /^[A-Za-z0-9._-]+$/;
+
+function unwrapTsExprLocal(ts: any, expr: any): any {
+  let cur = expr;
+  while (
+    cur &&
+    (ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isNonNullExpression(cur) ||
+      (typeof ts.isSatisfiesExpression === 'function' && ts.isSatisfiesExpression(cur)))
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function isSafeBindingInitializer(ts: any, sourceFile: any, rawInit: any, isConst: boolean): boolean {
+  const init = unwrapTsExprLocal(ts, rawInit);
+  if (!init) return false;
+  if (isConst && ts.isNumericLiteral(init)) return true;
+  if (
+    isConst &&
+    (ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init)) &&
+    SAFE_STATIC_PATH_LITERAL_RE.test(init.text) &&
+    !init.text.includes('..')
+  ) {
+    return true;
+  }
+  if (isConst && ts.isCallExpression(init)) {
+    const callee = unwrapTsExprLocal(ts, init.expression);
+    if (ts.isIdentifier(callee) && SAFE_INIT_CALLEE_RE.test(callee.text)) {
+      return true;
+    }
+    if (ts.isPropertyAccessExpression(callee)) {
+      const mName = callee.name.text;
+      const recv = callee.expression;
+      if (ts.isIdentifier(recv) && recv.text === 'Number' && mName === 'parseInt') {
+        return true;
+      }
+      if (
+        (mName === 'parse' || mName === 'safeParse' || mName === 'parseAsync') &&
+        SAFE_SCHEMA_RECEIVER_RE.test(recv.getText(sourceFile))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isDirectIdentArg(ts: any, args: readonly any[], ident: string): boolean {
+  return args.some((a) => {
+    const u = unwrapTsExprLocal(ts, a);
+    return Boolean(u && ts.isIdentifier(u) && u.text === ident);
+  });
+}
+
+function isDirectThrowingGuardCall(ts: any, sourceFile: any, node: any, ident: string): boolean {
+  if (!ts.isCallExpression(node)) return false;
+  const callee = unwrapTsExprLocal(ts, node.expression);
+  if (!callee) return false;
+  if (ts.isIdentifier(callee) && SAFE_THROWING_GUARD_CALLEE_RE.test(callee.text)) {
+    return isDirectIdentArg(ts, node.arguments, ident);
+  }
+  if (ts.isPropertyAccessExpression(callee)) {
+    const mName = callee.name.text;
+    const recv = unwrapTsExprLocal(ts, callee.expression);
+    if (
+      (mName === 'assert' || mName === 'parse') &&
+      node.arguments.length >= 1 &&
+      isDirectIdentArg(ts, node.arguments.slice(0, 1), ident) &&
+      SAFE_SCHEMA_RECEIVER_RE.test(recv.getText(sourceFile))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isDirectInPlaceGuardCall(ts: any, sourceFile: any, node: any, ident: string): boolean {
+  if (!ts.isCallExpression(node)) return false;
+  if (isDirectThrowingGuardCall(ts, sourceFile, node, ident)) return true;
+  const callee = unwrapTsExprLocal(ts, node.expression);
+  if (!callee) return false;
+  if (ts.isIdentifier(callee) && SAFE_GUARD_CALLEE_RE.test(callee.text)) {
+    return isDirectIdentArg(ts, node.arguments, ident);
+  }
+  if (ts.isPropertyAccessExpression(callee)) {
+    const mName = callee.name.text;
+    const recv = unwrapTsExprLocal(ts, callee.expression);
+    if (
+      ts.isIdentifier(recv) &&
+      recv.text === 'Number' &&
+      (mName === 'isInteger' || mName === 'isFinite' || mName === 'isSafeInteger') &&
+      isDirectIdentArg(ts, node.arguments.slice(0, 1), ident)
+    ) {
+      return true;
+    }
+    if (
+      mName === 'test' &&
+      node.arguments.length >= 1 &&
+      isDirectIdentArg(ts, node.arguments.slice(0, 1), ident) &&
+      (ts.isRegularExpressionLiteral(recv) ||
+        (ts.isIdentifier(recv) && SAFE_REGEX_IDENT_RE.test(recv.text)))
+    ) {
+      return true;
+    }
+    if (
+      (mName === 'has' || mName === 'includes') &&
+      node.arguments.length >= 1 &&
+      isDirectIdentArg(ts, node.arguments.slice(0, 1), ident) &&
+      SAFE_ALLOWLIST_RECEIVER_RE.test(recv.getText(sourceFile))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function statementAlwaysExits(ts: any, stmt: any): boolean {
+  if (!stmt) return false;
+  if (
+    ts.isReturnStatement(stmt) ||
+    ts.isThrowStatement(stmt) ||
+    ts.isContinueStatement(stmt) ||
+    ts.isBreakStatement(stmt)
+  ) {
+    return true;
+  }
+  if (ts.isBlock(stmt) && stmt.statements.length > 0) {
+    return statementAlwaysExits(ts, stmt.statements[stmt.statements.length - 1]);
+  }
+  return false;
+}
+
+function exprContainsGuardCall(ts: any, sourceFile: any, expr: any, ident: string, negated: boolean): boolean {
+  const u = unwrapTsExprLocal(ts, expr);
+  if (!u) return false;
+  if (ts.isPrefixUnaryExpression(u) && u.operator === ts.SyntaxKind.ExclamationToken) {
+    return exprContainsGuardCall(ts, sourceFile, u.operand, ident, !negated);
+  }
+  if (ts.isBinaryExpression(u)) {
+    const op = u.operatorToken?.kind;
+    if (op === ts.SyntaxKind.BarBarToken) {
+      if (negated) {
+        return (
+          exprContainsGuardCall(ts, sourceFile, u.left, ident, true) ||
+          exprContainsGuardCall(ts, sourceFile, u.right, ident, true)
+        );
+      }
+      return (
+        exprContainsGuardCall(ts, sourceFile, u.left, ident, false) &&
+        exprContainsGuardCall(ts, sourceFile, u.right, ident, false)
+      );
+    }
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+      if (!negated) {
+        return (
+          exprContainsGuardCall(ts, sourceFile, u.left, ident, false) ||
+          exprContainsGuardCall(ts, sourceFile, u.right, ident, false)
+        );
+      }
+      return (
+        exprContainsGuardCall(ts, sourceFile, u.left, ident, true) &&
+        exprContainsGuardCall(ts, sourceFile, u.right, ident, true)
+      );
+    }
+  }
+  if (negated) {
+    return false;
+  }
+  return isDirectInPlaceGuardCall(ts, sourceFile, u, ident);
+}
+
+function isSafeStaticOrValidatedPathIdent(
+  code: string,
+  normPath: string,
+  callIdx: number,
+  ident: string
+): boolean {
+  const parsed = parseSourceFile(normPath, code);
+  if (!parsed) return false;
+  const { ts, sourceFile } = parsed;
+
+  const isBlockScopeNode = (n: any): boolean =>
+    Boolean(
+      ts.isSourceFile(n) ||
+        ts.isBlock(n) ||
+        ts.isModuleBlock(n) ||
+        ts.isCaseBlock(n) ||
+        ts.isForStatement(n) ||
+        ts.isForInStatement(n) ||
+        ts.isForOfStatement(n) ||
+        ts.isCatchClause(n)
+    );
+
+  const isFnNode = (n: any): boolean =>
+    Boolean(
+      ts.isFunctionDeclaration(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isMethodDeclaration(n)
+    );
+
+  const findNearestAncestor = (n: any, pred: (x: any) => boolean): any => {
+    let cur = n.parent;
+    while (cur) {
+      if (pred(cur)) return cur;
+      cur = cur.parent;
+    }
+    return sourceFile;
+  };
+
+  interface LexicalBinding {
+    kind: 'param' | 'var' | 'catch';
+    node: any;
+    scopeStart: number;
+    scopeEnd: number;
+    declPos: number;
+    isConst: boolean;
+  }
+
+  let enclosingFn: any = null;
+  const bindings: LexicalBinding[] = [];
+
+  walkAst(ts, sourceFile, (node) => {
+    if (isFnNode(node)) {
+      const start = node.getStart(sourceFile);
+      const end = node.getEnd();
+      if (callIdx >= start && callIdx <= end) {
+        if (!enclosingFn || end - start < enclosingFn.getEnd() - enclosingFn.getStart(sourceFile)) {
+          enclosingFn = node;
+        }
+        if (Array.isArray(node.parameters)) {
+          for (const p of node.parameters) {
+            if (ts.isIdentifier(p.name) && p.name.text === ident) {
+              bindings.push({
+                kind: 'param',
+                node: p,
+                scopeStart: start,
+                scopeEnd: end,
+                declPos: p.getStart(sourceFile),
+                isConst: false
+              });
+            }
+          }
+        }
+      }
+    }
+
+    if (
+      ts.isCatchClause(node) &&
+      node.variableDeclaration &&
+      ts.isIdentifier(node.variableDeclaration.name) &&
+      node.variableDeclaration.name.text === ident
+    ) {
+      const scopeStart = node.getStart(sourceFile);
+      const scopeEnd = node.getEnd();
+      if (callIdx >= scopeStart && callIdx <= scopeEnd) {
+        bindings.push({
+          kind: 'catch',
+          node: node.variableDeclaration,
+          scopeStart,
+          scopeEnd,
+          declPos: node.variableDeclaration.getStart(sourceFile),
+          isConst: false
+        });
+      }
+    }
+
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === ident
+    ) {
+      const declList = node.parent;
+      const flags = declList && ts.isVariableDeclarationList(declList) ? declList.flags : 0;
+      const isConst = (flags & ts.NodeFlags.Const) !== 0;
+      const isBlockScoped = isConst || (flags & ts.NodeFlags.Let) !== 0;
+      const scopeNode = isBlockScoped
+        ? findNearestAncestor(node, isBlockScopeNode)
+        : findNearestAncestor(node, (x) => isFnNode(x) || ts.isSourceFile(x));
+      const scopeStart = scopeNode.getStart(sourceFile);
+      const scopeEnd = scopeNode.getEnd();
+      const declPos = node.getStart(sourceFile);
+      if (callIdx >= scopeStart && callIdx <= scopeEnd && declPos < callIdx) {
+        bindings.push({
+          kind: 'var',
+          node,
+          scopeStart,
+          scopeEnd,
+          declPos,
+          isConst
+        });
+      }
+    }
+  });
+
+  if (bindings.length === 0) return false;
+
+  // Pick the innermost enclosing lexical binding (smallest enclosing scope, tie-broken by latest declPos < callIdx).
+  bindings.sort((a, b) => {
+    const spanA = a.scopeEnd - a.scopeStart;
+    const spanB = b.scopeEnd - b.scopeStart;
+    if (spanA !== spanB) return spanA - spanB;
+    return b.declPos - a.declPos;
+  });
+  const activeBinding = bindings[0]!;
+
+  const isSafeTypeNode = (typeNode: any): boolean => {
+    if (!typeNode) return false;
+    if (
+      typeNode.kind === ts.SyntaxKind.NumberKeyword ||
+      typeNode.kind === ts.SyntaxKind.BigIntKeyword ||
+      typeNode.kind === ts.SyntaxKind.BooleanKeyword
+    ) {
+      return true;
+    }
+    if (ts.isLiteralTypeNode(typeNode)) {
+      const lit = typeNode.literal;
+      if (ts.isNumericLiteral(lit)) return true;
+      if (
+        ts.isStringLiteral(lit) &&
+        SAFE_STATIC_PATH_LITERAL_RE.test(lit.text) &&
+        !lit.text.includes('..')
+      ) {
+        return true;
+      }
+    }
+    if (ts.isUnionTypeNode(typeNode) && typeNode.types.length > 0) {
+      return typeNode.types.every((t: any) => isSafeTypeNode(t));
+    }
+    return false;
+  };
+
+  if (activeBinding.kind === 'param' && isSafeTypeNode(activeBinding.node.type)) {
+    return true;
+  }
+
+  if (activeBinding.kind === 'var' && activeBinding.node.initializer) {
+    if (
+      isSafeBindingInitializer(ts, sourceFile, activeBinding.node.initializer, activeBinding.isConst)
+    ) {
+      return true;
+    }
+  }
+
+  // Otherwise require a direct in-place validation/assertion guard dominating `callIdx`
+  // inside the active binding's scope (never pure encoders like `encodeURIComponent(id)` or unrelated calls).
+  const guardRoot = enclosingFn ?? sourceFile;
+  let guarded = false;
+  walkAst(ts, guardRoot, (node) => {
+    if (guarded) return 'stop';
+    const nStart = node.getStart(sourceFile);
+    if (nStart < activeBinding.scopeStart || nStart >= callIdx) return;
+
+    if (ts.isExpressionStatement(node)) {
+      const block = node.parent;
+      if (block && callIdx >= block.getStart(sourceFile) && callIdx <= block.getEnd()) {
+        if (isDirectThrowingGuardCall(ts, sourceFile, unwrapTsExprLocal(ts, node.expression), ident)) {
+          guarded = true;
+          return 'stop';
+        }
+      }
+      return;
+    }
+
+    if (ts.isIfStatement(node)) {
+      const thenStart = node.thenStatement.getStart(sourceFile);
+      const thenEnd = node.thenStatement.getEnd();
+      if (callIdx >= thenStart && callIdx <= thenEnd) {
+        if (exprContainsGuardCall(ts, sourceFile, node.expression, ident, false)) {
+          guarded = true;
+          return 'stop';
+        }
+      } else if (
+        node.elseStatement &&
+        callIdx >= node.elseStatement.getStart(sourceFile) &&
+        callIdx <= node.elseStatement.getEnd()
+      ) {
+        if (exprContainsGuardCall(ts, sourceFile, node.expression, ident, true)) {
+          guarded = true;
+          return 'stop';
+        }
+      } else if (callIdx > node.getEnd()) {
+        const block = node.parent;
+        if (
+          block &&
+          callIdx >= block.getStart(sourceFile) &&
+          callIdx <= block.getEnd() &&
+          statementAlwaysExits(ts, node.thenStatement) &&
+          exprContainsGuardCall(ts, sourceFile, node.expression, ident, true)
+        ) {
+          guarded = true;
+          return 'stop';
+        }
+      }
+    }
+  });
+  return guarded;
+}
+
+function detectUnvalidatedUrlPathParamInterpolation(
+  raw: string,
+  normPath: string,
+  getStripped: () => string
+): { index: number; evidence: string } | null {
+  if (!raw.includes('${') || !raw.includes('`')) return null;
+  const code = getStripped();
+  for (const re of [URL_PROP_PATH_INTERP_RE, OUTBOUND_CALL_PATH_INTERP_RE]) {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(code)) !== null) {
+      const tpl = m[1] ?? '';
+      if (!tpl.includes('/')) continue;
+      if (/^\s*\$\{/.test(tpl)) continue;
+      const slashIdx = tpl.indexOf('/');
+      const afterPathStart = tpl.startsWith('http://') || tpl.startsWith('https://')
+        ? tpl.indexOf('/', tpl.indexOf('://') + 3)
+        : slashIdx;
+      if (afterPathStart === -1) continue;
+      const pathPart = tpl.slice(afterPathStart);
+      if (!pathPart.includes('${')) continue;
+      PATH_INTERP_IDENT_RE.lastIndex = 0;
+      let im: RegExpExecArray | null;
+      while ((im = PATH_INTERP_IDENT_RE.exec(pathPart)) !== null) {
+        const ident = im[1] ?? '';
+        if (!ident) continue;
+        // Skip generic endpoint/route helper params immediately after host `/` with no trailing segment
+        if (
+          GENERIC_ENDPOINT_HELPER_PARAM_RE.test(ident) &&
+          pathPart === `/\${${ident}}`
+        ) {
+          continue;
+        }
+        if (isParamValidatedOrSafe(code, m.index, ident)) continue;
+        if (isSafeStaticOrValidatedPathIdent(code, normPath, m.index, ident)) continue;
+        return { index: m.index, evidence: m[0].replace(/\s+/g, ' ').slice(0, 120) };
+      }
+    }
+  }
+  return null;
+}
+
 export const auditor: ProdWeldRepoAuditor = {
   id: AUDITOR_ID,
   scope: 'repo',
@@ -1019,9 +1743,14 @@ export const auditor: ProdWeldRepoAuditor = {
     'unsafe-file-upload-handling',
     'path-prefix-traversal',
     'js-template-sandbox-escape',
+    'upload-decompression-bomb-uncapped',
+    'archive-extract-path-escape',
+    'unicode-confusable-safety-bypass',
+    'missing-validation',
     ...jsSandboxTemplateChecks.bugClasses,
     ...fileParsingAndPrototypeChecks.bugClasses,
-    ...symlinkAndUserinfoChecks.bugClasses
+    ...symlinkAndUserinfoChecks.bugClasses,
+    ...weldBenchPromotedChecks.bugClasses
   ],
   async run(ctx) {
     const findings: AuditFinding[] = [];
@@ -1032,13 +1761,67 @@ export const auditor: ProdWeldRepoAuditor = {
     for (const file of getProductionFiles(ctx)) {
       const normPath = file.relPath.replace(/\\/g, '/');
       if (SKIP_PATH_RE.test(normPath)) continue;
-      if (!CODE_EXT_RE.test(normPath)) continue;
+      const isPy = PY_EXT_RE.test(normPath);
+      if (!CODE_EXT_RE.test(normPath) && !isPy) continue;
 
       const text = file.readText();
       if (!text) continue;
       checksEvaluated++;
 
-      const sqlHit = detectSqlInterpolation(text);
+      const cleanForArchive = isPy ? stripPyCommentsPreserveLines(text) : getStrippedCode(file);
+      const decompMatch = DECOMPRESS_OR_IMAGE_RE.exec(cleanForArchive);
+      const decompLocalWindow = decompMatch
+        ? cleanForArchive.slice(
+            Math.max(0, decompMatch.index - 320),
+            Math.min(cleanForArchive.length, decompMatch.index + decompMatch[0].length + 200)
+          )
+        : '';
+      if (
+        decompMatch &&
+        !isEphemeralVerificationScriptPath(normPath) &&
+        UPLOAD_OR_REQ_CTX_RE.test(decompLocalWindow) &&
+        !DECOMPRESS_CAP_GUARD_RE.test(cleanForArchive)
+      ) {
+        const line = findLineNumber(text, decompMatch.index);
+        findings.push({
+          id: `upload-decompression-bomb-uncapped-${normPath}-${line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: 'upload-decompression-bomb-uncapped',
+          severity: 'P0',
+          title: `Uncapped upload decompression or image decode in ${normPath}`,
+          detail:
+            'Decompressing or decoding untrusted uploaded archives/images without an explicit uncompressed size or pixel cap allows a tiny crafted payload to exhaust server memory and crash the process (CWE-409).',
+          evidence: decompMatch[0].trim(),
+          filePath: normPath,
+          line,
+          recommendation:
+            'Enforce strict uncompressed byte/pixel caps before decoding (e.g., zlib maxOutputLength, sharp limitInputPixels, Pillow MAX_IMAGE_PIXELS, or streaming byte counters).'
+        });
+      }
+
+      const extractMatch = ARCHIVE_EXTRACT_RE.exec(cleanForArchive);
+      if (extractMatch && !ARCHIVE_CONTAINMENT_GUARD_RE.test(cleanForArchive)) {
+        const line = findLineNumber(text, extractMatch.index);
+        findings.push({
+          id: `archive-extract-path-escape-${normPath}-${line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: 'archive-extract-path-escape',
+          severity: 'P1',
+          title: `Archive extraction lacks path containment guard in ${normPath}`,
+          detail:
+            'Extracting archive entries without validating resolved entry paths against the target directory enables Zip-Slip traversal or Windows drive-root overwrite outside the destination (CWE-22 / CWE-180).',
+          evidence: extractMatch[0].trim(),
+          filePath: normPath,
+          line,
+          recommendation:
+            'Normalize and resolve every archive entry against the destination directory, reject absolute paths, Windows drive prefixes (C:/), ".." segments, and symlink escapes (e.g., preservePaths: false plus an explicit filter).'
+        });
+      }
+
+      if (isPy) continue;
+
+      const cleanCode = cleanForArchive;
+      const sqlHit = detectSqlInterpolation(text, cleanCode);
       if (sqlHit) {
         findings.push({
           id: `sql-raw-query-interpolation-${normPath}`,
@@ -1219,6 +2002,44 @@ export const auditor: ProdWeldRepoAuditor = {
             'Remove vm2 and avoid passing untrusted input to new Function, node:vm, or server template compilers. Use a logic-less template or isolated WebAssembly/OS sandbox.'
         });
       }
+
+      if (!isPy) {
+        const unicodeHit = detectUnicodeConfusableSafetyBypass(text, () => getStrippedCode(file));
+        if (unicodeHit) {
+          findings.push({
+            id: `unicode-confusable-safety-bypass-${normPath}`,
+            auditorId: AUDITOR_ID,
+            bugClass: 'unicode-confusable-safety-bypass',
+            severity: 'P1',
+            title: `Safety regex check lacks Unicode normalization / invisible-character stripping in ${normPath}`,
+            detail:
+              'Running ASCII-only safety, blocklist, or moderation regexes without NFKC/NFKD normalization or invisible-character stripping (ZWSP, BOM, Unicode Tag chars) lets confusable payloads bypass checks.',
+            evidence: unicodeHit.evidence,
+            filePath: normPath,
+            line: findLineNumber(text, unicodeHit.index),
+            recommendation:
+              'Normalize user text with .normalize("NFKC") and strip invisible format characters (/\\p{Cf}|[\\u200B-\\u200D\\uFEFF]/gu) before evaluating safety or blocklist regexes.'
+          });
+        }
+
+        const missingValHit = detectUnvalidatedUrlPathParamInterpolation(text, normPath, () => getStrippedCode(file));
+        if (missingValHit) {
+          findings.push({
+            id: `missing-validation-${normPath}`,
+            auditorId: AUDITOR_ID,
+            bugClass: 'missing-validation',
+            severity: 'P2',
+            title: `Unvalidated path parameter interpolated into outbound request URL in ${normPath}`,
+            detail:
+              'Interpolating a dynamic identifier directly into an outbound HTTP URL path segment without format validation or encodeURIComponent() permits path traversal or request-target manipulation.',
+            evidence: missingValHit.evidence,
+            filePath: normPath,
+            line: findLineNumber(text, missingValHit.index),
+            recommendation:
+              'Validate the identifier against a strict allowlist pattern (e.g. UUID or /^[A-Za-z0-9_-]+$/) and wrap it with encodeURIComponent() before interpolating into outbound request URLs.'
+          });
+        }
+      }
     }
 
     const hasFail = findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
@@ -1230,6 +2051,7 @@ export const auditor: ProdWeldRepoAuditor = {
     const sandboxOut = await jsSandboxTemplateChecks.run(ctx);
     const parseOut = await fileParsingAndPrototypeChecks.run(ctx);
     const symlinkUserinfoOut = await symlinkAndUserinfoChecks.run(ctx);
+    const weldBenchPromotedOut = await weldBenchPromotedChecks.run(ctx);
     return mergeRepoAuditorOutputs(AUDITOR_ID, [
       {
         output: hostOut,
@@ -1240,12 +2062,17 @@ export const auditor: ProdWeldRepoAuditor = {
           'mass-assignment-orm-write',
           'unsafe-file-upload-handling',
           'path-prefix-traversal',
-          'js-template-sandbox-escape'
+          'js-template-sandbox-escape',
+          'upload-decompression-bomb-uncapped',
+          'archive-extract-path-escape',
+          'unicode-confusable-safety-bypass',
+          'missing-validation'
         ]
       },
       { output: sandboxOut, bugClasses: jsSandboxTemplateChecks.bugClasses },
       { output: parseOut, bugClasses: fileParsingAndPrototypeChecks.bugClasses },
-      { output: symlinkUserinfoOut, bugClasses: symlinkAndUserinfoChecks.bugClasses }
+      { output: symlinkUserinfoOut, bugClasses: symlinkAndUserinfoChecks.bugClasses },
+      { output: weldBenchPromotedOut, bugClasses: weldBenchPromotedChecks.bugClasses }
     ]);
   }
 };

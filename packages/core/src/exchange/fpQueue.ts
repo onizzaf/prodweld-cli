@@ -4,6 +4,13 @@ import path from 'node:path';
 import { sanitizeTextForWeldShield } from '../report/sanitization.js';
 import { resolveExchangeDir } from './gapQueue.js';
 import {
+  assertAdditiveQueueIntegrity,
+  detectDeepOpSecOrPrivacyLeak,
+  detectOpSecOrPrivacyLeak,
+  scrubOpSecAndPrivacyText,
+  validateIncomingFpEvidence
+} from './ingestGuard.js';
+import {
   AUDIT_EXCHANGE_SCHEMA_VERSION,
   normalizeExchangeTarget,
   validateFalsePositiveProposal,
@@ -19,10 +26,17 @@ export interface FalsePositiveInboxLedger {
   fps: FalsePositiveProposal[];
 }
 
+export type FpSkipReason =
+  | 'malformed'
+  | 'privacy-leak'
+  | 'opsec-leak'
+  | 'low-signal-stub'
+  | 'unverified-claim';
+
 export interface SkippedFpEntry {
   index: number;
   fpId?: string;
-  reason: 'malformed';
+  reason: FpSkipReason;
   warning: string;
 }
 
@@ -114,6 +128,22 @@ function writeUtf8NoBomAtomic(filePath: string, content: string): void {
   }
 }
 
+const FP_KNOWN_SCHEMA_KEYS = new Set<string>([
+  'schemaVersion',
+  'fpId',
+  'sourceTool',
+  'reportedAt',
+  'auditorId',
+  'ruleId',
+  'ruleFamily',
+  'severity',
+  'reason',
+  'sanitizedSnippet',
+  'target',
+  'status',
+  'seenCount'
+]);
+
 function sanitizeFpProposal(
   proposal: FalsePositiveProposal,
   redactPaths?: readonly string[]
@@ -125,15 +155,18 @@ function sanitizeFpProposal(
       : undefined;
 
   return {
-    ...proposal,
+    schemaVersion: proposal.schemaVersion,
     fpId: sanitizeTextForWeldShield(proposal.fpId, scrubOpts),
     sourceTool: sanitizeTextForWeldShield(proposal.sourceTool, scrubOpts),
+    reportedAt: proposal.reportedAt,
     auditorId: sanitizeTextForWeldShield(proposal.auditorId, scrubOpts),
     ruleId: sanitizeTextForWeldShield(proposal.ruleId, scrubOpts),
     ruleFamily: sanitizeTextForWeldShield(proposal.ruleFamily, scrubOpts),
+    severity: proposal.severity,
     reason: sanitizeTextForWeldShield(proposal.reason, scrubOpts),
     sanitizedSnippet: sanitizeTextForWeldShield(proposal.sanitizedSnippet, scrubOpts),
     ...(sanitizedTarget !== undefined ? { target: sanitizedTarget } : {}),
+    status: proposal.status,
     seenCount: Math.max(1, proposal.seenCount)
   };
 }
@@ -316,7 +349,9 @@ export function ingestFalsePositives(options: IngestFpOptions): IngestFpResult {
     if (!validation.ok || !validation.value) {
       const maybeFpId =
         isPlainObject(raw) && typeof raw.fpId === 'string' ? raw.fpId.trim() : undefined;
-      const warning = `[WeldRelay FP WARN] Skipped malformed false-positive entry at index ${index}: ${validation.errors.join('; ')}`;
+      const warning = scrubOpSecAndPrivacyText(
+        `[WeldRelay FP WARN] Skipped malformed false-positive entry at index ${index}: ${validation.errors.join('; ')}`
+      );
       warnings.push(warning);
       skipped.push({
         index,
@@ -327,7 +362,84 @@ export function ingestFalsePositives(options: IngestFpOptions): IngestFpResult {
       continue;
     }
 
-    const sanitized = sanitizeFpProposal(validation.value, options.redactPaths);
+    const rawProposal = validation.value;
+    const rawOpSecLeak = detectDeepOpSecOrPrivacyLeak(raw, { onlyCategories: ['opsec'] });
+    if (rawOpSecLeak) {
+      const warning = scrubOpSecAndPrivacyText(
+        `[WeldRelay FP WARN] Skipped false-positive "${rawProposal.fpId}" due to opsec-leak (${rawOpSecLeak.label} in "${rawOpSecLeak.field}").`
+      );
+      warnings.push(warning);
+      skipped.push({
+        index,
+        fpId: rawProposal.fpId,
+        reason: 'opsec-leak',
+        warning
+      });
+      continue;
+    }
+
+    const extraFieldLeak = detectDeepOpSecOrPrivacyLeak(raw, {
+      ignoreTopLevelKeys: FP_KNOWN_SCHEMA_KEYS
+    });
+    if (extraFieldLeak) {
+      const skipReason: FpSkipReason =
+        extraFieldLeak.category === 'opsec' ? 'opsec-leak' : 'privacy-leak';
+      const warning = scrubOpSecAndPrivacyText(
+        `[WeldRelay FP WARN] Skipped false-positive "${rawProposal.fpId}" due to ${skipReason} (${extraFieldLeak.label} in "${extraFieldLeak.field}").`
+      );
+      warnings.push(warning);
+      skipped.push({
+        index,
+        fpId: rawProposal.fpId,
+        reason: skipReason,
+        warning
+      });
+      continue;
+    }
+
+    const sanitized = sanitizeFpProposal(rawProposal, options.redactPaths);
+    const residualLeak = detectOpSecOrPrivacyLeak({
+      fpId: sanitized.fpId,
+      sourceTool: sanitized.sourceTool,
+      auditorId: sanitized.auditorId,
+      ruleId: sanitized.ruleId,
+      ruleFamily: sanitized.ruleFamily,
+      reason: sanitized.reason,
+      sanitizedSnippet: sanitized.sanitizedSnippet,
+      target: sanitized.target
+    });
+    if (residualLeak) {
+      const skipReason: FpSkipReason =
+        residualLeak.category === 'opsec' ? 'opsec-leak' : 'privacy-leak';
+      const warning = scrubOpSecAndPrivacyText(
+        `[WeldRelay FP WARN] Skipped false-positive "${sanitized.fpId}" due to ${skipReason} (${residualLeak.label} in "${residualLeak.field}").`
+      );
+      warnings.push(warning);
+      skipped.push({
+        index,
+        fpId: sanitized.fpId,
+        reason: skipReason,
+        warning
+      });
+      continue;
+    }
+
+    const evidenceCheck = validateIncomingFpEvidence(sanitized);
+    if (!evidenceCheck.ok) {
+      const skipReason: FpSkipReason =
+        evidenceCheck.reason === 'unverified-claim' ? 'unverified-claim' : 'low-signal-stub';
+      const warning = scrubOpSecAndPrivacyText(
+        `[WeldRelay FP WARN] Skipped false-positive "${sanitized.fpId}" due to ${skipReason}: ${evidenceCheck.detail}`
+      );
+      warnings.push(warning);
+      skipped.push({
+        index,
+        fpId: sanitized.fpId,
+        reason: skipReason,
+        warning
+      });
+      continue;
+    }
     const dedupKey = normalizeDedupKey(sanitized);
     const existingIdx = fps.findIndex(
       (item) => item.fpId === sanitized.fpId || normalizeDedupKey(item) === dedupKey
@@ -360,6 +472,15 @@ export function ingestFalsePositives(options: IngestFpOptions): IngestFpResult {
     updatedAt: nowIso,
     fps: sortFpsForQueue(fps)
   };
+
+  assertAdditiveQueueIntegrity({
+    ledgerName: 'fp-inbox.json',
+    previousItems: existingInbox?.fps ?? [],
+    nextItems: nextInbox.fps,
+    getId: (fp) => fp.fpId,
+    isClosedStatus: (fp) => CLOSED_FP_STATUSES.has(fp.status),
+    getStatus: (fp) => fp.status
+  });
 
   fs.mkdirSync(exchangeDir, { recursive: true });
   writeUtf8NoBomAtomic(inboxPath, `${JSON.stringify(nextInbox, null, 2)}\n`);

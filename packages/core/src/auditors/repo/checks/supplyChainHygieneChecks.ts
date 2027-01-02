@@ -117,9 +117,21 @@ function parsePackageJson(raw: string): PackageJsonLike | null {
   }
 }
 
+/** 1-based line of the first `"key"` occurrence in the raw manifest (falls back to line 1 when raw is known). */
+function manifestKeyLine(rawText: string | undefined, key: string, section?: string): number | undefined {
+  if (rawText === undefined) return undefined;
+  const sectionIdx = section ? rawText.indexOf(JSON.stringify(section)) : -1;
+  const keyRe = new RegExp(`${JSON.stringify(key).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*:`, 'g');
+  keyRe.lastIndex = Math.max(0, sectionIdx);
+  const m = keyRe.exec(rawText) ?? (sectionIdx > 0 ? ((keyRe.lastIndex = 0), keyRe.exec(rawText)) : null);
+  if (!m) return 1;
+  return rawText.slice(0, m.index).split('\n').length;
+}
+
 export function checkPackageJsonSupplyChainOffline(
   relPath: string,
-  pkg: PackageJsonLike
+  pkg: PackageJsonLike,
+  rawText?: string
 ): { findings: AuditFinding[]; checksEvaluated: number } {
   const findings: AuditFinding[] = [];
   let checksEvaluated = 0;
@@ -141,6 +153,7 @@ export function checkPackageJsonSupplyChainOffline(
           detail: `The "${hook}" script invokes "${hit[0]}" automatically during package install, a common supply-chain execution vector.`,
           evidence: `"${hook}": "${cmd.slice(0, 120)}"`,
           filePath: relPath,
+          ...(rawText !== undefined ? { line: manifestKeyLine(rawText, hook, 'scripts') } : {}),
           recommendation: `Remove remote fetch or shell-eval commands from "${hook}" or replace with a committed, reviewed build script run explicitly.`
         });
       }
@@ -169,6 +182,7 @@ export function checkPackageJsonSupplyChainOffline(
           detail: `Dependency "${depName}" (${section}) references a mutable git/URL source without a 40-character commit SHA pin.`,
           evidence: `"${depName}": "${spec.slice(0, 120)}"`,
           filePath: relPath,
+          ...(rawText !== undefined ? { line: manifestKeyLine(rawText, depName, section) } : {}),
           recommendation: 'Install from the npm registry with an exact semver range and lockfile integrity, or pin git dependencies to a full 40-char commit SHA (#<sha>).'
         });
       }
@@ -426,11 +440,12 @@ export function createSupplyChainHygieneChecks(opts?: SupplyChainCheckOptions): 
       }
 
       for (const file of pkgFiles) {
-        const pkg = parsePackageJson(file.readText());
+        const rawManifest = file.readText();
+        const pkg = parsePackageJson(rawManifest);
         if (!pkg) continue;
         checksEvaluated++;
 
-        const offline = checkPackageJsonSupplyChainOffline(file.relPath, pkg);
+        const offline = checkPackageJsonSupplyChainOffline(file.relPath, pkg, rawManifest);
         findings.push(...offline.findings);
         checksEvaluated += offline.checksEvaluated;
 

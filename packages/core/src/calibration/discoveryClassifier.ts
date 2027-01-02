@@ -85,6 +85,7 @@ export interface DiscoveryFeedSummary {
   alreadyCoveredAliases: number;
   outOfScopeNoise: number;
   avgSignalScore: number;
+  actionableAvgSignalScore?: number;
 }
 
 export interface DiscoveryFeed {
@@ -784,6 +785,16 @@ export function classifyDiscoveryFeed(
         a.id.localeCompare(b.id)
     );
 
+  const actionableItems = items.filter(
+    (i) => i.bucket === 'NEW_AUDITOR_CANDIDATE' || i.bucket === 'EXISTING_AUDITOR_UPGRADE'
+  );
+  const actionableAvgSignalScore =
+    actionableItems.length > 0
+      ? Math.round(
+          actionableItems.reduce((sum, i) => sum + i.signalScore, 0) / actionableItems.length
+        )
+      : 0;
+
   const summary: DiscoveryFeedSummary = {
     total: items.length,
     newAuditorCandidates: items.filter((i) => i.bucket === 'NEW_AUDITOR_CANDIDATE').length,
@@ -793,7 +804,8 @@ export function classifyDiscoveryFeed(
     avgSignalScore:
       items.length > 0
         ? Math.round(items.reduce((sum, i) => sum + i.signalScore, 0) / items.length)
-        : 0
+        : 0,
+    actionableAvgSignalScore
   };
 
   return {
@@ -815,7 +827,11 @@ export function renderDiscoveryDigestMarkdown(feed: DiscoveryFeed): string {
     `- **Existing Auditor Upgrades:** ${feed.summary.existingAuditorUpgrades}`,
     `- **Already Covered (Collapsed Aliases):** ${feed.summary.alreadyCoveredAliases}`,
     `- **Out-of-Scope Noise Filtered:** ${feed.summary.outOfScopeNoise}`,
-    `- **Average Signal Score:** ${feed.summary.avgSignalScore}/100`,
+    `- **Average Signal Score (All):** ${feed.summary.avgSignalScore}/100${
+      typeof feed.summary.actionableAvgSignalScore === 'number'
+        ? ` | **Actionable-Only Average:** ${feed.summary.actionableAvgSignalScore}/100`
+        : ''
+    }`,
     ''
   ];
 

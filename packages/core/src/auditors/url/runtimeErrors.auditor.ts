@@ -6,8 +6,15 @@ export const auditor: ProdWeldUrlAuditor = {
   scope: 'url',
   tier: 'release',
   displayName: 'WeldPulse — Runtime Console, Exception & Broken Asset Auditor',
-  description: 'Detects browser console errors, uncaught JS exceptions, HTTP 4xx/5xx responses, and broken images.',
-  bugClasses: ['console-error', 'uncaught-exception', 'failed-network-request', 'broken-image'],
+  description:
+    'Detects browser console errors, uncaught JS exceptions, HTTP 4xx/5xx responses, broken images, and rendered JS placeholder glitches ([object Object], undefined, NaN).',
+  bugClasses: [
+    'console-error',
+    'uncaught-exception',
+    'failed-network-request',
+    'broken-image',
+    'live-rendered-placeholder-text'
+  ],
   async run(ctx) {
     const findings: AuditFinding[] = [];
     let checksEvaluated = 0;
@@ -75,13 +82,72 @@ export const auditor: ProdWeldUrlAuditor = {
       }
     }
 
-    // Broken images
-    checksEvaluated++;
-    const brokenImages = await ctx.page.evaluate(() => {
-      return [...document.querySelectorAll('img')]
+    // Broken images & rendered placeholder glitches ([object Object], standalone undefined / NaN)
+    checksEvaluated += 2;
+    const domHealth = await ctx.page.evaluate(() => {
+      const brokenImages = [...document.querySelectorAll('img')]
         .filter((img) => img.complete && img.naturalWidth === 0)
         .map((img) => img.getAttribute('src') ?? '(no src)');
+
+      const placeholderGlitches: string[] = [];
+      const seenGlitches = new Set<string>();
+      const OBJ_GLITCH_RE = /\[object\s+(?:Object|Promise|Undefined|Null|Array)\]/;
+      const EXACT_LEAF_GLITCH_RE =
+        /^(?:undefined|NaN|\$NaN|\$undefined|NaN%|undefined%|NaN\/100|undefinedpx)$/;
+      const INTERP_GLITCH_RE =
+        /(?:\$(?:NaN|undefined)\b|\b(?:NaN|undefined)%|\bundefinedpx\b|:\s*(?:undefined|NaN)\s*$)/;
+      const SKIP_SELECTOR =
+        'script, style, noscript, template, code, pre, textarea, input, select, svg, [aria-hidden="true"], [data-prodweld-ignore]';
+
+      if (document.body) {
+        const candidates: Element[] = [document.body, ...document.body.querySelectorAll('*')];
+        for (let i = 0; i < candidates.length && placeholderGlitches.length < 5; i++) {
+          const el = candidates[i];
+          if (!el || el.closest(SKIP_SELECTOR)) continue;
+          const st = window.getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+          const rect = el.getBoundingClientRect();
+          if (el !== document.body && rect.width < 1 && rect.height < 1) continue;
+
+          // Inspect direct text nodes only so we attribute glitches to the innermost element.
+          let directText = '';
+          for (let j = 0; j < el.childNodes.length; j++) {
+            const child = el.childNodes[j];
+            if (child && child.nodeType === 3) {
+              directText += child.nodeValue ?? '';
+            }
+          }
+          const trimmed = directText.replace(/\s+/g, ' ').trim();
+          if (!trimmed) continue;
+
+          const matchedObj = OBJ_GLITCH_RE.exec(trimmed);
+          const matchedExact = EXACT_LEAF_GLITCH_RE.test(trimmed);
+          const matchedInterp = !matchedExact && INTERP_GLITCH_RE.test(trimmed);
+          if (matchedObj || matchedExact || matchedInterp) {
+            const tag = el.tagName.toLowerCase();
+            const sample = `<${tag}>${trimmed.slice(0, 80)}</${tag}>`;
+            if (!seenGlitches.has(sample)) {
+              seenGlitches.add(sample);
+              placeholderGlitches.push(sample);
+            }
+          }
+        }
+      }
+
+      return { brokenImages, placeholderGlitches };
     });
+
+    const brokenImages: string[] = Array.isArray(domHealth)
+      ? domHealth
+      : Array.isArray((domHealth as { brokenImages?: unknown } | null)?.brokenImages)
+        ? ((domHealth as { brokenImages: string[] }).brokenImages)
+        : [];
+    const placeholderGlitches: string[] =
+      !Array.isArray(domHealth) &&
+      Array.isArray((domHealth as { placeholderGlitches?: unknown } | null)?.placeholderGlitches)
+        ? ((domHealth as { placeholderGlitches: string[] }).placeholderGlitches)
+        : [];
+
     for (const [idx, src] of brokenImages.entries()) {
       findings.push({
         id: `runtime-broken-img-${idx}`,
@@ -93,6 +159,22 @@ export const auditor: ProdWeldUrlAuditor = {
         evidence: `src="${src}"`,
         url: ctx.url,
         recommendation: 'Fix the image asset path or remove the broken element.'
+      });
+    }
+
+    for (const [idx, glitch] of placeholderGlitches.entries()) {
+      findings.push({
+        id: `runtime-placeholder-glitch-${idx}`,
+        auditorId: 'runtime-errors',
+        bugClass: 'live-rendered-placeholder-text',
+        severity: 'P1',
+        title: 'Raw JavaScript placeholder text rendered in live UI',
+        detail:
+          'Visible page content contains an unformatted JavaScript serialization or missing-value glitch ([object Object], undefined, or NaN), indicating broken template interpolation or numeric formatting.',
+        evidence: glitch,
+        url: ctx.url,
+        recommendation:
+          'Guard nullable fields with explicit fallbacks, format objects before rendering, and validate numeric values with Number.isFinite() before display.'
       });
     }
 

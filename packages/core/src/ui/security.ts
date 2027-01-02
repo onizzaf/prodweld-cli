@@ -13,7 +13,7 @@ export const DEFAULT_MAX_JSON_BYTES = 32_768;
 const LOOPBACK_REMOTE_ADDRS = new Set<string>(['127.0.0.1', '::ffff:127.0.0.1', '::1']);
 
 export const STRICT_CSP =
-  "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+  "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'self'; frame-src 'self' http://127.0.0.1:4179 http://localhost:4179; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 export interface DashboardSession {
   sessionId: string;
@@ -126,9 +126,9 @@ export function assertOriginAndFetchMetadata(
     }
   }
 
-  if (isMutating) {
-    const expectedOrigin = `http://127.0.0.1:${boundPort}`;
-    const rawOrigin = req.headers.origin;
+  const expectedOrigin = `http://127.0.0.1:${boundPort}`;
+  const rawOrigin = req.headers.origin;
+  if (isMutating || rawOrigin !== undefined) {
     if (typeof rawOrigin !== 'string') {
       throw new DashboardHttpError(403, `Invalid Origin header. Expected ${expectedOrigin}.`);
     }

@@ -3156,6 +3156,9 @@ export async function runAudit(options: RunAuditOptions): Promise<AuditReport> {
     hasRepoPath: Boolean(options.repoPath),
     hasUrl: Boolean(options.url),
     hasStaticDir: Boolean(options.staticDir),
+    liveSurfaceAudited: activeResults.some(
+      (r) => r.scope === 'url' && (r.status === 'PASS' || r.status === 'FAIL')
+    ),
     repoFilePaths: scannedFilesList.map((f) => f.relPath)
   });
   summary.scopeCoverageTier = scopeCoverage.tier;

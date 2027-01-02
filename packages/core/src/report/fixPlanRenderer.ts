@@ -1,12 +1,7 @@
 import type { AuditFinding, AuditReport, FindingSeverity } from '../types.js';
 import { formatComplianceTags } from './complianceMap.js';
+import { groupFindingsForHumanView } from './findingGrouping.js';
 import { buildVirtualPatchPlan, renderVirtualPatchMarkdownSection } from '../loops/virtualPatchPlanner.js';
-
-const SEVERITY_ORDER: Record<FindingSeverity, number> = {
-  P0: 0,
-  P1: 1,
-  P2: 2
-};
 
 const SEVERITY_SECTION_TITLES: Record<FindingSeverity, string> = {
   P0: 'P0 Blockers (Fix Immediately Before Deploy)',
@@ -107,7 +102,11 @@ export function renderCursorClaudeFixPlan(report: AuditReport): string {
         summary.categorySubscores.accessibilityMobile,
         summary.categorySubscores.launchPerf
       ]
-        .map((s) => `${s.label}: ${s.score}/100 (${s.grade}${s.unverified ? ' · Unverified' : ''})`)
+        .map((s) =>
+          !s.unverified && (s.notRun || s.score === null || s.grade === null)
+            ? `${s.label}: N/A (not run — ${s.notRunReason ?? 'no auditor for this category executed'})`
+            : `${s.label}: ${s.score ?? 0}/100 (${s.grade ?? 'F'}${s.unverified ? ' · Unverified' : ''})`
+        )
         .join(' · ')}`
     : null;
 
@@ -117,7 +116,7 @@ export function renderCursorClaudeFixPlan(report: AuditReport): string {
     `- ${targetMeta.join(' | ')}`,
     `- **Score:** ${summary.score}/100 (Grade ${summary.grade}) | **Status:** ${summary.status} | **Tier:** ${report.tier.toUpperCase()}`,
     ...(subscoresLine ? [subscoresLine] : []),
-    `- **Findings:** ${summary.p0Count} P0 · ${summary.p1Count} P1 · ${summary.p2Count} P2 | **Checks Evaluated:** ${summary.totalChecksEvaluated} | **Auditors Run:** ${summary.auditorsRun}`,
+    `- **Findings:** ${summary.p0Count} P0 · ${summary.p1Count} P1 · ${summary.p2Count} P2 | **Checks Evaluated:** ${summary.totalChecksEvaluated} | **Auditors Executed:** ${summary.auditorsPassed + summary.auditorsFailed} of ${summary.auditorsRun} (${summary.auditorsSkipped} skipped)`,
     `- **Generated:** ${timestamp} UTC`,
     ''
   ].join('\n');
@@ -146,19 +145,26 @@ export function renderCursorClaudeFixPlan(report: AuditReport): string {
       ''
     ].join('\n');
   } else {
-    const sorted = [...report.findings].sort(
-      (a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]
-    );
+    const grouped = groupFindingsForHumanView(report.findings, { maxPerClass: 3 });
     const sections: string[] = ['## Prioritized Remediation Tasks', ''];
     let taskNumber = 1;
 
     for (const severity of ['P0', 'P1', 'P2'] as const) {
-      const group = sorted.filter((f) => f.severity === severity);
-      if (group.length === 0) continue;
-      sections.push(`### ${SEVERITY_SECTION_TITLES[severity]} (${group.length})`, '');
-      for (const finding of group) {
-        sections.push(renderTaskBlock(finding, taskNumber));
-        taskNumber += 1;
+      const sevGroups = grouped.filter((g) => g.severity === severity);
+      if (sevGroups.length === 0) continue;
+      const totalInSev = sevGroups.reduce((sum, g) => sum + g.totalCount, 0);
+      sections.push(`### ${SEVERITY_SECTION_TITLES[severity]} (${totalInSev})`, '');
+      for (const g of sevGroups) {
+        for (const finding of g.shownFindings) {
+          sections.push(renderTaskBlock(finding, taskNumber));
+          taskNumber += 1;
+        }
+        if (g.hiddenCount > 0) {
+          sections.push(
+            `> **Grouped summary (${g.severity} · \`${g.bugClass}\`):** ${g.summarySuffix} — re-run with \`--verbose\` to expand all locations.`,
+            ''
+          );
+        }
       }
     }
 

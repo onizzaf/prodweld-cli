@@ -544,12 +544,21 @@ export type AuditScoreCategoryKey =
 export interface AuditCategorySubscore {
   key: AuditScoreCategoryKey;
   label: string;
-  score: number;
-  grade: 'A' | 'B' | 'C' | 'D' | 'F';
+  /** Numeric 0–100 score when the category ran (or had findings); `null` when `notRun: true`. */
+  score: number | null;
+  /** Letter grade when the category ran (or had findings); `null` when `notRun: true`. */
+  grade: 'A' | 'B' | 'C' | 'D' | 'F' | null;
   p0Count: number;
   p1Count: number;
   p2Count: number;
   unverified?: boolean;
+  /**
+   * True when no auditor that owns this category executed in this run (and the category has no findings).
+   * Both `score` and `grade` are `null`, and renderers must show "N/A".
+   */
+  notRun?: boolean;
+  /** Plain-language reason shown next to an N/A category (e.g. which tier or flag would cover it). */
+  notRunReason?: string;
 }
 
 export interface AuditCategorySubscores {
@@ -578,6 +587,7 @@ export interface AuditReportSummary {
   compoundChainCount?: number;
   p0ChainCount?: number;
   corroboratedRootCauseCount?: number;
+  corroboratedDuplicatesMerged?: number;
   liveConfirmedChainCount?: number;
   chainZeroStatus?: 'PASS' | 'BLOCKED';
   keystoneFixCount?: number;
@@ -605,6 +615,25 @@ export interface AdaptiveCalibrationAuditTrail {
   loadedFpCount: number;
 }
 
+export interface BaselineEvaluationSummary {
+  mode: 'check' | 'update';
+  filePath: string;
+  passed: boolean;
+  verdict: 'PASS' | 'FAIL';
+  totalFindings: number;
+  baselinedCount: number;
+  baselinedP1Count: number;
+  baselinedP2Count: number;
+  newFindingsCount: number;
+  newP0Count: number;
+  newP1Count: number;
+  newP2Count: number;
+  p0RailProtectedCount: number;
+  blockingNewOrP0ChainCount: number;
+  storedCount?: number;
+  prunedCount?: number;
+}
+
 export interface WarmContextHandle {
   files: RepoFileEntry[];
   productionFiles: RepoFileEntry[];
@@ -629,6 +658,7 @@ export interface AuditReport {
   overturnedFindings?: AuditFinding[];
   suppressedFindings?: SuppressedFindingRecord[];
   adaptiveCalibration?: AdaptiveCalibrationAuditTrail;
+  baseline?: BaselineEvaluationSummary;
   compoundChains?: CompoundExploitChain[];
   featureImpacts?: FeatureImpactSummary[];
   keystoneFixes?: KeystoneFixRecommendation[];

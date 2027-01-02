@@ -22,6 +22,10 @@ import {
 import { fetchArcBeaconSummary } from '../feeds/cweTrendFeed.js';
 import { loadOrRefreshWarmContext } from '../mcp/warmContextCache.js';
 import { runBridgeKnowledgePass } from '../exchange/bridgeSync.js';
+import {
+  loadWeldBenchCandidatesInbox,
+  sortWeldBenchCandidates
+} from '../exchange/weldBenchCandidatesQueue.js';
 import { buildRuleCatalog, resolveRuleFamily } from '../exchange/catalog.js';
 import {
   buildAndWriteDiscoveryFeed,
@@ -77,15 +81,37 @@ import {
 } from '../loops/blindSpotScaffold.js';
 import { FeedHarvestManager } from './feedHarvestManager.js';
 import {
+  addEvoLabRosterTargetLocal,
+  clearEvoLabFailedRunsLocal,
+  EvoLabTournamentWatchManager,
+  getEvoLabArenaLauncherReadiness,
   getEvoLabOverview,
+  getEvoLabRosterPool,
   ingestEvoLabStagingToBridge,
+  initEvoLabHubLocal,
+  launchEvoLabArenaHunt,
+  promoteEvoLabChampionLocal,
   readEvoLabDeliverable,
+  reconcileEvoLabHuntsLocal,
+  retryEvoLabFailedRunsLocal,
+  getMineFreshWildJobStatusLocal,
+  mineFreshWildReposLocal,
+  rotateEvoLabSeasonLocal,
   saveEvoLabRunnerConfig,
+  setEvoLabAutoRotateSeasonLocal,
   syncEvoLabFeedsLocal,
-  toggleEvoLabPauseLocal
+  tickEvoLabTournamentLocal,
+  toggleEvoLabPauseLocal,
+  unlockEvoLabNewCycleLocal
 } from './evoLabService.js';
 import { EvoLabZeroQuotaRunner } from './evoLabZeroQuotaRunner.js';
-import type { EvoLabOverviewResponse, EvoLabRunnerEngine } from './contract.js';
+import { SitePolishManager } from './sitePolishService.js';
+import type {
+  EvoLabArenaModelTier,
+  EvoLabArenaTargetMode,
+  EvoLabOverviewResponse,
+  EvoLabRunnerEngine
+} from './contract.js';
 import {
   FORGE_MEGA_AUDITOR_DESCRIPTIONS,
   FORGE_MEGA_AUDITOR_MAP
@@ -523,6 +549,8 @@ export async function startDashboardServer(
       isolateCalibrationWrites: Boolean(options.exchangeDir) && exchangeOutsideWorkspace
     });
   const evoLabBaseDir = options.evoLabBaseDir;
+  const evoLabExecNodeFn = options.evoLabExecNodeFn;
+  const evoLabWatchManager = new EvoLabTournamentWatchManager();
   const evoLabRunner =
     options.evoLabRunner ??
     new EvoLabZeroQuotaRunner({
@@ -531,14 +559,31 @@ export async function startDashboardServer(
       workspaceRoot: effectiveWorkspaceRoot,
       exchangeDir
     });
+  const sitePolishManager =
+    options.sitePolishManager ??
+    new SitePolishManager({
+      ...(options.sitePolishRepoDir ? { repoDir: options.sitePolishRepoDir } : {})
+    });
   const enrichEvoLabOverview = (overview: EvoLabOverviewResponse): EvoLabOverviewResponse => {
     let roster: EvoLabOverviewResponse['roster'] = [];
+    let rosterPool: EvoLabOverviewResponse['rosterPool'] = null;
     let history: EvoLabOverviewResponse['history'] = [];
+    let arenaLauncher: EvoLabOverviewResponse['arenaLauncher'];
     if (overview.available) {
       try {
         roster = evoLabRunner.getRoster(overview.activeHubSlug ?? undefined);
       } catch {
         roster = [];
+      }
+      try {
+        rosterPool = getEvoLabRosterPool(overview.activeHubSlug ?? undefined, {
+          ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {}),
+          workspaceRoot: effectiveWorkspaceRoot,
+          exchangeDir,
+          ...(evoLabExecNodeFn ? { execNodeFn: evoLabExecNodeFn } : {})
+        });
+      } catch {
+        rosterPool = null;
       }
       if (overview.activeHubSlug) {
         try {
@@ -547,12 +592,31 @@ export async function startDashboardServer(
           history = [];
         }
       }
+      arenaLauncher = getEvoLabArenaLauncherReadiness({
+        ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {}),
+        ...(evoLabExecNodeFn ? { execNodeFn: evoLabExecNodeFn } : {})
+      });
+    }
+    let goldMineJob: EvoLabOverviewResponse['goldMineJob'] = null;
+    try {
+      goldMineJob = getMineFreshWildJobStatusLocal({
+        stateDir: store.getDataDir(),
+        workspaceRoot: effectiveWorkspaceRoot,
+        exchangeDir,
+        ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {})
+      }).job;
+    } catch {
+      goldMineJob = null;
     }
     return {
       ...overview,
       roster,
+      ...(rosterPool ? { rosterPool } : {}),
       runJob: evoLabRunner.getStatus(),
+      watchState: evoLabWatchManager.getState(),
+      ...(goldMineJob ? { goldMineJob } : {}),
       engineReadiness: evoLabRunner.getEngineReadiness(),
+      ...(arenaLauncher ? { arenaLauncher } : {}),
       history
     };
   };
@@ -926,6 +990,30 @@ export async function startDashboardServer(
         blockPrivateTargets
       };
       sendJson(res, 200, payload);
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/local-xray-health') {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1200);
+      try {
+        const probe = await fetch('http://127.0.0.1:4179/api/health', {
+          signal: controller.signal,
+          cache: 'no-store'
+        });
+        if (probe.ok) {
+          const data = (await probe.json()) as { ok?: unknown; app?: unknown };
+          if (data && data.ok === true && data.app === 'prodweld-xray') {
+            sendJson(res, 200, { available: true, url: 'http://127.0.0.1:4179/' });
+            return;
+          }
+        }
+      } catch {
+        // Local companion viewer not running.
+      } finally {
+        clearTimeout(timer);
+      }
+      sendJson(res, 200, { available: false, url: null });
       return;
     }
 
@@ -1943,6 +2031,11 @@ export async function startDashboardServer(
       const openFalsePositivesCount = (fpInbox?.fps ?? []).filter(
         (fp) => fp.status === 'open'
       ).length;
+      const wbInbox = loadWeldBenchCandidatesInbox(exchangeDir);
+      const weldBenchCandidates = sortWeldBenchCandidates(wbInbox.candidates);
+      const openWeldBenchCandidatesCount = weldBenchCandidates.filter(
+        (c) => c.status !== 'promoted' && c.status !== 'rejected'
+      ).length;
       const backlogPath = path.join(exchangeDir, 'GAP_BACKLOG.md');
       const backlogMarkdown = fs.existsSync(backlogPath)
         ? fs.readFileSync(backlogPath, 'utf8')
@@ -1964,6 +2057,7 @@ export async function startDashboardServer(
           openGaps,
           promotedGaps,
           openFalsePositivesCount,
+          openWeldBenchCandidatesCount,
           weldLabCatchRate: loops.weldLab.recallCatchRate ?? null,
           osvKevStatus: formatOsvKevStatus(loops),
           virtualPatchCount: loops.patches.virtualPatchCount
@@ -1973,7 +2067,8 @@ export async function startDashboardServer(
         aliases: aliasesLedger.mappings,
         backlogMarkdown,
         loops,
-        coverageGaps
+        coverageGaps,
+        weldBenchCandidates
       };
       sendJson(res, 200, payload);
       return;
@@ -2459,12 +2554,19 @@ export async function startDashboardServer(
       });
       const payload: import('./contract.js').BridgeSyncResponse = {
         ok: result.ok,
+        exitCode: result.exitCode,
         status: result.status,
         ranAt: result.ranAt,
         durationMs: result.durationMs,
         sourcesScanned: result.sourcesScanned,
+        ingestedNew: result.ingestedNew,
+        duplicatesSkipped: result.duplicatesSkipped,
+        rejectedInvalid: result.rejectedInvalid,
+        quarantined: result.quarantined,
+        fileErrors: result.fileErrors,
         gaps: result.gaps,
         fps: result.fps,
+        weldbench: result.weldbench,
         outputLines: result.outputLines,
         feed: result.feed
       };
@@ -2509,7 +2611,8 @@ export async function startDashboardServer(
       }
       const payload = syncEvoLabFeedsLocal(hubSlug, {
         stateDir: store.getDataDir(),
-        ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {})
+        ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {}),
+        ...(evoLabExecNodeFn ? { execNodeFn: evoLabExecNodeFn } : {})
       });
       sendJson(res, 200, { ...payload, overview: enrichEvoLabOverview(payload.overview) });
       return;
@@ -2525,7 +2628,8 @@ export async function startDashboardServer(
       }
       const payload = toggleEvoLabPauseLocal(hubSlug, body.paused, {
         stateDir: store.getDataDir(),
-        ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {})
+        ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {}),
+        ...(evoLabExecNodeFn ? { execNodeFn: evoLabExecNodeFn } : {})
       });
       sendJson(res, 200, { ...payload, overview: enrichEvoLabOverview(payload.overview) });
       return;
@@ -2550,10 +2654,15 @@ export async function startDashboardServer(
       requireOperatorSession(req);
       const body = await readJsonBodyWithinLimit<unknown>(req);
       const runnerConfig = saveEvoLabRunnerConfig(store.getDataDir(), body);
+      const arenaLauncher = getEvoLabArenaLauncherReadiness({
+        ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {}),
+        ...(evoLabExecNodeFn ? { execNodeFn: evoLabExecNodeFn } : {})
+      });
       sendJson(res, 200, {
         ok: true,
         runnerConfig,
-        engineReadiness: evoLabRunner.getEngineReadiness()
+        engineReadiness: evoLabRunner.getEngineReadiness(),
+        arenaLauncher
       });
       return;
     }
@@ -2626,6 +2735,552 @@ export async function startDashboardServer(
       requireOperatorSession(req);
       const job = evoLabRunner.cancel();
       sendJson(res, 200, { ok: true, job });
+      return;
+    }
+
+    // /api/evo-lab/launch-arena (POST: operator-only 1-click full 3-round arena hunt launcher)
+    if (method === 'POST' && pathname === '/api/evo-lab/launch-arena') {
+      requireOperatorSession(req);
+      const body = await readJsonBodyWithinLimit<{
+        hubSlug?: unknown;
+        lineageId?: unknown;
+        targetMode?: unknown;
+        targetSlug?: unknown;
+        localRepoPath?: unknown;
+        model?: unknown;
+        dryRun?: unknown;
+      }>(req);
+      const hubSlug = readRequiredString(body.hubSlug, 'hubSlug');
+      const targetModeRaw = readRequiredString(body.targetMode, 'targetMode');
+      if (targetModeRaw !== 'roster' && targetModeRaw !== 'local') {
+        throw new DashboardHttpError(400, 'targetMode must be "roster" or "local".');
+      }
+      const targetMode = targetModeRaw as EvoLabArenaTargetMode;
+      if (body.lineageId !== undefined && typeof body.lineageId !== 'string') {
+        throw new DashboardHttpError(400, 'lineageId must be a string when provided.');
+      }
+      if (body.targetSlug !== undefined && typeof body.targetSlug !== 'string') {
+        throw new DashboardHttpError(400, 'targetSlug must be a string when provided.');
+      }
+      if (body.localRepoPath !== undefined && typeof body.localRepoPath !== 'string') {
+        throw new DashboardHttpError(400, 'localRepoPath must be a string when provided.');
+      }
+      if (
+        body.model !== undefined &&
+        body.model !== 'local-ollama' &&
+        body.model !== 'pro' &&
+        body.model !== 'flash'
+      ) {
+        throw new DashboardHttpError(
+          400,
+          'model must be "local-ollama", "pro", or "flash" when provided.'
+        );
+      }
+      if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') {
+        throw new DashboardHttpError(400, 'dryRun must be a boolean when provided.');
+      }
+      const payload = launchEvoLabArenaHunt(
+        {
+          hubSlug,
+          targetMode,
+          ...(typeof body.lineageId === 'string' && body.lineageId.trim()
+            ? { lineageId: body.lineageId.trim() }
+            : {}),
+          ...(typeof body.targetSlug === 'string' && body.targetSlug.trim()
+            ? { targetSlug: body.targetSlug.trim() }
+            : {}),
+          ...(typeof body.localRepoPath === 'string' && body.localRepoPath.trim()
+            ? { localRepoPath: body.localRepoPath.trim() }
+            : {}),
+          ...(body.model !== undefined ? { model: body.model as EvoLabArenaModelTier } : {}),
+          ...(body.dryRun !== undefined ? { dryRun: body.dryRun } : {})
+        },
+        {
+          stateDir: store.getDataDir(),
+          ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {}),
+          ...(evoLabExecNodeFn ? { execNodeFn: evoLabExecNodeFn } : {})
+        }
+      );
+      sendJson(res, payload.hunt.dryRun ? 200 : 201, {
+        ...payload,
+        overview: enrichEvoLabOverview(payload.overview)
+      });
+      return;
+    }
+
+    // /api/evo-lab/reconcile-hunts (POST: operator-only live arena hunt reconciliation + feed refresh)
+    if (method === 'POST' && pathname === '/api/evo-lab/reconcile-hunts') {
+      requireOperatorSession(req);
+      const body = await readJsonBodyWithinLimit<{ hubSlug?: unknown }>(req);
+      const hubSlug = readRequiredString(body.hubSlug, 'hubSlug');
+      const payload = reconcileEvoLabHuntsLocal(hubSlug, {
+        stateDir: store.getDataDir(),
+        workspaceRoot: effectiveWorkspaceRoot,
+        exchangeDir,
+        skipCliAutoIngest: true,
+        ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {}),
+        ...(evoLabExecNodeFn ? { execNodeFn: evoLabExecNodeFn } : {})
+      });
+      let autoIngested: { gapsNew: number; fpsNew: number; weldbenchNew: number; filesScanned: number } | null = null;
+      if ((payload.affected ?? 0) > 0) {
+        try {
+          const ingestRes = await ingestEvoLabStagingToBridge(hubSlug, effectiveWorkspaceRoot, {
+            exchangeDir,
+            ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {})
+          });
+          if (ingestRes.status === 'COMPLETED') {
+            autoIngested = {
+              gapsNew: ingestRes.gaps.ingestedNew,
+              fpsNew: ingestRes.fps.ingestedNew,
+              weldbenchNew: ingestRes.weldbench?.ingestedNew ?? 0,
+              filesScanned: ingestRes.filesScanned
+            };
+          }
+        } catch {
+          // Non-fatal best-effort additive ingest
+        }
+      }
+      sendJson(res, 200, {
+        ...payload,
+        ...(autoIngested ? { autoIngested } : {}),
+        overview: enrichEvoLabOverview(payload.overview)
+      });
+      return;
+    }
+
+    // /api/evo-lab/tick-tournament (POST: operator-only Darwinian tournament orchestration tick)
+    if (method === 'POST' && pathname === '/api/evo-lab/tick-tournament') {
+      requireOperatorSession(req);
+      const body = await readJsonBodyWithinLimit<{
+        hubSlug?: unknown;
+        model?: unknown;
+        maxConcurrent?: unknown;
+        dryRun?: unknown;
+      }>(req);
+      const hubSlug = readRequiredString(body.hubSlug, 'hubSlug');
+      if (
+        body.model !== undefined &&
+        body.model !== 'local-ollama' &&
+        body.model !== 'pro' &&
+        body.model !== 'flash'
+      ) {
+        throw new DashboardHttpError(
+          400,
+          'model must be "local-ollama", "pro", or "flash" when provided.'
+        );
+      }
+      if (
+        body.maxConcurrent !== undefined &&
+        (typeof body.maxConcurrent !== 'number' || !Number.isInteger(body.maxConcurrent))
+      ) {
+        throw new DashboardHttpError(400, 'maxConcurrent must be an integer between 1 and 4.');
+      }
+      if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') {
+        throw new DashboardHttpError(400, 'dryRun must be a boolean when provided.');
+      }
+      const payload = tickEvoLabTournamentLocal(
+        {
+          hubSlug,
+          ...(body.model !== undefined ? { model: body.model as EvoLabArenaModelTier } : {}),
+          ...(typeof body.maxConcurrent === 'number' ? { maxConcurrent: body.maxConcurrent } : {}),
+          ...(body.dryRun !== undefined ? { dryRun: body.dryRun } : {})
+        },
+        {
+          stateDir: store.getDataDir(),
+          workspaceRoot: effectiveWorkspaceRoot,
+          exchangeDir,
+          skipCliAutoIngest: true,
+          ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {}),
+          ...(evoLabExecNodeFn ? { execNodeFn: evoLabExecNodeFn } : {})
+        }
+      );
+      let autoIngested: { gapsNew: number; fpsNew: number; weldbenchNew: number; filesScanned: number } | null = null;
+      if (!payload.dryRun && (payload.reconciledCount > 0 || payload.planAction === 'COMPLETE_CYCLE')) {
+        try {
+          const ingestRes = await ingestEvoLabStagingToBridge(hubSlug, effectiveWorkspaceRoot, {
+            exchangeDir,
+            ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {})
+          });
+          if (ingestRes.status === 'COMPLETED') {
+            autoIngested = {
+              gapsNew: ingestRes.gaps.ingestedNew,
+              fpsNew: ingestRes.fps.ingestedNew,
+              weldbenchNew: ingestRes.weldbench?.ingestedNew ?? 0,
+              filesScanned: ingestRes.filesScanned
+            };
+          }
+        } catch {
+          // Non-fatal best-effort additive ingest
+        }
+      }
+      sendJson(res, 200, {
+        ...payload,
+        ...(autoIngested ? { autoIngested } : {}),
+        overview: enrichEvoLabOverview(payload.overview)
+      });
+      return;
+    }
+
+    // /api/evo-lab/new-cycle (POST: operator-only unlock next Darwinian breeding cycle)
+    if (method === 'POST' && pathname === '/api/evo-lab/new-cycle') {
+      requireOperatorSession(req);
+      const body = await readJsonBodyWithinLimit<{ hubSlug?: unknown }>(req);
+      const hubSlug = readRequiredString(body.hubSlug, 'hubSlug');
+      const payload = unlockEvoLabNewCycleLocal(hubSlug, {
+        stateDir: store.getDataDir(),
+        ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {}),
+        ...(evoLabExecNodeFn ? { execNodeFn: evoLabExecNodeFn } : {})
+      });
+      sendJson(res, 200, { ...payload, overview: enrichEvoLabOverview(payload.overview) });
+      return;
+    }
+
+    // /api/evo-lab/watch-status (GET: authenticated)
+    if (method === 'GET' && pathname === '/api/evo-lab/watch-status') {
+      requireAuthenticatedSession(req, false);
+      sendJson(res, 200, evoLabWatchManager.getState());
+      return;
+    }
+
+    // /api/evo-lab/watch-start (POST: operator-only continuous Darwinian tournament autopilot)
+    if (method === 'POST' && pathname === '/api/evo-lab/watch-start') {
+      requireOperatorSession(req);
+      const body = await readJsonBodyWithinLimit<{
+        hubSlug?: unknown;
+        model?: unknown;
+        maxConcurrent?: unknown;
+        intervalSec?: unknown;
+        maxTicks?: unknown;
+      }>(req);
+      const hubSlug = readRequiredString(body.hubSlug, 'hubSlug');
+      if (
+        body.model !== undefined &&
+        body.model !== 'local-ollama' &&
+        body.model !== 'pro' &&
+        body.model !== 'flash'
+      ) {
+        throw new DashboardHttpError(
+          400,
+          'model must be "local-ollama", "pro", or "flash" when provided.'
+        );
+      }
+      if (
+        body.maxConcurrent !== undefined &&
+        (typeof body.maxConcurrent !== 'number' || !Number.isInteger(body.maxConcurrent))
+      ) {
+        throw new DashboardHttpError(400, 'maxConcurrent must be an integer between 1 and 4.');
+      }
+      if (
+        body.intervalSec !== undefined &&
+        (typeof body.intervalSec !== 'number' || !Number.isInteger(body.intervalSec))
+      ) {
+        throw new DashboardHttpError(400, 'intervalSec must be an integer between 3 and 3600.');
+      }
+      if (
+        body.maxTicks !== undefined &&
+        (typeof body.maxTicks !== 'number' || !Number.isInteger(body.maxTicks))
+      ) {
+        throw new DashboardHttpError(400, 'maxTicks must be an integer between 1 and 200.');
+      }
+      const watch = evoLabWatchManager.start(
+        {
+          hubSlug,
+          ...(body.model !== undefined ? { model: body.model as EvoLabArenaModelTier } : {}),
+          ...(typeof body.maxConcurrent === 'number' ? { maxConcurrent: body.maxConcurrent } : {}),
+          ...(typeof body.intervalSec === 'number' ? { intervalSec: body.intervalSec } : {}),
+          ...(typeof body.maxTicks === 'number' ? { maxTicks: body.maxTicks } : {})
+        },
+        {
+          stateDir: store.getDataDir(),
+          workspaceRoot: effectiveWorkspaceRoot,
+          exchangeDir,
+          ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {}),
+          ...(evoLabExecNodeFn ? { execNodeFn: evoLabExecNodeFn } : {})
+        }
+      );
+      const rawOverview = getEvoLabOverview({
+        stateDir: store.getDataDir(),
+        ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {}),
+        hubSlug: watch.hubSlug ?? hubSlug
+      });
+      sendJson(res, 202, {
+        ok: true,
+        message: `Started Darwinian tournament autopilot on "${watch.hubSlug}" (${watch.model}, maxTicks=${watch.maxTicks}).`,
+        watch,
+        overview: enrichEvoLabOverview(rawOverview)
+      });
+      return;
+    }
+
+    // /api/evo-lab/watch-stop (POST: operator-only stop continuous tournament autopilot)
+    if (method === 'POST' && pathname === '/api/evo-lab/watch-stop') {
+      requireOperatorSession(req);
+      const watch = await evoLabWatchManager.stopAndWait();
+      sendJson(res, 200, {
+        ok: true,
+        message: 'Tournament autopilot stopped.',
+        watch
+      });
+      return;
+    }
+
+    // /api/evo-lab/retry-failed (POST: operator-only re-enable FAILED runs for respawn)
+    if (method === 'POST' && pathname === '/api/evo-lab/retry-failed') {
+      requireOperatorSession(req);
+      const body = await readJsonBodyWithinLimit<{ hubSlug?: unknown }>(req);
+      const hubSlug = readRequiredString(body.hubSlug, 'hubSlug');
+      const payload = retryEvoLabFailedRunsLocal(hubSlug, {
+        stateDir: store.getDataDir(),
+        ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {}),
+        ...(evoLabExecNodeFn ? { execNodeFn: evoLabExecNodeFn } : {})
+      });
+      sendJson(res, 200, { ...payload, overview: enrichEvoLabOverview(payload.overview) });
+      return;
+    }
+
+    // /api/evo-lab/clear-failed (POST: operator-only archive FAILED runs cleanly)
+    if (method === 'POST' && pathname === '/api/evo-lab/clear-failed') {
+      requireOperatorSession(req);
+      const body = await readJsonBodyWithinLimit<{ hubSlug?: unknown }>(req);
+      const hubSlug = readRequiredString(body.hubSlug, 'hubSlug');
+      const payload = clearEvoLabFailedRunsLocal(hubSlug, {
+        stateDir: store.getDataDir(),
+        ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {}),
+        ...(evoLabExecNodeFn ? { execNodeFn: evoLabExecNodeFn } : {})
+      });
+      sendJson(res, 200, { ...payload, overview: enrichEvoLabOverview(payload.overview) });
+      return;
+    }
+
+    // /api/evo-lab/promote-champion (POST: operator-only graduate proven hub Champion to global/target hub)
+    if (method === 'POST' && pathname === '/api/evo-lab/promote-champion') {
+      requireOperatorSession(req);
+      const body = await readJsonBodyWithinLimit<{
+        fromHub?: unknown;
+        toHub?: unknown;
+        lineageId?: unknown;
+        dryRun?: unknown;
+      }>(req);
+      const fromHub = readRequiredString(body.fromHub, 'fromHub');
+      if (body.toHub !== undefined && typeof body.toHub !== 'string') {
+        throw new DashboardHttpError(400, 'toHub must be a string when provided.');
+      }
+      if (body.lineageId !== undefined && typeof body.lineageId !== 'string') {
+        throw new DashboardHttpError(400, 'lineageId must be a string when provided.');
+      }
+      if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') {
+        throw new DashboardHttpError(400, 'dryRun must be a boolean when provided.');
+      }
+      const payload = promoteEvoLabChampionLocal(
+        {
+          fromHub,
+          ...(typeof body.toHub === 'string' && body.toHub.trim() ? { toHub: body.toHub.trim() } : {}),
+          ...(typeof body.lineageId === 'string' && body.lineageId.trim()
+            ? { lineageId: body.lineageId.trim() }
+            : {}),
+          ...(typeof body.dryRun === 'boolean' ? { dryRun: body.dryRun } : {})
+        },
+        {
+          stateDir: store.getDataDir(),
+          ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {}),
+          ...(evoLabExecNodeFn ? { execNodeFn: evoLabExecNodeFn } : {})
+        }
+      );
+      sendJson(res, 200, { ...payload, overview: enrichEvoLabOverview(payload.overview) });
+      return;
+    }
+
+    // /api/evo-lab/init-hub (POST: operator-only create & initialize a new scoped Evolution Lab hub)
+    if (method === 'POST' && pathname === '/api/evo-lab/init-hub') {
+      requireOperatorSession(req);
+      const body = await readJsonBodyWithinLimit<{
+        hubSlug?: unknown;
+        benchmarkMode?: unknown;
+        maxConcurrent?: unknown;
+        maxCycles?: unknown;
+        model?: unknown;
+      }>(req);
+      const hubSlug = readRequiredString(body.hubSlug, 'hubSlug');
+      if (
+        body.benchmarkMode !== undefined &&
+        body.benchmarkMode !== 'paired-dev-holdout' &&
+        body.benchmarkMode !== 'rotating'
+      ) {
+        throw new DashboardHttpError(
+          400,
+          'benchmarkMode must be "paired-dev-holdout" or "rotating" when provided.'
+        );
+      }
+      if (
+        body.maxConcurrent !== undefined &&
+        (typeof body.maxConcurrent !== 'number' || !Number.isInteger(body.maxConcurrent))
+      ) {
+        throw new DashboardHttpError(400, 'maxConcurrent must be an integer between 1 and 4.');
+      }
+      if (
+        body.maxCycles !== undefined &&
+        (typeof body.maxCycles !== 'number' || !Number.isInteger(body.maxCycles))
+      ) {
+        throw new DashboardHttpError(400, 'maxCycles must be an integer between 1 and 10.');
+      }
+      if (
+        body.model !== undefined &&
+        body.model !== 'local-ollama' &&
+        body.model !== 'pro' &&
+        body.model !== 'flash'
+      ) {
+        throw new DashboardHttpError(
+          400,
+          'model must be "local-ollama", "pro", or "flash" when provided.'
+        );
+      }
+      const payload = initEvoLabHubLocal(
+        {
+          hubSlug,
+          ...(body.benchmarkMode !== undefined
+            ? { benchmarkMode: body.benchmarkMode as 'paired-dev-holdout' | 'rotating' }
+            : {}),
+          ...(typeof body.maxConcurrent === 'number' ? { maxConcurrent: body.maxConcurrent } : {}),
+          ...(typeof body.maxCycles === 'number' ? { maxCycles: body.maxCycles } : {}),
+          ...(body.model !== undefined ? { model: body.model as EvoLabArenaModelTier } : {})
+        },
+        {
+          stateDir: store.getDataDir(),
+          ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {}),
+          ...(evoLabExecNodeFn ? { execNodeFn: evoLabExecNodeFn } : {})
+        }
+      );
+      sendJson(res, 201, { ...payload, overview: enrichEvoLabOverview(payload.overview) });
+      return;
+    }
+
+    // /api/evo-lab/roster/add (POST: operator-only add GitHub repo to WILD_TARGET_ROSTER.json)
+    if (method === 'POST' && pathname === '/api/evo-lab/roster/add') {
+      requireOperatorSession(req);
+      const body = await readJsonBodyWithinLimit<{ hubSlug?: unknown; repoSlug?: unknown }>(req);
+      const repoSlug = readRequiredString(body.repoSlug, 'repoSlug');
+      if (body.hubSlug !== undefined && typeof body.hubSlug !== 'string') {
+        throw new DashboardHttpError(400, 'hubSlug must be a string when provided.');
+      }
+      const payload = addEvoLabRosterTargetLocal(
+        {
+          repoSlug,
+          ...(typeof body.hubSlug === 'string' && body.hubSlug.trim()
+            ? { hubSlug: body.hubSlug.trim() }
+            : {})
+        },
+        {
+          stateDir: store.getDataDir(),
+          workspaceRoot: effectiveWorkspaceRoot,
+          exchangeDir,
+          ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {}),
+          ...(evoLabExecNodeFn ? { execNodeFn: evoLabExecNodeFn } : {})
+        }
+      );
+      sendJson(res, payload.added ? 201 : 200, {
+        ...payload,
+        overview: enrichEvoLabOverview(payload.overview)
+      });
+      return;
+    }
+
+    // /api/evo-lab/roster/rotate (POST: operator-only draft fresh SPDX-verified JS/TS repos from ProdWeld dev-tune pool)
+    if (method === 'POST' && pathname === '/api/evo-lab/roster/rotate') {
+      requireOperatorSession(req);
+      const body = await readJsonBodyWithinLimit<{
+        hubSlug?: unknown;
+        replaceCount?: unknown;
+        maxCachedClones?: unknown;
+        dryRun?: unknown;
+      }>(req);
+      const hubSlug = readRequiredString(body.hubSlug, 'hubSlug');
+      if (
+        body.replaceCount !== undefined &&
+        (typeof body.replaceCount !== 'number' || !Number.isInteger(body.replaceCount))
+      ) {
+        throw new DashboardHttpError(400, 'replaceCount must be an integer between 1 and 5.');
+      }
+      if (
+        body.maxCachedClones !== undefined &&
+        (typeof body.maxCachedClones !== 'number' || !Number.isInteger(body.maxCachedClones))
+      ) {
+        throw new DashboardHttpError(400, 'maxCachedClones must be an integer between 3 and 40.');
+      }
+      if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') {
+        throw new DashboardHttpError(400, 'dryRun must be a boolean when provided.');
+      }
+      const payload = rotateEvoLabSeasonLocal(
+        {
+          hubSlug,
+          ...(typeof body.replaceCount === 'number' ? { replaceCount: body.replaceCount } : {}),
+          ...(typeof body.maxCachedClones === 'number'
+            ? { maxCachedClones: body.maxCachedClones }
+            : {}),
+          ...(typeof body.dryRun === 'boolean' ? { dryRun: body.dryRun } : {})
+        },
+        {
+          stateDir: store.getDataDir(),
+          workspaceRoot: effectiveWorkspaceRoot,
+          exchangeDir,
+          ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {}),
+          ...(evoLabExecNodeFn ? { execNodeFn: evoLabExecNodeFn } : {})
+        }
+      );
+      sendJson(res, 200, { ...payload, overview: enrichEvoLabOverview(payload.overview) });
+      return;
+    }
+
+    // /api/evo-lab/mine-fresh-wild/status (GET: authenticated poll live async gold-mine job + rotation cursor)
+    if (method === 'GET' && pathname === '/api/evo-lab/mine-fresh-wild/status') {
+      requireAuthenticatedSession(req, false);
+      const payload = getMineFreshWildJobStatusLocal({
+        stateDir: store.getDataDir(),
+        workspaceRoot: effectiveWorkspaceRoot,
+        exchangeDir,
+        ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {})
+      });
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    // /api/evo-lab/mine-fresh-wild (POST: operator-only 1-tap async non-blocking $0 deterministic gold-mine pass)
+    if (method === 'POST' && pathname === '/api/evo-lab/mine-fresh-wild') {
+      requireOperatorSession(req);
+      const body = await readJsonBodyWithinLimit<{ hubSlug?: unknown }>(req);
+      const hubSlug = typeof body.hubSlug === 'string' && body.hubSlug.trim() ? body.hubSlug.trim() : 'global';
+      const payload = mineFreshWildReposLocal(hubSlug, {
+        stateDir: store.getDataDir(),
+        workspaceRoot: effectiveWorkspaceRoot,
+        exchangeDir,
+        ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {}),
+        ...(evoLabExecNodeFn ? { execNodeFn: evoLabExecNodeFn } : {})
+      });
+      sendJson(res, 202, {
+        ...payload,
+        ...(payload.overview ? { overview: enrichEvoLabOverview(payload.overview) } : {})
+      });
+      return;
+    }
+
+    // /api/evo-lab/auto-rotate (POST: operator-only toggle automatic wild roster rotation on cycle completion)
+    if (method === 'POST' && pathname === '/api/evo-lab/auto-rotate') {
+      requireOperatorSession(req);
+      const body = await readJsonBodyWithinLimit<{ hubSlug?: unknown; enabled?: unknown }>(req);
+      const hubSlug = readRequiredString(body.hubSlug, 'hubSlug');
+      if (typeof body.enabled !== 'boolean') {
+        throw new DashboardHttpError(400, 'enabled must be a boolean.');
+      }
+      const payload = setEvoLabAutoRotateSeasonLocal(
+        { hubSlug, enabled: body.enabled },
+        {
+          stateDir: store.getDataDir(),
+          workspaceRoot: effectiveWorkspaceRoot,
+          exchangeDir,
+          ...(evoLabBaseDir ? { baseDir: evoLabBaseDir } : {}),
+          ...(evoLabExecNodeFn ? { execNodeFn: evoLabExecNodeFn } : {})
+        }
+      );
+      sendJson(res, 200, { ...payload, overview: enrichEvoLabOverview(payload.overview) });
       return;
     }
 
@@ -3297,6 +3952,107 @@ export async function startDashboardServer(
       return;
     }
 
+    // /api/approvals/batch-execute (operator-only)
+    if (method === 'POST' && pathname === '/api/approvals/batch-execute') {
+      requireOperatorSession(req);
+      const body = await readJsonBodyWithinLimit<{
+        decisions?: Array<{ gapId?: string; decision?: 'approve' | 'dismiss' }>;
+        batchDigest?: string;
+      }>(req);
+      const result = await approvalsService.executeReadyBatch({
+        decisions: Array.isArray(body.decisions)
+          ? (body.decisions as Array<{ gapId: string; decision: 'approve' | 'dismiss' }>)
+          : [],
+        batchDigest: typeof body.batchDigest === 'string' ? body.batchDigest : undefined
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    // Dedicated isolated Site Polish endpoints (ElementaryMath — zero writes to Evo Lab or audit-exchange/)
+    if (method === 'GET' && pathname === '/api/site-polish/overview') {
+      requireAuthenticatedSession(req, false);
+      sendJson(res, 200, sitePolishManager.getOverview());
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/site-polish/run') {
+      requireOperatorSession(req);
+      const body = await readJsonBodyWithinLimit<{ mode?: unknown }>(req);
+      const mode = body.mode === 'deep' ? 'deep' : body.mode === 'quick' ? 'quick' : null;
+      if (!mode) {
+        throw new DashboardHttpError(400, 'mode must be "quick" or "deep".');
+      }
+      const job = sitePolishManager.startScan(mode, 'desktop');
+      sendJson(res, 202, {
+        ok: true,
+        job,
+        overview: sitePolishManager.getOverview()
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/site-polish/cancel') {
+      requireOperatorSession(req);
+      const job = sitePolishManager.cancelScan();
+      sendJson(res, 200, {
+        ok: true,
+        job,
+        overview: sitePolishManager.getOverview()
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/site-polish/state') {
+      requireOperatorSession(req);
+      const body = await readJsonBodyWithinLimit<{
+        action?: unknown;
+        findingId?: unknown;
+        days?: unknown;
+        reason?: unknown;
+      }>(req);
+      const action = body.action === 'dismiss' ? 'dismiss' : body.action === 'snooze' ? 'snooze' : null;
+      if (!action) {
+        throw new DashboardHttpError(400, 'action must be "dismiss" or "snooze".');
+      }
+      const findingId = readRequiredString(body.findingId, 'findingId');
+      const result = await sitePolishManager.applyFindingState({
+        action,
+        findingId,
+        ...(typeof body.days === 'number' ? { days: body.days } : {}),
+        ...(typeof body.reason === 'string' ? { reason: body.reason } : {})
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/site-polish/cloud-check') {
+      requireOperatorSession(req);
+      const result = await sitePolishManager.dispatchDesktopCloudCheck();
+      sendJson(res, 202, {
+        ...result,
+        overview: sitePolishManager.getOverview()
+      });
+      return;
+    }
+
+    const sitePolishShotMatch = pathname.match(/^\/api\/site-polish\/shots\/([^/]+)$/);
+    if (method === 'GET' && sitePolishShotMatch?.[1]) {
+      requireAuthenticatedSession(req, false);
+      const fileName = safeDecodeSegment(sitePolishShotMatch[1]);
+      const safePath = sitePolishManager.resolveLocalScreenshotPath(fileName);
+      const pngBytes = fs.readFileSync(safePath);
+      res.writeHead(
+        200,
+        buildSecurityHeaders({
+          'Content-Type': 'image/png',
+          'Content-Length': String(pngBytes.byteLength)
+        })
+      );
+      res.end(pngBytes);
+      return;
+    }
+
     // /api/companion/sessions (operator-only GET / DELETE revoke all others)
     if (pathname === '/api/companion/sessions') {
       if (method === 'GET') {
@@ -3400,6 +4156,8 @@ export async function startDashboardServer(
 
   const close = async (): Promise<void> => {
     evoLabRunner.cancel();
+    evoLabWatchManager.dispose();
+    sitePolishManager.dispose();
     await new Promise<void>((resolve, reject) => {
       server.close((err) => {
         if (err) reject(err);

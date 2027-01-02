@@ -426,6 +426,7 @@ export function sanitizeAuditReportForPublic(
     overturnedFindings: _rawOverturned,
     suppressedFindings: _rawSuppressed,
     adaptiveCalibration: _rawAdaptiveCalibration,
+    baseline: _rawBaseline,
     ...reportWithoutScreenshots
   } = report as AuditReport & { ephemeralScanHints?: unknown };
 
@@ -1822,6 +1823,7 @@ export function applyWeldShieldPublicTransform(
     overturnedFindings: _baseOverturned,
     suppressedFindings: _baseSuppressed,
     adaptiveCalibration: _baseAdaptiveCalibration,
+    baseline: _baseBaseline,
     ...baseWithoutInternal
   } = baseSanitized;
 
@@ -2140,6 +2142,7 @@ export function toWeldShieldPublicJsonReport(report: AuditReport): AuditReport {
     overturnedFindings: _rawOverturned,
     suppressedFindings: _rawSuppressed,
     adaptiveCalibration: _rawAdaptiveCalibration,
+    baseline: _rawBaseline,
     ...reportWithoutEphemeral
   } = report as AuditReport & {
     ephemeralScanHints?: unknown;

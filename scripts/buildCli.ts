@@ -27,6 +27,21 @@ function toPosix(p: string): string {
   return p.split(path.sep).join('/');
 }
 
+/**
+ * ESM bundles that inline CommonJS dependencies (TypeScript's parser) need real `require`, `__filename`,
+ * and `__dirname` bindings; esbuild's ESM `__require` shim otherwise throws "Dynamic require of fs is not
+ * supported". The aliases keep the banner from colliding with bundled top-level identifiers.
+ */
+export const ESM_CJS_COMPAT_BANNER = [
+  '#!/usr/bin/env node',
+  "import { createRequire as __pwCreateRequire } from 'node:module';",
+  "import { fileURLToPath as __pwFileURLToPath } from 'node:url';",
+  "import { dirname as __pwDirname } from 'node:path';",
+  'const require = __pwCreateRequire(import.meta.url);',
+  'const __filename = __pwFileURLToPath(import.meta.url);',
+  'const __dirname = __pwDirname(__filename);'
+].join('\n');
+
 function discoverAuditorFiles(auditorsRoot: string): string[] {
   if (!fs.existsSync(auditorsRoot)) return [];
   const found: string[] = [];
@@ -80,9 +95,9 @@ export async function buildCli(options: BuildCliOptions = {}): Promise<BuildCliR
   }
 
   // Playwright and axe-core are optional runtime dependencies (loaded lazily only for live URL/browser audits).
-  // TypeScript is declared as a runtime dependency of packages/cli (loaded dynamically by astHelper.ts).
+  // TypeScript (parser only) is bundled into the CLI so the published package has zero runtime dependencies.
   const nodeBuiltins = [...builtinModules, ...builtinModules.map((m) => `node:${m}`)];
-  const external = [...nodeBuiltins, 'playwright', 'playwright-core', 'axe-core', 'typescript'];
+  const external = [...nodeBuiltins, 'playwright', 'playwright-core', 'axe-core'];
 
   const bundledAuditorsPlugin: esbuild.Plugin = {
     name: 'prodweld-bundled-auditors',
@@ -143,7 +158,7 @@ export async function buildCli(options: BuildCliOptions = {}): Promise<BuildCliR
       __PRODWELD_CLI_VERSION__: JSON.stringify(cliVersion)
     },
     banner: {
-      js: '#!/usr/bin/env node'
+      js: ESM_CJS_COMPAT_BANNER
     },
     external,
     plugins: [bundledAuditorsPlugin]
@@ -163,7 +178,7 @@ export async function buildCli(options: BuildCliOptions = {}): Promise<BuildCliR
         __PRODWELD_CLI_VERSION__: JSON.stringify(cliVersion)
       },
       banner: {
-        js: '#!/usr/bin/env node'
+        js: ESM_CJS_COMPAT_BANNER
       },
       external,
       plugins: [bundledAuditorsPlugin]

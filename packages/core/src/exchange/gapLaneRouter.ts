@@ -93,6 +93,14 @@ function buildSearchCorpus(gap: RuleGapProposal): string {
 
 const OUT_OF_LANE_NICHE_RULES: readonly NicheRule[] = [
   {
+    id: 'cdn-cache-control-s-maxage',
+    test: (c) =>
+      (/\bcache-control\b/.test(c) && /\bs-maxage\b/.test(c) && /\bmax-age\b/.test(c)) ||
+      (/\bcache-control-header\b/.test(c) && !/\b(?:auth|session|private|cookie|token|bearer|pii)\b/.test(c)),
+    rationale:
+      'Normal CDN Cache-Control policy (e.g., browser max-age < shared CDN s-maxage) is standard edge caching behavior, not a runtime error or security defect.'
+  },
+  {
     id: 'svg-text-over-stroke',
     test: (c) =>
       /\bsvg-text-over-stroke\b/.test(c) ||

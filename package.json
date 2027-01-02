@@ -1,6 +1,6 @@
 {
   "name": "prodweld",
-  "version": "2.3.3",
+  "version": "2.4.0",
   "description": "ProdWeld CLI — Anti-false-green AI-app security, reliability, and compound exploit-chain audit engine.",
   "type": "module",
   "license": "MIT",
@@ -34,12 +34,11 @@
     "build:cli": "tsx scripts/buildCli.ts",
     "bench:verify": "node packages/cli/dist/prodweld.mjs bench:verify"
   },
-  "dependencies": {
-    "typescript": "^5.8.3"
-  },
+  "dependencies": {},
   "devDependencies": {
     "@types/node": "^22.15.0",
     "esbuild": "^0.25.0",
-    "tsx": "^4.19.0"
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.3"
   }
 }

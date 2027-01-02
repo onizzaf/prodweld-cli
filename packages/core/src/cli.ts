@@ -1,13 +1,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  BRIDGE_SYNC_REPORT_SCHEMA_VERSION,
   extractFalsePositivesFromPayload,
   extractProposalsFromPayload,
   runBridgeKnowledgePass
 } from './exchange/bridgeSync.js';
+import { scrubOpSecAndPrivacyText } from './exchange/ingestGuard.js';
 import { buildAndWriteDiscoveryFeed } from './exchange/discoveryFeed.js';
 import { ingestFusionProposals } from './exchange/fusionProposals.js';
 import { ingestGapProposals, promoteGap } from './exchange/gapQueue.js';
+import {
+  buildAndWriteReadyApprovalBatch,
+  type ReadyApprovalIngestSummary,
+  type ReadyApprovalSource
+} from './exchange/readyApprovalBatch.js';
 import {
   buildFpTriagePlan,
   verifyAndCloseFalsePositives
@@ -56,6 +63,19 @@ import {
   mineFusionProposalsFromDir
 } from './calibration/fusionMiner.js';
 import { loadOssWatchlist, mineOssBugPatterns } from './calibration/ossBugMiner.js';
+import {
+  buildCanarySnapshotFromReportsDir,
+  buildCanarySnapshotFromShelfDir,
+  evaluateCanaryDiff,
+  loadCanarySnapshot,
+  renderCanaryDiffText,
+  saveCanarySnapshot
+} from './calibration/canaryDiffGate.js';
+import {
+  loadRuleTrustLedger,
+  renderRuleTrustReportText,
+  type RuleTrustTier
+} from './calibration/ruleTrustTiers.js';
 import { runBridgeLoop } from './ui/cloudBridgeClient.js';
 import { startDashboardServer } from './ui/dashboardServer.js';
 import type { AuditScope, AuditTier } from './types.js';
@@ -84,15 +104,15 @@ function printFullOpsUsage(): void {
 
 Core Developer Commands:
   --version, -v
-  check:fast [repoPath] [--changed-files a,b] [--base-ref ref] [--git-history-limit N] [--verify-secrets] [--export-graph] [--strict-cve] [--trust-target-scripts] [--untrusted] [--exclude dir] [--out dir] [--public | --weldshield] [--sarif] [--pr-comment] [--format audit-exchange-v1] [--exchange-dir dir]
-  check:push [repoPath] [--changed-files a,b] [--base-ref ref] [--git-history-limit N] [--verify-secrets] [--export-graph] [--strict-cve] [--trust-target-scripts] [--untrusted] [--exclude dir] [--out dir] [--online] [--semgrep] [--public | --weldshield] [--sarif] [--pr-comment] [--format audit-exchange-v1] [--exchange-dir dir]
-  check:release [--repo path] [--url url | --dir staticDir] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--browsers chromium,firefox,webkit] [--perf-budget] [--check-print] [--changed-files a,b] [--base-ref ref] [--git-history-limit N] [--verify-secrets] [--export-graph] [--strict-cve] [--bola] [--passive-only] [--trust-target-scripts] [--untrusted] [--exclude dir] [--out dir] [--storage-state path] [--online] [--semgrep] [--public | --weldshield] [--pdf] [--sarif] [--pr-comment] [--fix-plan] [--red-team] [--badge] [--badge-url url] [--webhook url] [--format audit-exchange-v1] [--exchange-dir dir]
+  check:fast [repoPath] [--baseline [path]] [--update-baseline [path]] [--changed-files a,b] [--base-ref ref] [--git-history-limit N] [--verify-secrets] [--export-graph] [--strict-cve] [--trust-target-scripts] [--untrusted] [--exclude dir] [--out dir] [--public | --weldshield] [--sarif] [--pr-comment] [--json] [--format audit-exchange-v1] [--exchange-dir dir]
+  check:push [repoPath] [--baseline [path]] [--update-baseline [path]] [--changed-files a,b] [--base-ref ref] [--git-history-limit N] [--verify-secrets] [--export-graph] [--strict-cve] [--trust-target-scripts] [--untrusted] [--exclude dir] [--out dir] [--online] [--semgrep] [--public | --weldshield] [--sarif] [--pr-comment] [--json] [--format audit-exchange-v1] [--exchange-dir dir]
+  check:release [--repo path] [--url url | --dir staticDir] [--baseline [path]] [--update-baseline [path]] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--browsers chromium,firefox,webkit] [--perf-budget] [--check-print] [--changed-files a,b] [--base-ref ref] [--git-history-limit N] [--verify-secrets] [--export-graph] [--strict-cve] [--bola] [--passive-only] [--trust-target-scripts] [--untrusted] [--exclude dir] [--out dir] [--storage-state path] [--online] [--semgrep] [--public | --weldshield] [--pdf] [--sarif] [--pr-comment] [--fix-plan] [--red-team] [--badge] [--badge-url url] [--webhook url] [--json] [--format audit-exchange-v1] [--exchange-dir dir]
   autofix <repoPath> [--dir staticDir] [--apply]
   mcp [--profile full|agent] [--allowed-root <path>]
   bench:verify [--file <path>] [--json]
 
 Advanced Audit, Guardrails & Verification:
-  audit [--repo path] [--tier fast|push|release] [--url url | --dir staticDir] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--browsers chromium,firefox,webkit] [--perf-budget] [--check-print] [--exclude dir] [--storage-state path] [--online] [--semgrep] [--export-graph] [--strict-cve] [--bola] [--passive-only] [--trust-target-scripts] [--untrusted] [--public | --weldshield] [--format audit-exchange-v1] [--exchange-dir dir] [--out path]
+  audit [--repo path] [--tier fast|push|release] [--url url | --dir staticDir] [--baseline [path]] [--update-baseline [path]] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--browsers chromium,firefox,webkit] [--perf-budget] [--check-print] [--exclude dir] [--storage-state path] [--online] [--semgrep] [--export-graph] [--strict-cve] [--bola] [--passive-only] [--trust-target-scripts] [--untrusted] [--public | --weldshield] [--json] [--format audit-exchange-v1] [--exchange-dir dir] [--out path]
   guard [--file <path> | --staged | --stdin-hook <claude|cursor>] [--phase pre-tool|post-edit|pre-commit] [--auto-heal] [--json] [--repo <path>]
   init-hooks --ide <claude|cursor|windsurf|antigravity|git> [--mcp-tool] [--write] [--repo <path>]
   suppress --bug-class <id> --reason "<why>" --owner "<team>" --expires <YYYY-MM-DD> [--file <relPath>] [--repo <path>]
@@ -109,7 +129,8 @@ Advanced Audit, Guardrails & Verification:
 
 Exchange, Feedback & Autonomous Evolution:
   ingest-gaps --from <path-to-gaps.json> [--exchange-dir dir]
-  bridge:sync [--from <dir-or-file>]... [--exchange-dir dir] [--json]
+  bridge:sync [--from <dir-or-file>]... [--exchange-dir dir] [--strict] [--json]
+  approvals:prepare [--exchange-dir dir] [--hub slug] [--source evo-match|evo-batch|evo-night-shift|manual-refresh] [--runs N] [--json]
   promote-gap <gapId> [--exchange-dir dir] [--bug-class <id>] [--auditor-id <id>]
   promote:batch --plan [--include-in-lane] [--scaffold] [--exchange-dir dir] [--out dir]
   promote:batch --verify-close [--precision-gate] [--gap-ids id1,id2] [--exchange-dir dir]
@@ -127,7 +148,7 @@ Exchange, Feedback & Autonomous Evolution:
   blindspot:add --id <kebab> --scope repo|url --tier fast|push|release --bug-class <kebab> --title "<title>" [--dry-run]
 
 Operator Loops, Cloud Bridge & Local Console:
-  connect --url <https://app.prodweld.com> --token <bridge-token> [--interval <ms>] [--once]
+  connect --url <https://app.prodweld.com> [--interval <ms>] [--once]   (reads PRODWELD_BRIDGE_TOKEN env var)
   client:pack --client "<Name>" [--package "<Pkg>"] [--repo path] [--url url | --dir staticDir] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--online] [--semgrep] [--storage-state path] [--badge-url url] [--no-pdf] [--out dir]
   loop:start [--repo path] [--url url | --dir staticDir] [--routes /,/pricing] [--concurrency N] [--out dir]
   loop:step [--out dir]
@@ -142,6 +163,8 @@ Operator Loops, Cloud Bridge & Local Console:
   lab:report --in <runDir> [--out dir]
   lab:mine [--watchlist <path>] [--online] [--ingest] [--exchange-dir <dir>] [--out <dir>]
   corpus-harvest [--max-repos N] [--max-urls N] [--tier fast|push|release] [--online] [--cached] [--ingest] [--exchange-dir <dir>] [--out <dir>]
+  trust:report [--exchange-dir <dir>] [--reports-dir <dir>]... [--messy-benchmark <file>] [--external-benchmark <file>] [--tier proven|probation|watchlist] [--recent-fp-days N] [--recent-fp-min-seen N] [--json]
+  canary:diff [--baseline <file>] [--current <file>] [--reports-dir <dir>] [--shelf-dir <dir>] [--snapshot-out <file>] [--max-spike-pct N] [--tier fast|push|release] [--json]
   ui [--port 4310 | --prefer-port 4310] [--companion-origin https://host] [--exchange-dir dir] [--data-dir path] [--workspace-root path] [--block-private-targets] [--ui-dir path]
 `);
 }
@@ -324,35 +347,143 @@ async function main(): Promise<void> {
 
   if (command === 'bridge:sync') {
     const syncArgs = expandEqualsFlags(rest);
-    const exchangeDir = parseExchangeDirFlag(syncArgs);
     const wantJson = hasFlag(syncArgs, '--json');
-    const sources: string[] = [];
-    for (let i = 0; i < syncArgs.length; i += 1) {
-      if (syncArgs[i] === '--from') {
-        const next = syncArgs[i + 1];
-        if (!next || next.startsWith('--')) {
-          throw new Error('Usage: prodweld bridge:sync [--from <dir-or-file>]... [--exchange-dir <dir>] [--json]');
+    const strict = hasFlag(syncArgs, '--strict');
+    let exchangeDir: string | undefined;
+    try {
+      exchangeDir = parseExchangeDirFlag(syncArgs);
+      const sources: string[] = [];
+      for (let i = 0; i < syncArgs.length; i += 1) {
+        if (syncArgs[i] === '--from') {
+          const next = syncArgs[i + 1];
+          if (!next || next.startsWith('--')) {
+            throw new Error(
+              'Usage: prodweld bridge:sync [--from <dir-or-file>]... [--exchange-dir <dir>] [--strict] [--json]'
+            );
+          }
+          sources.push(path.resolve(next));
+          i += 1;
         }
-        sources.push(path.resolve(next));
-        i += 1;
       }
+      const res = await runBridgeKnowledgePass({
+        ...(exchangeDir ? { exchangeDir } : {}),
+        ...(sources.length > 0 ? { sources } : {}),
+        ...(strict ? { strict: true } : {}),
+        repoRoot: process.cwd()
+      });
+      if (wantJson) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        for (const warning of res.warnings) {
+          console.warn(warning);
+        }
+        console.log(`Bridge Knowledge Pass (${res.status}) in ${res.durationMs}ms:`);
+        for (const line of res.outputLines) {
+          console.log(`  ${line}`);
+        }
+      }
+      if (!res.ok || res.exitCode !== 0) {
+        process.exitCode = res.exitCode || 1;
+      }
+      return;
+    } catch (err) {
+      const message = scrubOpSecAndPrivacyText(err instanceof Error ? err.message : String(err));
+      if (wantJson) {
+        console.log(
+          JSON.stringify(
+            {
+              schemaVersion: BRIDGE_SYNC_REPORT_SCHEMA_VERSION,
+              ok: false,
+              exitCode: 1,
+              status: 'FAILED',
+              ranAt: new Date().toISOString(),
+              durationMs: 1,
+              exchangeDir: exchangeDir ? path.resolve(exchangeDir) : path.resolve(process.cwd(), 'audit-exchange'),
+              sourcesScanned: [],
+              ingestedNew: 0,
+              duplicatesSkipped: 0,
+              unchangedFilesSkipped: 0,
+              rejectedInvalid: 0,
+              quarantined: 0,
+              fileErrors: [
+                {
+                  file: 'bridge-sync',
+                  kind: 'ledger',
+                  code: /Corrupted .* ledger/i.test(message) ? 'CORRUPT_LEDGER' : 'INTEGRITY_ERROR',
+                  message
+                }
+              ],
+              warnings: [`[BridgeSync ERROR] ${message}`],
+              outputLines: [`Bridge Knowledge Pass failed: ${message}`]
+            },
+            null,
+            2
+          )
+        );
+        process.exitCode = 1;
+        return;
+      }
+      throw err;
     }
-    const res = await runBridgeKnowledgePass({
+  }
+
+  if (command === 'approvals:prepare') {
+    const prepArgs = expandEqualsFlags(rest);
+    const exchangeDir = parseExchangeDirFlag(prepArgs);
+    const wantJson = hasFlag(prepArgs, '--json');
+    const hubSlug = getFlag(prepArgs, '--hub')?.trim() || undefined;
+    const rawSource = getFlag(prepArgs, '--source')?.trim();
+    const allowedSources: readonly ReadyApprovalSource[] = [
+      'evo-match',
+      'evo-batch',
+      'evo-night-shift',
+      'manual-refresh'
+    ];
+    const source: ReadyApprovalSource =
+      rawSource && (allowedSources as readonly string[]).includes(rawSource)
+        ? (rawSource as ReadyApprovalSource)
+        : 'manual-refresh';
+    const parseNonNeg = (flag: string): number | undefined => {
+      const raw = getFlag(prepArgs, flag)?.trim();
+      if (raw === undefined || !/^\d+$/.test(raw)) return undefined;
+      const n = Number(raw);
+      return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+    };
+    const runsCompleted = Math.max(1, parseNonNeg('--runs') ?? 1);
+    const gapsNew = parseNonNeg('--gaps-new');
+    const gapsMerged = parseNonNeg('--gaps-merged');
+    const fpsNew = parseNonNeg('--fps-new');
+    const weldbenchNew = parseNonNeg('--weldbench-new');
+    const hasIngestSummary =
+      gapsNew !== undefined ||
+      gapsMerged !== undefined ||
+      fpsNew !== undefined ||
+      weldbenchNew !== undefined;
+    const ingestSummary: ReadyApprovalIngestSummary | undefined = hasIngestSummary
+      ? {
+          gapsNew: gapsNew ?? 0,
+          gapsMerged: gapsMerged ?? 0,
+          fpsNew: fpsNew ?? 0,
+          weldbenchNew: weldbenchNew ?? 0
+        }
+      : undefined;
+
+    const { batch, batchPath } = await buildAndWriteReadyApprovalBatch({
       ...(exchangeDir ? { exchangeDir } : {}),
-      ...(sources.length > 0 ? { sources } : {}),
-      repoRoot: process.cwd()
+      ...(hubSlug ? { hubSlug } : {}),
+      source,
+      runsCompleted,
+      ...(ingestSummary ? { ingestSummary } : {})
     });
+
     if (wantJson) {
-      console.log(JSON.stringify(res, null, 2));
+      console.log(JSON.stringify({ ok: true, batchPath, batch }, null, 2));
       return;
     }
-    for (const warning of res.warnings) {
-      console.warn(warning);
+    for (const line of batch.summaryLines) {
+      console.log(line);
     }
-    console.log(`Bridge Knowledge Pass (${res.status}) in ${res.durationMs}ms:`);
-    for (const line of res.outputLines) {
-      console.log(`  ${line}`);
-    }
+    console.log(`Saved: ${batchPath}`);
     return;
   }
 
@@ -914,6 +1045,10 @@ async function main(): Promise<void> {
     const harvestArgs = expandEqualsFlags(rest);
     const maxRepos = Number.parseInt(getFlag(harvestArgs, '--max-repos') ?? '6', 10);
     const maxUrls = Number.parseInt(getFlag(harvestArgs, '--max-urls') ?? '10', 10);
+    const rawOffset = Number.parseInt(getFlag(harvestArgs, '--offset') ?? '0', 10);
+    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
+    const ossWatchlistFlag = getFlag(harvestArgs, '--oss-watchlist');
+    const ossWatchlistPath = ossWatchlistFlag ? path.resolve(ossWatchlistFlag) : undefined;
     const rawTier = (getFlag(harvestArgs, '--tier') ?? 'fast').trim().toLowerCase();
     const tier: AuditTier =
       rawTier === 'push' || rawTier === 'release' || rawTier === 'fast' ? rawTier : 'fast';
@@ -932,6 +1067,8 @@ async function main(): Promise<void> {
     const summary = await runCorpusHarvest({
       maxRepos: Number.isFinite(maxRepos) ? maxRepos : 6,
       maxUrls: Number.isFinite(maxUrls) ? maxUrls : 10,
+      offset,
+      ...(ossWatchlistPath ? { ossWatchlistPath } : {}),
       tier,
       online,
       useCachedReposWhenOffline,
@@ -945,6 +1082,12 @@ async function main(): Promise<void> {
     );
     for (const w of summary.warnings) {
       console.warn(`  [WARN] ${w}`);
+    }
+    if (online && maxRepos > 0 && summary.reposConfigured > 0 && summary.reposScanned === 0) {
+      console.error(
+        `[corpus-harvest ERROR] Online harvest scanned 0/${summary.reposConfigured} repos (check network/git access).`
+      );
+      process.exitCode = 1;
     }
     return;
   }
@@ -1273,8 +1416,11 @@ async function main(): Promise<void> {
         `Ingested feed proposals into ${exchangeDir} (new=${ing.ingestedNew}, merged=${ing.mergedExisting}, aliased=${ing.aliasedToCatalog}).`
       );
     }
+    let kevOk = false;
+    let beaconOk = false;
     if (online) {
       const kev = await fetchCisaKevCatalog();
+      kevOk = kev.ok;
       if (kev.ok) {
         const prev = loadCisaKevSnapshot(kevStatePath);
         const delta = computeCisaKevDelta(prev?.cveIds ?? [], kev);
@@ -1334,10 +1480,15 @@ async function main(): Promise<void> {
         console.log(
           `CISA KEV Delta Watcher: total=${delta.totalCurrent}, added=${delta.addedCveIds.length}, webJsApiProposals=${kevProposals.length}, removed=${delta.removedCveIds.length}`
         );
+      } else {
+        console.warn(
+          `[feed:mine WARN] CISA KEV skipped/unavailable: ${kev.unavailableReason ?? 'fetch failed'}`
+        );
       }
 
       // Refresh live ArcBeacon v2 CWE trends & framework security releases when online
       const beacon = await fetchArcBeaconSummary({ online: true });
+      beaconOk = beacon.available;
       if (beacon.available) {
         const snapshotPath = saveArcBeaconSnapshot(exchangeDir, beacon);
         console.log(
@@ -1347,6 +1498,13 @@ async function main(): Promise<void> {
         console.log(
           `ArcBeacon v2 skipped/unavailable: ${beacon.unavailableReason ?? 'offline'}`
         );
+      }
+
+      if (!kevOk && !beaconOk && ruleRes.signals.length === 0) {
+        console.error(
+          '[feed:mine ERROR] All online feeds failed (rule feeds, CISA KEV, ArcBeacon).'
+        );
+        process.exitCode = 1;
       }
     }
     return;
@@ -1372,6 +1530,238 @@ async function main(): Promise<void> {
       console.log(
         `ArcBeacon v2 offline/unavailable (${beacon.unavailableReason ?? 'pass --online to fetch live CWE trends & framework releases'}).`
       );
+    }
+    return;
+  }
+
+  if (command === 'trust:report') {
+    const trustArgs = expandEqualsFlags(rest);
+    const allowedValueFlags = new Set([
+      '--exchange-dir',
+      '--reports-dir',
+      '--messy-benchmark',
+      '--external-benchmark',
+      '--tier',
+      '--recent-fp-days',
+      '--recent-fp-min-seen'
+    ]);
+    const allowedBoolFlags = new Set(['--json']);
+    const reportsDirs: string[] = [];
+    const seenSingleValueFlags = new Set<string>();
+    for (let i = 0; i < trustArgs.length; i += 1) {
+      const arg = trustArgs[i]!;
+      if (allowedValueFlags.has(arg)) {
+        const next = trustArgs[i + 1];
+        if (
+          next === undefined ||
+          !next.trim() ||
+          next.trim().startsWith('--') ||
+          /^-[a-zA-Z]/.test(next.trim())
+        ) {
+          throw new Error(`${arg} requires a non-empty value.`);
+        }
+        if (arg === '--reports-dir') {
+          reportsDirs.push(next.trim());
+        } else {
+          if (seenSingleValueFlags.has(arg)) {
+            throw new Error(`${arg} may only be specified once.`);
+          }
+          seenSingleValueFlags.add(arg);
+        }
+        i += 1;
+        continue;
+      }
+      if (allowedBoolFlags.has(arg)) continue;
+      throw new Error(
+        `Unknown option "${arg}" for trust:report. Run "prodweld trust:report --help" for supported flags.`
+      );
+    }
+    const exchangeDir = parseExchangeDirFlag(trustArgs);
+    const messyBenchmarkPath = hasFlag(trustArgs, '--messy-benchmark')
+      ? getRequiredFlagValue(trustArgs, '--messy-benchmark')
+      : undefined;
+    const externalBenchmarkPath = hasFlag(trustArgs, '--external-benchmark')
+      ? getRequiredFlagValue(trustArgs, '--external-benchmark')
+      : undefined;
+    const jsonMode = hasFlag(trustArgs, '--json');
+    const rawTier = hasFlag(trustArgs, '--tier')
+      ? getRequiredFlagValue(trustArgs, '--tier').toLowerCase()
+      : undefined;
+    let tierFilter: RuleTrustTier | undefined;
+    if (rawTier !== undefined) {
+      if (rawTier !== 'proven' && rawTier !== 'probation' && rawTier !== 'watchlist') {
+        throw new Error(`--tier must be one of: proven, probation, watchlist (received "${rawTier}").`);
+      }
+      tierFilter = rawTier;
+    }
+    const rawDays = hasFlag(trustArgs, '--recent-fp-days')
+      ? getRequiredFlagValue(trustArgs, '--recent-fp-days')
+      : undefined;
+    let recentFpWindowDays: number | undefined;
+    if (rawDays !== undefined) {
+      const parsed = Number(rawDays);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        throw new Error(`--recent-fp-days must be a non-negative finite number (received "${rawDays}").`);
+      }
+      recentFpWindowDays = parsed;
+    }
+    const rawMinSeen = hasFlag(trustArgs, '--recent-fp-min-seen')
+      ? getRequiredFlagValue(trustArgs, '--recent-fp-min-seen')
+      : undefined;
+    let recentResolvedWatchlistMinSeen: number | undefined;
+    if (rawMinSeen !== undefined) {
+      const parsed = Number(rawMinSeen);
+      if (!Number.isInteger(parsed) || parsed < 1) {
+        throw new Error(`--recent-fp-min-seen must be a positive integer (received "${rawMinSeen}").`);
+      }
+      recentResolvedWatchlistMinSeen = parsed;
+    }
+
+    const ledger = await loadRuleTrustLedger({
+      ...(exchangeDir ? { exchangeDir } : {}),
+      ...(reportsDirs.length === 1
+        ? { reportsDir: reportsDirs[0] }
+        : reportsDirs.length > 1
+          ? { reportsDirs }
+          : {}),
+      ...(messyBenchmarkPath ? { messyBenchmarkPath } : {}),
+      ...(externalBenchmarkPath ? { externalBenchmarkPath } : {}),
+      ...(recentFpWindowDays !== undefined ? { recentFpWindowDays } : {}),
+      ...(recentResolvedWatchlistMinSeen !== undefined ? { recentResolvedWatchlistMinSeen } : {})
+    });
+
+    if (jsonMode) {
+      const payload = tierFilter
+        ? { ...ledger, filteredTier: tierFilter, rules: ledger.rules.filter((r) => r.tier === tierFilter) }
+        : ledger;
+      console.log(JSON.stringify(payload, null, 2));
+    } else {
+      console.log(renderRuleTrustReportText(ledger, tierFilter));
+    }
+    return;
+  }
+
+  if (command === 'canary:diff') {
+    const canaryArgs = expandEqualsFlags(rest);
+    const allowedValueFlags = new Set([
+      '--baseline',
+      '--current',
+      '--reports-dir',
+      '--shelf-dir',
+      '--snapshot-out',
+      '--max-spike-pct',
+      '--tier'
+    ]);
+    const allowedBoolFlags = new Set(['--json']);
+    for (let i = 0; i < canaryArgs.length; i += 1) {
+      const arg = canaryArgs[i]!;
+      if (allowedValueFlags.has(arg)) {
+        const next = canaryArgs[i + 1];
+        if (
+          next === undefined ||
+          !next.trim() ||
+          next.trim().startsWith('--') ||
+          /^-[a-zA-Z]/.test(next.trim())
+        ) {
+          throw new Error(`${arg} requires a non-empty value.`);
+        }
+        i += 1;
+        continue;
+      }
+      if (allowedBoolFlags.has(arg)) continue;
+      throw new Error(
+        `Unknown option "${arg}" for canary:diff. Run "prodweld canary:diff --help" for supported flags.`
+      );
+    }
+    const baselinePath = hasFlag(canaryArgs, '--baseline')
+      ? getRequiredFlagValue(canaryArgs, '--baseline')
+      : undefined;
+    const currentPath = hasFlag(canaryArgs, '--current')
+      ? getRequiredFlagValue(canaryArgs, '--current')
+      : undefined;
+    const reportsDir = hasFlag(canaryArgs, '--reports-dir')
+      ? getRequiredFlagValue(canaryArgs, '--reports-dir')
+      : undefined;
+    const shelfDir = hasFlag(canaryArgs, '--shelf-dir')
+      ? getRequiredFlagValue(canaryArgs, '--shelf-dir')
+      : undefined;
+    const sourceFlags = [
+      currentPath !== undefined ? '--current' : null,
+      reportsDir !== undefined ? '--reports-dir' : null,
+      shelfDir !== undefined ? '--shelf-dir' : null
+    ].filter((v): v is string => v !== null);
+    if (sourceFlags.length > 1) {
+      throw new Error(
+        `Conflicting input source flags (${sourceFlags.join(', ')}); pass only one of --current, --reports-dir, or --shelf-dir.`
+      );
+    }
+    const snapshotOut = hasFlag(canaryArgs, '--snapshot-out')
+      ? getRequiredFlagValue(canaryArgs, '--snapshot-out')
+      : undefined;
+    const jsonMode = hasFlag(canaryArgs, '--json');
+    const rawTier = hasFlag(canaryArgs, '--tier')
+      ? getRequiredFlagValue(canaryArgs, '--tier').toLowerCase()
+      : undefined;
+    let scanTier: AuditTier = 'fast';
+    if (rawTier !== undefined) {
+      if (rawTier !== 'fast' && rawTier !== 'push' && rawTier !== 'release') {
+        throw new Error(`--tier must be one of: fast, push, release (received "${rawTier}").`);
+      }
+      scanTier = rawTier;
+    }
+    const rawMaxSpike = hasFlag(canaryArgs, '--max-spike-pct')
+      ? getRequiredFlagValue(canaryArgs, '--max-spike-pct')
+      : undefined;
+    let maxNoiseSpikePct = 20;
+    if (rawMaxSpike !== undefined) {
+      const parsed = Number(rawMaxSpike);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        throw new Error(`--max-spike-pct must be a non-negative finite number (received "${rawMaxSpike}").`);
+      }
+      maxNoiseSpikePct = parsed;
+    }
+
+    const resolveCurrentSnapshot = async () => {
+      if (currentPath) return loadCanarySnapshot(currentPath);
+      if (shelfDir) return buildCanarySnapshotFromShelfDir(shelfDir, { tier: scanTier });
+      if (reportsDir) return buildCanarySnapshotFromReportsDir(reportsDir);
+      return buildCanarySnapshotFromReportsDir(path.join('out', 'harvest', 'corpus', 'reports'));
+    };
+
+    if (baselinePath) {
+      if (!currentPath && !reportsDir && !shelfDir) {
+        throw new Error(
+          'Usage: prodweld canary:diff --baseline <file> (--current <file> | --reports-dir <dir> | --shelf-dir <dir>) [--max-spike-pct N] [--snapshot-out <file>] [--json]'
+        );
+      }
+      const baseline = loadCanarySnapshot(baselinePath);
+      const current = await resolveCurrentSnapshot();
+      const savedPath = snapshotOut ? saveCanarySnapshot(snapshotOut, current) : undefined;
+      const diff = evaluateCanaryDiff(baseline, current, { maxNoiseSpikePct });
+      if (jsonMode) {
+        console.log(JSON.stringify({ ...diff, ...(savedPath ? { snapshotPath: savedPath } : {}) }, null, 2));
+      } else {
+        console.log(renderCanaryDiffText(diff));
+        if (savedPath) console.log(`Saved current snapshot -> ${savedPath}`);
+      }
+      if (!diff.passed) {
+        process.exitCode = 1;
+      }
+      return;
+    }
+
+    const snapshot = await resolveCurrentSnapshot();
+    const savedPath = snapshotOut ? saveCanarySnapshot(snapshotOut, snapshot) : undefined;
+    if (jsonMode) {
+      console.log(JSON.stringify({ ...snapshot, ...(savedPath ? { snapshotPath: savedPath } : {}) }, null, 2));
+    } else {
+      console.log(
+        `=== ProdWeld Local Canary Snapshot ===\nRepos captured: ${snapshot.repoCount} (${snapshot.sourceKind})`
+      );
+      if (savedPath) console.log(`Saved snapshot -> ${savedPath}`);
+      if (snapshot.warnings.length > 0) {
+        console.log(`Warnings (${snapshot.warnings.length}): ${snapshot.warnings.join('; ')}`);
+      }
     }
     return;
   }
@@ -1449,12 +1839,20 @@ async function main(): Promise<void> {
   if (command === 'connect') {
     const connectArgs = expandEqualsFlags(rest);
     const cloudUrl = getFlag(connectArgs, '--url') ?? process.env.PRODWELD_CLOUD_URL;
-    const token = getFlag(connectArgs, '--token') ?? process.env.PRODWELD_BRIDGE_TOKEN;
+    const flagToken = getFlag(connectArgs, '--token');
+    const token = process.env.PRODWELD_BRIDGE_TOKEN ?? flagToken;
     const rawInterval = getFlag(connectArgs, '--interval');
     const once = hasFlag(connectArgs, '--once');
 
     if (!cloudUrl || !token) {
-      throw new Error('Usage: prodweld connect --url https://app.prodweld.com --token <bridge-token> [--interval <ms>] [--once]');
+      throw new Error(
+        'Usage: set PRODWELD_BRIDGE_TOKEN in your environment and run `prodweld connect --url https://app.prodweld.com [--interval <ms>] [--once]`'
+      );
+    }
+    if (flagToken && !process.env.PRODWELD_BRIDGE_TOKEN) {
+      console.warn(
+        '[prodweld connect] Warning: passing --token on the command line exposes secrets in shell history. Prefer setting PRODWELD_BRIDGE_TOKEN in your environment.'
+      );
     }
 
     const parsedInterval = rawInterval ? Number.parseInt(rawInterval, 10) : 15_000;

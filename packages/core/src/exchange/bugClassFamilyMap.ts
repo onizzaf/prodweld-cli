@@ -431,5 +431,39 @@ export const BUG_CLASS_FAMILY_MAP: Readonly<Record<string, string>> = {
   'edge-robots-ai-crawlers': 'seo-metadata',
   'edge-llms-txt-readiness': 'seo-metadata',
   'edge-structured-data-og': 'seo-metadata',
-  'edge-security-txt-contact': 'security-disclosure'
+  'edge-security-txt-contact': 'security-disclosure',
+
+  // Tier S security upgrades (290 -> 295 bug classes)
+  'localhost-bridge-missing-origin-rejection': 'local-companion-auth',
+  'unpinned-action-in-exported-template': 'ci-workflow-security',
+  'upload-decompression-bomb-uncapped': 'file-upload-security',
+  'archive-extract-path-escape': 'path-traversal',
+  'weak-crypto-key-or-tls-minimum': 'cryptography-strength',
+
+  // Approval Hub Tier 1 Slam Dunks (295 -> 299 bug classes)
+  'unvalidated-open-redirect': 'open-redirect',
+  'checkout-plan-idor': 'authorization-idor',
+  'api-response-secret-egress': 'secret-exposure',
+  'unchecked-db-mutation-error': 'error-handling-resilience',
+
+  // Live Runtime & UX Hardening (299 -> 301 bug classes)
+  'live-rendered-placeholder-text': 'runtime-errors',
+  'live-unexplained-disabled-button': 'a11y-control-clarity',
+
+  // Option 1 Bridge Promotion Batch (301 -> 305 bug classes)
+  'unicode-confusable-safety-bypass': 'input-normalization-bypass',
+  'missing-validation': 'api-input-validation',
+  'http-handler-sync-subprocess-block': 'event-loop-blocking-io',
+  'unauthenticated-sibling-status-route': 'api-auth-guard',
+
+  // WeldBench 9-Gem Promotion Batch (305 -> 314 bug classes)
+  'symlink-junction-root-escape': 'path-traversal',
+  'prototype-pollution-and-instance-hijack': 'prototype-pollution',
+  'object-prototype-collision-bypass': 'prototype-pollution',
+  'redos-quadratic-regex': 'redos-regex',
+  'exec-argv-eval-fork-loop': 'command-injection',
+  'url-normalization-userinfo-drop-and-scheme-confusion': 'ssrf-protection',
+  'feature-flag-bypass': 'api-auth-guard',
+  'stateful-global-regexp-lastindex': 'runtime-errors',
+  'ansi-control-char-injection': 'input-normalization-bypass'
 };

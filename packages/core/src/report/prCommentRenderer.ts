@@ -1,5 +1,6 @@
 import type { AuditDiffReport, AuditFinding, AuditReport } from '../types.js';
 import { summarizeCompliance } from './complianceMap.js';
+import { formatGroupedSummaryBadge, groupFindingsForHumanView } from './findingGrouping.js';
 import { getPlainAuditorLabel } from './sanitization.js';
 
 interface SuggestionEntry {
@@ -442,23 +443,71 @@ export function renderPrCommentMarkdown(
     keystoneSection = `\n### Keystone Chain-Breaker Order\n${keystoneLines.join('\n')}\n`;
   }
 
-  const topFindings = [...report.findings]
-    .sort((a, b) => ({ P0: 0, P1: 1, P2: 2 }[a.severity] - { P0: 0, P1: 1, P2: 2 }[b.severity]))
-    .slice(0, 8);
+  const displayGroups = groupFindingsForHumanView(report.findings, { maxPerClass: 3 });
+  const topFindings: AuditFinding[] = [];
+  const groupedTableRows: string[] = [];
+  const nonP0RowCap = 12;
+  let nonP0RepRows = 0;
+  let omittedNonP0Findings = 0;
+  let omittedNonP0Groups = 0;
+  for (const g of displayGroups) {
+    if (g.severity === 'P0') {
+      // P0 findings are ALWAYS rendered individually outside rowCap, never grouped or dropped.
+      for (const f of g.shownFindings) {
+        topFindings.push(f);
+        const loc = f.filePath ? (f.line ? `${f.filePath}:${f.line}` : f.filePath) : (f.url ?? '-');
+        groupedTableRows.push(
+          `| **${f.severity}** | ${getPlainAuditorLabel(f.auditorId)} | \`${f.bugClass}\` | ${f.title} | \`${loc}\` |`
+        );
+      }
+      continue;
+    }
+
+    let renderedReps = 0;
+    for (const f of g.shownFindings) {
+      topFindings.push(f);
+      if (nonP0RepRows < nonP0RowCap) {
+        const loc = f.filePath ? (f.line ? `${f.filePath}:${f.line}` : f.filePath) : (f.url ?? '-');
+        groupedTableRows.push(
+          `| **${f.severity}** | ${getPlainAuditorLabel(f.auditorId)} | \`${f.bugClass}\` | ${f.title} | \`${loc}\` |`
+        );
+        nonP0RepRows += 1;
+        renderedReps += 1;
+      }
+    }
+    if (renderedReps === 0) {
+      // Never emit an orphaned (+N more) summary row when zero representative rows rendered.
+      omittedNonP0Findings += g.totalCount;
+      omittedNonP0Groups += 1;
+      continue;
+    }
+    const effectiveHidden = g.shownFindings.length - renderedReps + g.hiddenCount;
+    if (effectiveHidden > 0) {
+      const badge =
+        renderedReps === g.shownFindings.length
+          ? g.summarySuffix
+          : formatGroupedSummaryBadge(effectiveHidden, g.uniqueFileCount);
+      groupedTableRows.push(
+        `| **${g.severity}** | ${getPlainAuditorLabel(g.auditorId)} | \`${g.bugClass}\` | _${badge}_ | — |`
+      );
+    }
+  }
+  if (omittedNonP0Findings > 0) {
+    groupedTableRows.push(
+      `| — | — | — | _(+${omittedNonP0Findings} more P1/P2 finding${omittedNonP0Findings === 1 ? '' : 's'} across ${omittedNonP0Groups} group${omittedNonP0Groups === 1 ? '' : 's'} omitted from preview — run with \`--verbose\` for all)_ | — |`
+    );
+  }
 
   const findingsSection =
-    topFindings.length === 0
+    groupedTableRows.length === 0
       ? 'Zero P0/P1/P2 findings detected.'
       : [
           '| Sev | Category | Bug Class | Title | Location |',
           '| :--- | :--- | :--- | :--- | :--- |',
-          ...topFindings.map((f) => {
-            const loc = f.filePath ? (f.line ? `${f.filePath}:${f.line}` : f.filePath) : (f.url ?? '-');
-            return `| **${f.severity}** | ${getPlainAuditorLabel(f.auditorId)} | \`${f.bugClass}\` | ${f.title} | \`${loc}\` |`;
-          })
+          ...groupedTableRows
         ].join('\n');
 
-  const suggestionsSection = renderDeterministicSuggestions(topFindings, opts);
+  const suggestionsSection = renderDeterministicSuggestions(topFindings.slice(0, 8), opts);
 
   const diagWarnings = report.diagnosticWarnings ?? [];
   const covWarnings = report.coverageWarnings ?? [];
@@ -484,7 +533,11 @@ export function renderPrCommentMarkdown(
         summary.categorySubscores.accessibilityMobile,
         summary.categorySubscores.launchPerf
       ]
-        .map((s) => `${s.label}: ${s.score}/100 (${s.grade}${s.unverified ? ' · Unverified' : ''})`)
+        .map((s) =>
+          !s.unverified && (s.notRun || s.score === null || s.grade === null)
+            ? `${s.label}: N/A (not run)`
+            : `${s.label}: ${s.score ?? 0}/100 (${s.grade ?? 'F'}${s.unverified ? ' · Unverified' : ''})`
+        )
         .join(' · ')}`
     : '';
 

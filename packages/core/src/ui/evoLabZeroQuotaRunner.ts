@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { runAudit } from '../runner/runAudit.js';
-import { AUDIT_EXCHANGE_SCHEMA_VERSION, type RuleGapProposal } from '../exchange/schema.js';
 import type { AuditFinding, AuditReport } from '../types.js';
 import {
   DashboardHttpError,
@@ -32,20 +31,23 @@ import {
 
 export const EVO_LAB_HISTORY_FILE = 'EVO_LAB_HISTORY.jsonl';
 export const EVO_LAB_HISTORY_SCHEMA_VERSION = 'prodweld-evo-history/v1' as const;
+export const PRODWELD_BASELINE_SCHEMA_VERSION = 'prodweld-baseline-snapshot/v1' as const;
+export const EVO_LAB_BASELINES_REL_DIR = 'baselines';
 export const EVO_LAB_ROSTER_REL_PATH = 'dna/WILD_TARGET_ROSTER.json';
 
 const MAX_LOG_LINES = 200;
 const MAX_BATCH_COUNT = 5;
-const MAX_GAP_PROPOSALS_PER_RUN = 20;
 const MAX_HOT_FILES = 3;
 const MAX_FILE_EXCERPT_BYTES = 12_000;
 const MAX_UNIFIED_DIFF_BYTES = 65_536;
 const DEFAULT_GIT_TIMEOUT_MS = 120_000;
 const DEFAULT_TEST_TIMEOUT_MS = 60_000;
 const DEFAULT_LLM_TIMEOUT_MS = 45_000;
+const DEFAULT_LOCAL_LLM_TIMEOUT_MS = 120_000;
 const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
 
 const SAFE_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const SAFE_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const SAFE_REPO_URL_RE = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?$/;
 const SAFE_CMD_TOKEN_RE = /^[A-Za-z0-9._:@/-]+$/;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
@@ -54,8 +56,22 @@ const ALLOWED_ENGINES = new Set<EvoLabRunnerEngine>([
   'gemini-flash-api',
   'local-llm-openai-compat'
 ]);
-const ALLOWED_TEST_BINARIES = new Set(['npm', 'npm.cmd', 'npx', 'npx.cmd', 'node']);
-const FORBIDDEN_TEST_ARGS = new Set(['-e', '--eval', '-p', '--print', 'eval', 'exec', 'install', 'ci', 'publish']);
+const ALLOWED_TEST_BINARIES = new Set(['npm', 'npm.cmd', 'npx', 'npx.cmd', 'pnpm', 'pnpm.cmd', 'node']);
+const FORBIDDEN_TEST_ARGS = new Set([
+  '-e',
+  '--eval',
+  '-p',
+  '--print',
+  'eval',
+  'exec',
+  'install',
+  'ci',
+  'publish',
+  'dlx',
+  'add',
+  'remove',
+  'update'
+]);
 const OPSEC_PLATFORM_RE = new RegExp(
   '\\b(?:' + ['anti' + 'gravity', 'claude', 'chatgpt', 'copilot', 'cursor', 'windsurf'].join('|') + ')\\b',
   'gi'
@@ -89,12 +105,42 @@ export interface EvoLabZeroQuotaRunnerOptions {
 interface ParsedRosterEntry {
   repoSlug: string;
   slug: string;
+  pinnedSha: string | null;
   repoUrl: string;
   installCmd: string | null;
   buildCmd: string | null;
   testCmd: string | null;
   category: string;
   notes: string | null;
+}
+
+export interface ProdWeldBaselineSnapshot {
+  schemaVersion: typeof PRODWELD_BASELINE_SCHEMA_VERSION;
+  recordedAtUtc: string;
+  hubSlug: string;
+  repoSlug: string;
+  commitSha: string;
+  shortCommitSha: string;
+  engine: EvoLabRunnerEngine;
+  summary: {
+    score: number;
+    grade: string;
+    p0Count: number;
+    p1Count: number;
+    p2Count: number;
+    totalFindings: number;
+  };
+  caughtBugClasses: string[];
+  caughtFiles: string[];
+  findings: Array<{
+    id: string;
+    auditorId: string;
+    severity: AuditFinding['severity'];
+    bugClass: string;
+    title: string;
+    filePath: string | null;
+    line: number | null;
+  }>;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -387,6 +433,14 @@ function defaultExecArgs(
     } else if (process.platform === 'win32') {
       return Promise.reject(new Error('npx CLI script could not be resolved safely without a shell.'));
     }
+  } else if (lower === 'pnpm' || lower === 'pnpm.cmd') {
+    const npxCli = resolveNodeCliBin('npx');
+    if (npxCli) {
+      executable = process.execPath;
+      finalArgs = [npxCli, '--yes', 'pnpm', ...args];
+    } else if (process.platform === 'win32') {
+      return Promise.reject(new Error('pnpm CLI could not be resolved safely without a shell.'));
+    }
   }
 
   return new Promise((resolve, reject) => {
@@ -435,12 +489,16 @@ export function parseSafeTestCommand(
   return { cmd: binary, args };
 }
 
-function readRawRoster(baseDir: string): ParsedRosterEntry[] {
-  if (!fs.existsSync(baseDir)) return [];
-  const rosterPath = path.join(baseDir, EVO_LAB_ROSTER_REL_PATH);
-  if (!fs.existsSync(rosterPath)) return [];
+function readRawRoster(baseDir: string, hubDir?: string): ParsedRosterEntry[] {
+  let rootForRoster: string | null = null;
+  if (hubDir && fs.existsSync(hubDir) && fs.existsSync(path.join(hubDir, EVO_LAB_ROSTER_REL_PATH))) {
+    rootForRoster = hubDir;
+  } else if (fs.existsSync(baseDir) && fs.existsSync(path.join(baseDir, EVO_LAB_ROSTER_REL_PATH))) {
+    rootForRoster = baseDir;
+  }
+  if (!rootForRoster) return [];
 
-  const safePath = resolveContainedPath(baseDir, EVO_LAB_ROSTER_REL_PATH);
+  const safePath = resolveContainedPath(rootForRoster, EVO_LAB_ROSTER_REL_PATH);
   let parsed: unknown;
   try {
     parsed = JSON.parse(fs.readFileSync(safePath, 'utf8'));
@@ -460,9 +518,11 @@ function readRawRoster(baseDir: string): ParsedRosterEntry[] {
     if (!repoSlug || !SAFE_SLUG_RE.test(slug) || !SAFE_REPO_URL_RE.test(repoUrl)) {
       continue;
     }
+    const rawPinnedSha = typeof item.pinnedSha === 'string' ? item.pinnedSha.trim() : '';
     results.push({
       repoSlug,
       slug,
+      pinnedSha: SAFE_SHA_RE.test(rawPinnedSha) ? rawPinnedSha.toLowerCase() : null,
       repoUrl,
       installCmd: typeof item.installCmd === 'string' ? item.installCmd.trim() : null,
       buildCmd: typeof item.buildCmd === 'string' ? item.buildCmd.trim() : null,
@@ -486,6 +546,20 @@ function normalizeContainedRelDeliverable(raw: unknown): string | null {
     : normalized;
   if (!inner || inner.includes('/')) return null;
   return `deliverables/${inner}`;
+}
+
+function normalizeContainedRelBaseline(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const normalized = raw.trim().replace(/\\/g, '/');
+  if (!normalized || CONTROL_CHAR_RE.test(normalized)) return null;
+  if (normalized.includes('..') || path.isAbsolute(normalized) || /^[A-Za-z]:/.test(normalized)) {
+    return null;
+  }
+  const inner = normalized.startsWith('baselines/')
+    ? normalized.slice('baselines/'.length)
+    : normalized;
+  if (!inner || inner.includes('/')) return null;
+  return `baselines/${inner}`;
 }
 
 function parseHistoryLine(raw: unknown): EvoLabHistoryEntry | null {
@@ -520,6 +594,9 @@ function parseHistoryLine(raw: unknown): EvoLabHistoryEntry | null {
     stagedGapCount: nonNegInt(raw.stagedGapCount),
     stagedFpCount: nonNegInt(raw.stagedFpCount),
     weldbenchCount: nonNegInt(raw.weldbenchCount),
+    ...(normalizeContainedRelBaseline(raw.baselineRelPath)
+      ? { baselineRelPath: normalizeContainedRelBaseline(raw.baselineRelPath) }
+      : {}),
     bundleRelPath: normalizeContainedRelDeliverable(raw.bundleRelPath),
     winnerPatchRelPath: normalizeContainedRelDeliverable(raw.winnerPatchRelPath),
     autoIngested: Boolean(raw.autoIngested),
@@ -607,9 +684,12 @@ export function loadEvoLabHistory(hubDir: string): EvoLabHistoryEntry[] {
             p0Count: nonNegInt(deliv.p0Count),
             p1Count: nonNegInt(deliv.p1Count),
             p2Count: nonNegInt(deliv.p2Count),
-            stagedGapCount: deliv.gapPacketPath ? 1 : 0,
-            stagedFpCount: deliv.fpPacketPath ? 1 : 0,
-            weldbenchCount: nonNegInt(deliv.weldbenchCount),
+            stagedGapCount:
+              nonNegInt(deliv.gapCount) || (deliv.gapPacketPath || deliv.gapOutPath ? 1 : 0),
+            stagedFpCount:
+              nonNegInt(deliv.fpCount) || (deliv.fpPacketPath || deliv.fpOutPath ? 1 : 0),
+            weldbenchCount:
+              nonNegInt(deliv.weldbenchCount) || (deliv.weldbenchOutPath ? 1 : 0),
             bundleRelPath,
             winnerPatchRelPath,
             autoIngested: false,
@@ -681,10 +761,11 @@ export function getEvoLabEngineReadiness(stateDir: string): EvoLabEngineReadines
     engines: [
       {
         engine: 'local-zero-quota',
-        label: '$0 Local Sweep',
+        label: '$0 Baseline Recorder',
         ready: true,
         statusLabel: 'Ready',
-        detail: 'Deterministic static audit & gap archive (0 AI tokens, unlimited runs).'
+        detail:
+          'Records per-repo/per-commit ProdWeld baseline snapshots (0 AI tokens, zero circular gap injection).'
       },
       {
         engine: 'local-llm-openai-compat',
@@ -716,7 +797,7 @@ export function getEvoLabRoster(opts: {
 } = {}): EvoLabRosterTarget[] {
   const { baseDir } = resolveEvoLabBaseDir(opts.baseDir);
   const scratchRoot = resolveEvoLabScratchRoot(opts.scratchRoot);
-  const rawEntries = readRawRoster(baseDir);
+  const rawEntries = readRawRoster(baseDir, opts.hubDir);
 
   const lastRunByRepo = new Map<string, string>();
   if (opts.hubDir && fs.existsSync(opts.hubDir)) {
@@ -751,53 +832,62 @@ export function getEvoLabRoster(opts: {
   });
 }
 
-function buildGapProposalsFromFindings(
-  findings: readonly AuditFinding[],
-  repoSlug: string,
-  shortRunId: string,
-  discoveredAt: string
-): RuleGapProposal[] {
-  const seenFamilies = new Set<string>();
-  const proposals: RuleGapProposal[] = [];
-  const safeRepo = toSafeSlugSegment(repoSlug);
+/**
+ * Builds an OpSec-scrubbed per-repo / per-commit ProdWeld baseline snapshot.
+ * Downstream competition harvesters subtract these already-caught findings so only
+ * genuine ProdWeld blind spots become new gap proposals.
+ */
+export function buildProdWeldBaselineSnapshot(params: {
+  recordedAtUtc: string;
+  hubSlug: string;
+  repoSlug: string;
+  commitSha: string;
+  engine: EvoLabRunnerEngine;
+  report: AuditReport;
+}): ProdWeldBaselineSnapshot {
+  const { report } = params;
+  const caughtBugClasses = new Set<string>();
+  const caughtFiles = new Set<string>();
 
-  const ranked = [...findings].sort((a, b) => {
-    const weight = (sev: AuditFinding['severity']) => (sev === 'P0' ? 0 : sev === 'P1' ? 1 : 2);
-    return weight(a.severity) - weight(b.severity);
+  const findings = report.findings.map((f) => {
+    const cleanBugClass = scrubOpSecText(f.bugClass || 'general').trim() || 'general';
+    caughtBugClasses.add(cleanBugClass);
+    const rawRel = f.filePath ? scrubOpSecText(f.filePath).replace(/\\/g, '/').replace(/^\.\//, '').trim() : '';
+    const safeFile =
+      rawRel && !rawRel.includes('<local-path>') && !path.isAbsolute(rawRel) ? rawRel : null;
+    if (safeFile) caughtFiles.add(safeFile);
+    return {
+      id: scrubOpSecText(f.id || cleanBugClass).slice(0, 120),
+      auditorId: scrubOpSecText(f.auditorId || 'general').slice(0, 80),
+      severity: f.severity,
+      bugClass: cleanBugClass.slice(0, 100),
+      title: scrubOpSecText(f.title || cleanBugClass).slice(0, 200),
+      filePath: safeFile,
+      line: typeof f.line === 'number' && Number.isInteger(f.line) && f.line > 0 ? f.line : null
+    };
   });
 
-  for (const f of ranked) {
-    const ruleKey = `${f.bugClass}::${f.severity}`.toLowerCase();
-    if (seenFamilies.has(ruleKey)) continue;
-    seenFamilies.add(ruleKey);
-
-    const safeRule = toSafeSlugSegment(f.bugClass || f.id || 'finding');
-    const targetRel = f.filePath ? scrubOpSecText(f.filePath).replace(/\\/g, '/') : 'repo-root';
-    const example = scrubOpSecText(
-      `${targetRel}${typeof f.line === 'number' && f.line > 0 ? `:${f.line}` : ''} — ${f.title}`
-    ).slice(0, 220);
-
-    proposals.push({
-      schemaVersion: AUDIT_EXCHANGE_SCHEMA_VERSION,
-      gapId: `evolab-${safeRepo}-${safeRule}-${shortRunId}`,
-      sourceTool: 'evo-lab-zero-quota',
-      discoveredAt,
-      ruleFamily: f.bugClass || 'general',
-      severity: f.severity,
-      title: scrubOpSecText(f.title).slice(0, 160),
-      genericPattern: scrubOpSecText(f.recommendation || f.title).slice(0, 240),
-      whyMissed: `Observed in automated wild sweep of ${repoSlug} (${f.severity}).`,
-      sanitizedExample: example,
-      suggestedRuleId: f.bugClass || f.id,
-      status: 'proposed',
-      seenCount: 1,
-      generalizable: true
-    });
-
-    if (proposals.length >= MAX_GAP_PROPOSALS_PER_RUN) break;
-  }
-
-  return proposals;
+  const cleanCommitSha = params.commitSha.trim() || 'unknown';
+  return {
+    schemaVersion: PRODWELD_BASELINE_SCHEMA_VERSION,
+    recordedAtUtc: params.recordedAtUtc,
+    hubSlug: params.hubSlug,
+    repoSlug: params.repoSlug,
+    commitSha: cleanCommitSha,
+    shortCommitSha: cleanCommitSha.slice(0, 12),
+    engine: params.engine,
+    summary: {
+      score: report.summary.score,
+      grade: report.summary.grade,
+      p0Count: report.summary.p0Count,
+      p1Count: report.summary.p1Count,
+      p2Count: report.summary.p2Count,
+      totalFindings: findings.length
+    },
+    caughtBugClasses: [...caughtBugClasses].sort((a, b) => a.localeCompare(b)),
+    caughtFiles: [...caughtFiles].sort((a, b) => a.localeCompare(b)),
+    findings
+  };
 }
 
 function buildSweepBundleMarkdown(params: {
@@ -808,7 +898,7 @@ function buildSweepBundleMarkdown(params: {
   commitSha: string;
   engine: EvoLabRunnerEngine;
   report: AuditReport;
-  stagedGapCount: number;
+  baselineRelPath: string;
   verifiedPatch: boolean;
   patchRelPath: string | null;
   llmNote: string | null;
@@ -821,17 +911,23 @@ function buildSweepBundleMarkdown(params: {
     })
     .slice(0, 15);
 
+  const heading =
+    params.engine === 'local-zero-quota'
+      ? `# ProdWeld Baseline Snapshot — ${params.repoSlug}`
+      : `# Evolution Lab Run & Baseline Snapshot — ${params.repoSlug}`;
+
   const lines: string[] = [
-    `# Automated Wild Sweep Bundle — ${params.repoSlug}`,
+    heading,
     '',
     `- **Run ID:** \`${params.runId}\``,
-    `- **Completed (UTC):** ${params.completedAtUtc}`,
+    `- **Recorded (UTC):** ${params.completedAtUtc}`,
     `- **Hub:** \`${params.hubSlug}\``,
     `- **Commit:** \`${params.commitSha}\``,
     `- **Engine:** \`${params.engine}\``,
-    `- **Score / Grade:** ${report.summary.score} / ${report.summary.grade}`,
-    `- **Findings:** P0=${report.summary.p0Count} · P1=${report.summary.p1Count} · P2=${report.summary.p2Count}`,
-    `- **Staged Gap Proposals:** ${params.stagedGapCount}`,
+    `- **ProdWeld Score / Grade:** ${report.summary.score} / ${report.summary.grade}`,
+    `- **Already Caught by ProdWeld:** P0=${report.summary.p0Count} · P1=${report.summary.p1Count} · P2=${report.summary.p2Count} (${report.findings.length} total)`,
+    `- **Baseline Snapshot:** \`${params.baselineRelPath}\` (used to subtract already-caught bugs from competition blind spots)`,
+    `- **Circular Gap Proposals Emitted:** 0 (ProdWeld's own detections are never re-queued as missing rules)`,
     `- **Verified Patch:** ${params.verifiedPatch && params.patchRelPath ? `Yes (\`${params.patchRelPath}\`)` : 'No'}`,
     ''
   ];
@@ -840,9 +936,9 @@ function buildSweepBundleMarkdown(params: {
     lines.push('## Patch Synthesis Note', '', scrubOpSecText(params.llmNote), '');
   }
 
-  lines.push('## Top Findings', '');
+  lines.push('## Findings Already Caught by ProdWeld (Baseline)', '');
   if (topFindings.length === 0) {
-    lines.push('No findings reported by the baseline static sweep.');
+    lines.push('No findings reported by ProdWeld on this commit.');
   } else {
     lines.push('| Severity | Rule Family | Location | Summary |');
     lines.push('| --- | --- | --- | --- |');
@@ -999,7 +1095,7 @@ export class EvoLabZeroQuotaRunner {
       if (!hasGeminiApiKeyEnv()) {
         throw new DashboardHttpError(
           400,
-          'GEMINI_API_KEY is not set in the runtime environment. Set it before running Gemini Flash API, or switch to $0 Local Sweep.'
+          'GEMINI_API_KEY is not set in the runtime environment. Set it before running Gemini Flash API, or switch to $0 Baseline Recorder.'
         );
       }
       return {
@@ -1041,7 +1137,7 @@ export class EvoLabZeroQuotaRunner {
       throw new DashboardHttpError(400, 'Invalid wild target slug.');
     }
 
-    const roster = readRawRoster(baseDir);
+    const roster = readRawRoster(baseDir, hubDir);
     const target = roster.find((t) => t.slug === rawTargetSlug);
     if (!target) {
       throw new DashboardHttpError(400, `Target "${rawTargetSlug}" is not in the Evolution Lab roster allowlist.`);
@@ -1085,7 +1181,7 @@ export class EvoLabZeroQuotaRunner {
     const { baseDir } = resolveEvoLabBaseDir(this.options.baseDir);
     const { hubSlug, hubDir } = assertScopedWildHub(baseDir, request.hubSlug);
 
-    const roster = readRawRoster(baseDir);
+    const roster = readRawRoster(baseDir, hubDir);
     if (roster.length === 0) {
       throw new DashboardHttpError(400, 'Evolution Lab target roster is empty.');
     }
@@ -1168,7 +1264,7 @@ export class EvoLabZeroQuotaRunner {
     };
     const jobRef = this.job;
     this.pushLog(
-      `Started ${params.mode} sweep (${params.targets.length} target(s)) using ${params.engine}.`,
+      `Started ${params.mode} baseline run (${params.targets.length} target(s)) using ${params.engine}.`,
       jobRef
     );
 
@@ -1231,7 +1327,7 @@ export class EvoLabZeroQuotaRunner {
       if (signal.aborted) {
         jobRef.status = 'CANCELLED';
         jobRef.completedAtUtc = this.now().toISOString();
-        this.pushLog('Sweep cancelled.', jobRef);
+        this.pushLog('Baseline run cancelled.', jobRef);
         return;
       }
 
@@ -1239,18 +1335,18 @@ export class EvoLabZeroQuotaRunner {
       jobRef.completedAtUtc = this.now().toISOString();
       jobRef.currentTargetSlug = null;
       jobRef.currentTargetRepoSlug = null;
-      this.pushLog(`Sweep finished (${jobRef.completedCount}/${jobRef.totalCount}).`, jobRef);
+      this.pushLog(`Baseline run finished (${jobRef.completedCount}/${jobRef.totalCount}).`, jobRef);
     } catch (err) {
       if (isAbortError(err, signal)) {
         jobRef.status = 'CANCELLED';
         jobRef.completedAtUtc = this.now().toISOString();
-        this.pushLog('Sweep cancelled.', jobRef);
+        this.pushLog('Baseline run cancelled.', jobRef);
       } else {
-        const message = sanitizeNetworkOrSubprocessError(err, 'Automated wild sweep failed.');
+        const message = sanitizeNetworkOrSubprocessError(err, 'Automated baseline run failed.');
         jobRef.status = 'FAILED';
         jobRef.error = message;
         jobRef.completedAtUtc = this.now().toISOString();
-        this.pushLog(`Sweep failed: ${message}`, jobRef);
+        this.pushLog(`Baseline run failed: ${message}`, jobRef);
       }
     }
   }
@@ -1297,16 +1393,61 @@ export class EvoLabZeroQuotaRunner {
 
     let commitSha = 'unknown';
     try {
-      const rev = await execFn('git', ['-C', safeTargetDir, 'rev-parse', '--short', 'HEAD'], {
+      const rev = await execFn('git', ['-C', safeTargetDir, 'rev-parse', 'HEAD'], {
         cwd: safeTargetDir,
         timeoutMs: 15_000,
         signal
       });
       const parsed = rev.stdout.trim();
-      if (parsed) commitSha = parsed.slice(0, 16);
+      if (parsed) commitSha = parsed.slice(0, 40);
     } catch (err) {
       if (isAbortError(err, signal)) throw err;
       commitSha = 'local';
+    }
+
+    if (
+      target.pinnedSha &&
+      commitSha !== 'unknown' &&
+      commitSha !== 'local' &&
+      !commitSha.toLowerCase().startsWith(target.pinnedSha.toLowerCase())
+    ) {
+      try {
+        this.pushLog(`Checking out pinned commit ${target.pinnedSha.slice(0, 12)} for ${target.repoSlug}...`, jobRef);
+        try {
+          await execFn('git', ['-C', safeTargetDir, 'checkout', '--detach', target.pinnedSha], {
+            cwd: safeTargetDir,
+            timeoutMs: 30_000,
+            signal
+          });
+        } catch (localCheckoutErr) {
+          if (isAbortError(localCheckoutErr, signal)) throw localCheckoutErr;
+          await execFn('git', ['-C', safeTargetDir, 'fetch', '--depth', '1', 'origin', target.pinnedSha], {
+            cwd: safeTargetDir,
+            timeoutMs: DEFAULT_GIT_TIMEOUT_MS,
+            signal
+          });
+          await execFn('git', ['-C', safeTargetDir, 'checkout', '--detach', target.pinnedSha], {
+            cwd: safeTargetDir,
+            timeoutMs: 30_000,
+            signal
+          });
+        }
+        try {
+          const verified = await execFn('git', ['-C', safeTargetDir, 'rev-parse', 'HEAD'], {
+            cwd: safeTargetDir,
+            timeoutMs: 15_000,
+            signal
+          });
+          const verifiedSha = verified.stdout.trim();
+          commitSha = verifiedSha ? verifiedSha.slice(0, 40) : target.pinnedSha;
+        } catch (revErr) {
+          if (isAbortError(revErr, signal)) throw revErr;
+          commitSha = target.pinnedSha;
+        }
+      } catch (err) {
+        if (isAbortError(err, signal)) throw err;
+        this.pushLog(`Pinned checkout skipped; recording baseline at ${commitSha.slice(0, 12)}.`, jobRef);
+      }
     }
 
     return { targetDir: safeTargetDir, commitSha };
@@ -1335,7 +1476,11 @@ export class EvoLabZeroQuotaRunner {
     ].join('\n');
 
     let responseText = '';
-    const timeoutSignal = AbortSignal.timeout(DEFAULT_LLM_TIMEOUT_MS);
+    const timeoutSignal = AbortSignal.timeout(
+      params.engine === 'local-llm-openai-compat'
+        ? DEFAULT_LOCAL_LLM_TIMEOUT_MS
+        : DEFAULT_LLM_TIMEOUT_MS
+    );
     const combinedSignal = AbortSignal.any([params.signal, timeoutSignal]);
 
     if (params.engine === 'local-llm-openai-compat') {
@@ -1360,13 +1505,13 @@ export class EvoLabZeroQuotaRunner {
         if (isAbortError(err, params.signal)) throw err;
         throw new DashboardHttpError(
           502,
-          `Local LLM server unreachable at ${endpoint}. Start Ollama or LM Studio, or switch to $0 Local Sweep.`
+          `Local LLM server unreachable at ${endpoint}. Start Ollama or LM Studio, or switch to $0 Baseline Recorder.`
         );
       }
       if (!resp.ok) {
         throw new DashboardHttpError(
           502,
-          `Local LLM server returned HTTP ${resp.status} at ${endpoint}. Check model "${params.engineCfg.modelName}" or switch to $0 Local Sweep.`
+          `Local LLM server returned HTTP ${resp.status} at ${endpoint}. Check model "${params.engineCfg.modelName}" or switch to $0 Baseline Recorder.`
         );
       }
       const data = (await resp.json()) as { choices?: Array<{ message?: { content?: string } }> };
@@ -1538,17 +1683,19 @@ export class EvoLabZeroQuotaRunner {
     const stamp = formatCompactUtcStamp(completedDate);
     const shortRunId = crypto.randomBytes(4).toString('hex');
     const safeRepo = toSafeSlugSegment(target.repoSlug);
-    const runId = `sweep-${safeRepo}-${stamp}-${shortRunId}`;
+    const safeSha = toSafeSlugSegment(commitSha.slice(0, 12) || 'unknown');
+    const runId = `baseline-${safeRepo}-${stamp}-${shortRunId}`;
 
     const deliverablesDir = ensureSafeSubdir(hubDir, 'deliverables');
+    const baselinesDir = ensureSafeSubdir(hubDir, EVO_LAB_BASELINES_REL_DIR);
     const stagingDir = ensureSafeSubdir(hubDir, 'staging/audit-bridge');
 
-    const bundleFileName = `${safeRepo}-sweep-${stamp}-${shortRunId}-BUNDLE.md`;
+    const bundleFileName = `${safeRepo}-baseline-${stamp}-${shortRunId}-BUNDLE.md`;
     const bundleRelPath = `deliverables/${bundleFileName}`;
     let winnerPatchRelPath: string | null = null;
 
     if (verifiedPatch && patchText) {
-      const patchFileName = `${safeRepo}-sweep-${stamp}-${shortRunId}-WINNER.patch`;
+      const patchFileName = `${safeRepo}-baseline-${stamp}-${shortRunId}-WINNER.patch`;
       winnerPatchRelPath = `deliverables/${patchFileName}`;
       fs.writeFileSync(path.join(deliverablesDir, patchFileName), patchText, {
         encoding: 'utf8',
@@ -1556,29 +1703,24 @@ export class EvoLabZeroQuotaRunner {
       });
     }
 
-    const proposals = buildGapProposalsFromFindings(
-      report.findings,
-      target.repoSlug,
-      shortRunId,
-      completedAtUtc
-    );
-    const gapPacketFileName = `outgoing-evolab-${safeRepo}-${shortRunId}.json`;
-    fs.writeFileSync(
-      path.join(stagingDir, gapPacketFileName),
-      `${JSON.stringify(
-        {
-          schemaVersion: AUDIT_EXCHANGE_SCHEMA_VERSION,
-          source: 'evo-lab-zero-quota',
-          hubSlug,
-          repoSlug: target.repoSlug,
-          commitSha,
-          generatedAt: completedAtUtc,
-          proposals
-        },
-        null,
-        2
-      )}\n`,
-      { encoding: 'utf8', flag: 'wx' }
+    // Record clean per-repo/per-commit ProdWeld baseline snapshot (NEVER emit ProdWeld's own findings as missing-rule gaps).
+    const baselineSnapshot = buildProdWeldBaselineSnapshot({
+      recordedAtUtc: completedAtUtc,
+      hubSlug,
+      repoSlug: target.repoSlug,
+      commitSha,
+      engine,
+      report
+    });
+    const baselineFileName = `prodweld-baseline-${safeRepo}-${safeSha}.json`;
+    const baselineRelPath = `${EVO_LAB_BASELINES_REL_DIR}/${baselineFileName}`;
+    const baselineTargetPath = path.join(baselinesDir, baselineFileName);
+    const baselineTmpPath = `${baselineTargetPath}.${process.pid}.${shortRunId}.tmp`;
+    fs.writeFileSync(baselineTmpPath, `${JSON.stringify(baselineSnapshot, null, 2)}\n`, 'utf8');
+    fs.renameSync(baselineTmpPath, baselineTargetPath);
+    this.pushLog(
+      `Recorded ProdWeld baseline ${baselineFileName} (${baselineSnapshot.summary.totalFindings} already-caught finding(s); 0 circular gaps emitted).`,
+      jobRef
     );
 
     const bundleMd = buildSweepBundleMarkdown({
@@ -1589,7 +1731,7 @@ export class EvoLabZeroQuotaRunner {
       commitSha,
       engine,
       report,
-      stagedGapCount: proposals.length,
+      baselineRelPath,
       verifiedPatch,
       patchRelPath: winnerPatchRelPath,
       llmNote
@@ -1599,9 +1741,16 @@ export class EvoLabZeroQuotaRunner {
       flag: 'wx'
     });
 
+    // Optional auto-ingest only processes genuine pre-existing external staged packets (never circular baseline findings).
     let autoIngested = false;
-    if (autoIngest && proposals.length > 0) {
-      this.pushLog(`Auto-ingesting ${proposals.length} staged gap proposal(s)...`, jobRef);
+    const existingExternalPackets = fs
+      .readdirSync(stagingDir, { withFileTypes: true })
+      .filter((e) => e.isFile() && /^(?:outgoing-|weldbench-candidates-).*\.json$/i.test(e.name));
+    if (autoIngest && existingExternalPackets.length > 0) {
+      this.pushLog(
+        `Auto-ingesting ${existingExternalPackets.length} existing staged blind-spot/WeldBench packet(s)...`,
+        jobRef
+      );
       try {
         const ingestResult = await ingestEvoLabStagingToBridge(
           hubSlug,
@@ -1613,14 +1762,18 @@ export class EvoLabZeroQuotaRunner {
           }
         );
         autoIngested = true;
+        const wbNew = ingestResult.weldbench?.ingestedNew ?? 0;
+        const wbLog = wbNew > 0 ? `, +${wbNew} new WeldBench candidate(s)` : '';
         this.pushLog(
-          `Bridge ingest done (+${ingestResult.gaps.ingestedNew} new gap(s), +${ingestResult.gaps.mergedExisting} merged).`,
+          `Bridge ingest done (+${ingestResult.gaps.ingestedNew} new gap(s), +${ingestResult.gaps.mergedExisting} merged${wbLog}).`,
           jobRef
         );
       } catch (err) {
         const msg = sanitizeNetworkOrSubprocessError(err, 'bridge ingest failed');
         this.pushLog(`Auto-ingest skipped after archive (${msg}).`, jobRef);
       }
+    } else if (autoIngest) {
+      this.pushLog('Baseline recorded cleanly; 0 external blind-spot packets staged to ingest.', jobRef);
     }
 
     const entry: EvoLabHistoryEntry = {
@@ -1629,16 +1782,17 @@ export class EvoLabZeroQuotaRunner {
       completedAtUtc,
       hubSlug,
       repoSlug: target.repoSlug,
-      commitSha,
+      commitSha: commitSha.slice(0, 12),
       engine,
       score: report.summary.score,
       grade: report.summary.grade,
       p0Count: report.summary.p0Count,
       p1Count: report.summary.p1Count,
       p2Count: report.summary.p2Count,
-      stagedGapCount: proposals.length,
+      stagedGapCount: 0,
       stagedFpCount: 0,
       weldbenchCount: 0,
+      baselineRelPath,
       bundleRelPath,
       winnerPatchRelPath,
       autoIngested,

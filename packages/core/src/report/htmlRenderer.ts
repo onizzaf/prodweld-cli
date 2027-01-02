@@ -12,6 +12,7 @@ import {
 } from './auditorSprites.js';
 import { formatComplianceTags, summarizeCompliance } from './complianceMap.js';
 import { lookupExecutiveTerm, type ExecutiveLexiconEntry } from './executiveLexicon.js';
+import { groupFindingsForHumanView } from './findingGrouping.js';
 import {
   applyWeldShieldPublicTransform,
   mapAuditorIdToProprietaryName,
@@ -422,6 +423,7 @@ const REPORT_CSS = `
   .kpi-p1 { color: var(--p1); }
   .kpi-p2 { color: var(--p2); }
   .kpi-pass { color: var(--pass); }
+  .kpi-na { color: var(--muted); }
   .subscores {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
@@ -507,6 +509,17 @@ const REPORT_CSS = `
     overflow-wrap: anywhere;
   }
   .finding p { margin: 4px 0; font-size: 13px; color: var(--ink); }
+  .finding-group-more {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--ink);
+    background: #f0f9ff;
+    border: 1px dashed #7dd3fc;
+    border-radius: var(--radius-sm);
+    padding: 6px 12px;
+    margin: -6px 0 12px 16px;
+  }
+  .finding-group-more strong { color: #0369a1; }
   .rec {
     font-size: 13px;
     background: #ffffff;
@@ -897,32 +910,35 @@ export function renderScorecardHtml(
     }
   }
 
+  const findingGroups = groupFindingsForHumanView(activeReport.findings, { maxPerClass: 3 });
   const findingsHtml =
     activeReport.findings.length === 0
       ? '<div class="clean-box">Zero P0, P1, or P2 findings detected across all executed checks.</div>'
-      : activeReport.findings
-          .map((f) => {
-            const auditorLabel = publicMode
-              ? mapAuditorIdToProprietaryName(f.auditorId)
-              : f.auditorId;
-            const bugClassLabel = publicMode
-              ? sanitizeTextForWeldShield(f.bugClass)
-              : f.bugClass;
-            const complianceTags = formatComplianceTags(f.bugClass);
-            const findingSprite = getAuditorSprite(f.auditorId, auditorScopeById.get(f.auditorId));
-            const findingState = statusSpriteStateClass(f.severity);
-            const findingEmblem = sprites.use(findingSprite, {
-              size: 20,
-              className: `auditor-emblem${findingState ? ` ${findingState}` : ''}`,
-              ariaLabel: ''
-            });
-            const weldFault = resolveWeldFaultForBugClass(f.bugClass);
-            const faultEmblem = sprites.use(getWeldFaultSprite(weldFault.key), {
-              size: 15,
-              className: 'fault-emblem',
-              ariaLabel: ''
-            });
-            return `
+      : findingGroups
+          .map((g) => {
+            const cardsHtml = g.shownFindings
+              .map((f) => {
+                const auditorLabel = publicMode
+                  ? mapAuditorIdToProprietaryName(f.auditorId)
+                  : f.auditorId;
+                const bugClassLabel = publicMode
+                  ? sanitizeTextForWeldShield(f.bugClass)
+                  : f.bugClass;
+                const complianceTags = formatComplianceTags(f.bugClass);
+                const findingSprite = getAuditorSprite(f.auditorId, auditorScopeById.get(f.auditorId));
+                const findingState = statusSpriteStateClass(f.severity);
+                const findingEmblem = sprites.use(findingSprite, {
+                  size: 20,
+                  className: `auditor-emblem${findingState ? ` ${findingState}` : ''}`,
+                  ariaLabel: ''
+                });
+                const weldFault = resolveWeldFaultForBugClass(f.bugClass);
+                const faultEmblem = sprites.use(getWeldFaultSprite(weldFault.key), {
+                  size: 15,
+                  className: 'fault-emblem',
+                  ariaLabel: ''
+                });
+                return `
           <div class="finding ${esc(f.severity)}">
             <div class="finding-top">
               <span class="finding-title-wrap">${findingEmblem}<span class="finding-title">${esc(f.title)}</span></span>
@@ -933,6 +949,15 @@ export function renderScorecardHtml(
             <p><strong>Evidence:</strong> <span class="mono">${esc(f.evidence)}</span></p>
             <div class="rec"><strong>Fix:</strong> ${esc(f.recommendation)}</div>
           </div>`;
+              })
+              .join('\n');
+            if (g.hiddenCount > 0) {
+              const bugClassLabel = publicMode
+                ? sanitizeTextForWeldShield(g.bugClass)
+                : g.bugClass;
+              return `${cardsHtml}\n          <div class="finding-group-more"><strong>${esc(g.severity)} · ${esc(bugClassLabel)}</strong> ${esc(g.summarySuffix)}</div>`;
+            }
+            return cardsHtml;
           })
           .join('\n');
 
@@ -1365,7 +1390,7 @@ export function renderScorecardHtml(
       <div class="kpi"><div class="kpi-label">P2 Polish</div><div class="kpi-val kpi-p2">${summary.p2Count}</div></div>
       <div class="kpi"><div class="kpi-label">Chain-Zero Gate</div><div class="kpi-val kpi-val-compact ${summary.chainZeroStatus === 'BLOCKED' ? 'kpi-p0' : (summary.compoundChainCount ?? 0) > 0 ? 'kpi-p1' : 'kpi-pass'}">${summary.compoundChainCount ?? 0} · ${summary.chainZeroStatus ?? 'PASS'}</div></div>
       <div class="kpi"><div class="kpi-label">Checks Evaluated</div><div class="kpi-val">${summary.totalChecksEvaluated}</div></div>
-      <div class="kpi"><div class="kpi-label">Auditors Run</div><div class="kpi-val">${summary.auditorsRun}</div></div>
+      <div class="kpi"><div class="kpi-label">Auditors Executed</div><div class="kpi-val">${summary.auditorsPassed + summary.auditorsFailed}/${summary.auditorsRun}</div></div>
     </div>
 
     ${summary.categorySubscores ? `<div class="subscores" role="region" aria-label="Category Subscores">
@@ -1377,7 +1402,7 @@ export function renderScorecardHtml(
       ]
         .map(
           (s) =>
-            `<div class="subscore-card"><div class="kpi-label">${esc(s.label)}</div><div class="subscore-val ${s.unverified || s.p0Count > 0 ? 'kpi-p0' : s.p1Count > 0 ? 'kpi-p1' : 'kpi-pass'}">${s.score}/100 · ${esc(s.grade)}${s.unverified ? ' (Unverified)' : ''}</div><div class="subscore-meta">${s.p0Count} P0 · ${s.p1Count} P1 · ${s.p2Count} P2</div></div>`
+            `<div class="subscore-card"><div class="kpi-label">${esc(s.label)}</div><div class="subscore-val ${s.unverified || s.p0Count > 0 ? 'kpi-p0' : s.p1Count > 0 ? 'kpi-p1' : s.notRun || s.score === null ? 'kpi-na' : 'kpi-pass'}">${s.unverified ? `${s.score ?? 0}/100 · ${esc(s.grade ?? 'F')} (Unverified)` : s.notRun || s.score === null || s.grade === null ? 'N/A · Not run' : `${s.score}/100 · ${esc(s.grade)}`}</div><div class="subscore-meta">${!s.unverified && (s.notRun || s.score === null) ? esc(s.notRunReason ?? 'No auditor for this category executed in this run') : `${s.p0Count} P0 · ${s.p1Count} P1 · ${s.p2Count} P2`}</div></div>`
         )
         .join('\n      ')}
     </div>` : ''}

@@ -506,7 +506,55 @@ function splitSqlValues(tuple: string): string[] {
   return parts;
 }
 
-function findPublicStorageBucketInsert(text: string): { evidence: string; index: number } | null {
+const INTENTIONAL_PUBLIC_MEDIA_BUCKET_RE =
+  /^(?:avatars?|account_images?|profile_images?|user_avatars?|public_images?|thumbnails?|logos?|banners?|covers?)$/i;
+const STORAGE_OBJECT_POLICY_RE =
+  /CREATE\s+POLICY\s+[^;]{0,600}?\bON\s+(?:"?storage"?\.)?"?objects"?\b[^;]{0,1200};/gi;
+
+function unquoteSqlStringLiteral(val: string | undefined): string | null {
+  if (!val) return null;
+  const trimmed = val.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/''/g, "'").trim().toLowerCase();
+  }
+  return null;
+}
+
+function collectScopedStorageBuckets(sqlTexts: readonly string[]): {
+  ownerScopedBuckets: Set<string>;
+  openPolicyBuckets: Set<string>;
+} {
+  const ownerScopedBuckets = new Set<string>();
+  const openPolicyBuckets = new Set<string>();
+  for (const sqlText of sqlTexts) {
+    STORAGE_OBJECT_POLICY_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = STORAGE_OBJECT_POLICY_RE.exec(sqlText)) !== null) {
+      const stmt = m[0];
+      const bucketMatches = [...stmt.matchAll(/\bbucket_id\s*=\s*'([^']+)'/gi)].map((bm) =>
+        bm[1]!.trim().toLowerCase()
+      );
+      if (bucketMatches.length === 0) continue;
+      const isReadOnlySelect = /\bFOR\s+SELECT\b/i.test(stmt);
+      const isPermissive = /(?:USING|WITH\s+CHECK)\s*\(\s*true\s*\)/i.test(stmt);
+      const hasAuthScope = /\bauth\.(?:uid|role|jwt)\s*\(/i.test(stmt);
+      for (const b of bucketMatches) {
+        if (isPermissive || (!isReadOnlySelect && !hasAuthScope)) {
+          openPolicyBuckets.add(b);
+        } else if (!isReadOnlySelect && hasAuthScope) {
+          ownerScopedBuckets.add(b);
+        }
+      }
+    }
+  }
+  return { ownerScopedBuckets, openPolicyBuckets };
+}
+
+function findPublicStorageBucketInsert(
+  text: string,
+  ownerScopedBuckets: ReadonlySet<string>,
+  openPolicyBuckets: ReadonlySet<string>
+): { evidence: string; index: number } | null {
   STORAGE_BUCKET_INSERT_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = STORAGE_BUCKET_INSERT_RE.exec(text)) !== null) {
@@ -518,9 +566,22 @@ function findPublicStorageBucketInsert(text: string): { evidence: string; index:
         .map((c) => c.trim().replace(/^"|"$/g, '').toLowerCase());
       const publicIdx = cols.indexOf('public');
       if (publicIdx === -1) continue;
+      const idIdx = cols.indexOf('id');
+      const nameIdx = cols.indexOf('name');
       for (const tuple of tuples) {
         const vals = splitSqlValues(tuple);
         if (vals[publicIdx]?.toLowerCase() === 'true') {
+          const bucketId =
+            unquoteSqlStringLiteral(idIdx >= 0 ? vals[idIdx] : undefined) ??
+            unquoteSqlStringLiteral(nameIdx >= 0 ? vals[nameIdx] : undefined);
+          if (
+            bucketId &&
+            INTENTIONAL_PUBLIC_MEDIA_BUCKET_RE.test(bucketId) &&
+            ownerScopedBuckets.has(bucketId) &&
+            !openPolicyBuckets.has(bucketId)
+          ) {
+            continue;
+          }
           return { evidence: `${match[0]}(${tuple})`, index: match.index };
         }
       }
@@ -528,6 +589,15 @@ function findPublicStorageBucketInsert(text: string): { evidence: string; index:
       for (const tuple of tuples) {
         const vals = splitSqlValues(tuple);
         if (vals.some((v) => v.toLowerCase() === 'true')) {
+          const bucketId = unquoteSqlStringLiteral(vals[0]);
+          if (
+            bucketId &&
+            INTENTIONAL_PUBLIC_MEDIA_BUCKET_RE.test(bucketId) &&
+            ownerScopedBuckets.has(bucketId) &&
+            !openPolicyBuckets.has(bucketId)
+          ) {
+            continue;
+          }
           return { evidence: `${match[0]}(${tuple})`, index: match.index };
         }
       }
@@ -555,6 +625,7 @@ export const auditor: ProdWeldRepoAuditor = {
     // Aggregate ENABLE ROW LEVEL SECURITY per normalized table name across ALL repo .sql migrations
     // so split migrations (e.g. 0001_tables.sql + 0002_rls.sql) produce zero false positives.
     const rlsEnabledTables = new Set<string>();
+    const allStrippedSqlTexts: string[] = [];
     let repoHasSupabaseSignal = false;
     let repoHasNonSupabaseOrmOnly = false;
     let repoHasExplicitOrmManifest = false;
@@ -576,6 +647,7 @@ export const auditor: ProdWeldRepoAuditor = {
       }
       if (p.endsWith('.sql')) {
         const sqlText = stripSqlCommentsPreserveLines(f.readText());
+        allStrippedSqlTexts.push(sqlText);
         if (/\bauth\.uid\b|\bstorage\.buckets\b|\bstorage\.objects\b|\bENABLE\s+ROW\s+LEVEL\s+SECURITY\b|\bCREATE\s+POLICY\b/i.test(sqlText)) {
           repoHasSupabaseSignal = true;
         }
@@ -590,6 +662,7 @@ export const auditor: ProdWeldRepoAuditor = {
       }
     }
     repoHasNonSupabaseOrmOnly = repoHasExplicitOrmManifest && !repoHasSupabaseSignal;
+    const { ownerScopedBuckets, openPolicyBuckets } = collectScopedStorageBuckets(allStrippedSqlTexts);
 
     const reportedPermissivePolicies = new Set<string>();
 
@@ -655,7 +728,11 @@ export const auditor: ProdWeldRepoAuditor = {
         const looksLikeSqliteDdl =
           NON_POSTGRES_DDL_RE.test(text) &&
           !/\bauth\.uid\b|\bpublic\.|\bCREATE\s+POLICY\b|\bENABLE\s+ROW\s+LEVEL\s+SECURITY\b/i.test(text);
-        const isCloudflareD1Sqlite = hasD1Wrangler && looksLikeSqliteDdl;
+        const hasPostgresOrSupabaseDdl =
+          /\bauth\.uid\b|\bpublic\.|\bCREATE\s+POLICY\b|\bENABLE\s+ROW\s+LEVEL\s+SECURITY\b|\bUUID\b|\bTIMESTAMPTZ\b|\bBIGSERIAL\b|\bSERIAL\b|\bJSONB\b|\bBYTEA\b|\bVARCHAR\b/i.test(
+            text
+          );
+        const isCloudflareD1Sqlite = hasD1Wrangler && (looksLikeSqliteDdl || !hasPostgresOrSupabaseDdl);
         const isNonSupabaseOrmFile =
           (NON_SUPABASE_ORM_PATH_RE.test(lower) && !repoHasSupabaseSignal) ||
           repoHasNonSupabaseOrmOnly ||
@@ -771,7 +848,11 @@ export const auditor: ProdWeldRepoAuditor = {
             });
           }
         }
-        const publicBucketMatch = findPublicStorageBucketInsert(text);
+        const publicBucketMatch = findPublicStorageBucketInsert(
+          text,
+          ownerScopedBuckets,
+          openPolicyBuckets
+        );
         if (publicBucketMatch) {
           findings.push({
             id: `public-storage-bucket-${file.relPath}`,

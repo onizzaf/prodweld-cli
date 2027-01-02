@@ -630,12 +630,16 @@ export const auditor: ProdWeldRepoAuditor = {
     }
 
     // Cross-file check: /healthz route mounted alongside reserved-platform configs (Cloud Run / GCP / App Engine / K8s)
+    const CANONICAL_NON_RESERVED_HEALTH_RE =
+      /\.(?:get|all)\s*\(\s*['"`]\/(?:api\/(?:v\d+\/)?)?health(?:check)?['"`]|pathname\s*===\s*['"`]\/(?:api\/(?:v\d+\/)?)?health(?:check)?['"`]/i;
     if (reservedPlatformEvidence && routeCodeFiles.length > 0) {
       checksEvaluated++;
       for (const rf of routeCodeFiles) {
         HEALTHZ_ROUTE_HANDLER_RE.lastIndex = 0;
         const hit = HEALTHZ_ROUTE_HANDLER_RE.exec(rf.code);
         if (!hit) continue;
+        // Do not warn when the same file already mounts a canonical non-reserved health route (e.g. /api/v1/health)
+        if (CANONICAL_NON_RESERVED_HEALTH_RE.test(rf.code)) continue;
         const line = findLineNumber(rf.text, hit.index);
         findings.push({
           id: `reserved-healthz-path-${rf.normPath}-${line}`,

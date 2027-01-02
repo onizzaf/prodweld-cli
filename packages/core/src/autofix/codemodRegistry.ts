@@ -34,6 +34,102 @@ export interface CodemodProposal {
   afterContent: string;
 }
 
+const JS_TS_SYNTAX_CHECK_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i;
+
+/**
+ * Post-transform TypeScript parser syntax gate.
+ * Returns true if `afterSource` introduces any new parser syntax diagnostics
+ * compared to `beforeSource` (e.g., dangling member expressions).
+ */
+export function hasNewTypeScriptSyntaxErrors(
+  beforeSource: string,
+  afterSource: string,
+  relPath: string
+): boolean {
+  if (!JS_TS_SYNTAX_CHECK_EXT_RE.test(relPath)) return false;
+  const parsedAfter = parseSourceFile(afterSource, relPath);
+  if (!parsedAfter?.ts) return false;
+  const ts = parsedAfter.ts;
+
+  const countSyntaxDiags = (code: string, sf: any): number => {
+    if (Array.isArray(sf?.parseDiagnostics) && sf.parseDiagnostics.length > 0) {
+      return sf.parseDiagnostics.length;
+    }
+    if (typeof ts.transpileModule === 'function') {
+      const res = ts.transpileModule(code, {
+        fileName: relPath,
+        reportDiagnostics: true,
+        compilerOptions: {
+          target: ts.ScriptTarget?.ESNext ?? 99,
+          jsx: ts.JsxEmit?.Preserve ?? 1,
+          allowJs: true
+        }
+      });
+      if (Array.isArray(res?.diagnostics)) {
+        return res.diagnostics.filter((d: any) => d?.category === (ts.DiagnosticCategory?.Error ?? 1)).length;
+      }
+    }
+    return 0;
+  };
+
+  const afterCount = countSyntaxDiags(afterSource, parsedAfter.sourceFile);
+  if (afterCount === 0) return false;
+  const parsedBefore = parseSourceFile(beforeSource, relPath);
+  const beforeCount = countSyntaxDiags(beforeSource, parsedBefore?.sourceFile);
+  return afterCount > beforeCount;
+}
+
+/**
+ * AST-backed replacement for unguarded `parseInt(x, 10)` and `Number.parseInt(x, 10)`.
+ * Replaces the full CallExpression span so `Number.` is never left dangling, and skips
+ * calls already guarded by `/^\d+$/.test(...)`.
+ */
+function fixStrictDigitParseIntAst(source: string, relPath: string): string {
+  const calls = findCallExpressions(source, ['parseInt', 'Number.parseInt'], relPath).filter(
+    (c) =>
+      (c.callee === 'parseInt' || c.callee === 'Number.parseInt') &&
+      c.argCount === 2 &&
+      c.argsText[1]?.trim() === '10' &&
+      c.node
+  );
+  if (calls.length === 0) return source;
+
+  const edits: Array<{ start: number; end: number; replacement: string }> = [];
+  for (const call of calls) {
+    const argText = call.argsText[0]?.trim();
+    if (!argText) continue;
+    // Skip calls already wrapped in strict digit validation (e.g. `String(x).trim()`)
+    if (/^String\s*\([\s\S]+\)\.trim\s*\(\s*\)$/.test(argText)) continue;
+    const start = typeof call.node.getStart === 'function' ? call.node.getStart() : -1;
+    const end = typeof call.node.getEnd === 'function' ? call.node.getEnd() : -1;
+    if (start < 0 || end <= start) continue;
+    const prefixWindow = source.slice(Math.max(0, start - 96), start);
+    if (/\/\^\\d\+\$\/\.test\s*\(/.test(prefixWindow)) continue;
+    edits.push({
+      start,
+      end,
+      replacement: `(/^\\d+$/.test(String(${argText}).trim()) ? Number.parseInt(String(${argText}).trim(), 10) : Number.NaN)`
+    });
+  }
+  if (edits.length === 0) return source;
+
+  // Drop nested/overlapping edits (keep outermost spans) so reverse splicing never corrupts offsets
+  const sortedAsc = [...edits].sort((a, b) => a.start - b.start || b.end - a.end);
+  const nonOverlapping: Array<{ start: number; end: number; replacement: string }> = [];
+  let lastEnd = -1;
+  for (const e of sortedAsc) {
+    if (e.start < lastEnd) continue;
+    nonOverlapping.push(e);
+    lastEnd = e.end;
+  }
+
+  let updated = source;
+  for (const e of nonOverlapping.sort((a, b) => b.start - a.start)) {
+    updated = `${updated.slice(0, e.start)}${e.replacement}${updated.slice(e.end)}`;
+  }
+  return updated;
+}
+
 const DEFAULT_HEADERS_CONTENT = `/*
   X-Content-Type-Options: nosniff
   X-Frame-Options: DENY
@@ -793,6 +889,7 @@ export function planDeterministicCodemods(opts: {
     ): void => {
       if (!isCodemodAllowed(codemodId)) return;
       if (nextContent === current) return;
+      if (hasNewTypeScriptSyntaxErrors(current, nextContent, rel)) return;
       proposals.push({
         codemodId,
         bugClass,
@@ -971,18 +1068,17 @@ export function planDeterministicCodemods(opts: {
       );
     }
 
-    // 3i. Strict digit parsing for unguarded parseInt
-    if (fileBugs?.has('unguarded-prefix-parseint-input') && /\bparseInt\s*\(\s*([A-Za-z0-9_$.]+)\s*,\s*10\s*\)/.test(current)) {
-      const updated = current.replace(
-        /\bparseInt\s*\(\s*([A-Za-z0-9_$.]+)\s*,\s*10\s*\)/g,
-        '(/^\\d+$/.test(String($1).trim()) ? Number.parseInt(String($1).trim(), 10) : Number.NaN)'
-      );
-      recordTransform(
-        'strict-digit-parseint',
-        'unguarded-prefix-parseint-input',
-        'Guard parseInt(..., 10) with strict /^\\d+$/ numeric validation',
-        updated
-      );
+    // 3i. Strict digit parsing for unguarded parseInt / Number.parseInt (AST-backed)
+    if (fileBugs?.has('unguarded-prefix-parseint-input') && /\bparseInt\s*\(/.test(current)) {
+      const updated = fixStrictDigitParseIntAst(current, rel);
+      if (updated !== current) {
+        recordTransform(
+          'strict-digit-parseint',
+          'unguarded-prefix-parseint-input',
+          'Guard parseInt(..., 10) / Number.parseInt(..., 10) with strict /^\\d+$/ numeric validation',
+          updated
+        );
+      }
     }
 
     // 3j. Fetch AbortSignal.timeout(10_000) — AST-backed so method definitions like `async fetch(req)` are never mutated

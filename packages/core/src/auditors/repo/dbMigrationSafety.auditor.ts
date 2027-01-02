@@ -38,7 +38,106 @@ const SQL_ALTER_COL_TYPE_ACTION_RE = /^\s*ALTER\s+(?:COLUMN\s+)?[\w."`]+\s+(?:SE
 const SQL_DROP_DB_OR_SCHEMA_RE = /\bDROP\s+(?:DATABASE|SCHEMA)\b/i;
 const SQL_DROP_COLUMN_RE =
   /\bALTER\s+TABLE\s+[\w."`]+\s+DROP\s+(?:COLUMN\s+(?:IF\s+EXISTS\s+)?[\w."`]+|(?!CONSTRAINT\b|INDEX\b|POLICY\b|TRIGGER\b|DEFAULT\b)[\w."`]+)/i;
-const SQL_UPDATE_SET_RE = /^\s*UPDATE\s+[\w."`]+\s+SET\b/i;
+const SQL_UPDATE_SET_RE = /^\s*UPDATE\s+(?:ONLY\s+)?([\w."`]+)\s+SET\b/i;
+const SQL_ADD_COLUMN_ACTION_NAME_RE =
+  /^\s*ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?!CONSTRAINT\b|PRIMARY\b|UNIQUE\b|FOREIGN\b|CHECK\b|INDEX\b|VALUE\b)([\w"`]+)/i;
+
+function unquoteSqlIdent(id: string): string {
+  return id.replace(/^[\w"`]+\./, '').replace(/["`]/g, '').toLowerCase();
+}
+
+function recordAddedColumnsFromAlter(coreSql: string, addedColsByTable: Map<string, Set<string>>): void {
+  const alterHead = SQL_ALTER_TABLE_HEAD_RE.exec(coreSql);
+  if (!alterHead?.[1] || !alterHead[2]) return;
+  const targetTable = normalizeTableName(alterHead[1]);
+  const actions = splitTopLevelCommas(alterHead[2].replace(/;\s*$/, ''));
+  for (const action of actions) {
+    const am = SQL_ADD_COLUMN_ACTION_NAME_RE.exec(action);
+    if (!am?.[1]) continue;
+    let cols = addedColsByTable.get(targetTable);
+    if (!cols) {
+      cols = new Set<string>();
+      addedColsByTable.set(targetTable, cols);
+    }
+    cols.add(unquoteSqlIdent(am[1]));
+  }
+}
+
+function extractUpdateSetClause(updateSql: string, startIdx: number): string {
+  let depthParen = 0;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = startIdx; i < updateSql.length; i++) {
+    const ch = updateSql[i]!;
+    if (inSingle) {
+      if (ch === '\'') {
+        if (updateSql[i + 1] === '\'') i++;
+        else inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        if (updateSql[i + 1] === '"') i++;
+        else inDouble = false;
+      }
+      continue;
+    }
+    if (ch === '\'') {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === '(') {
+      depthParen++;
+      continue;
+    }
+    if (ch === ')') {
+      if (depthParen > 0) depthParen--;
+      continue;
+    }
+    if (depthParen === 0) {
+      if (ch === ';') return updateSql.slice(startIdx, i);
+      const prev = i > 0 ? updateSql[i - 1]! : ' ';
+      if (!/[A-Za-z0-9_$]/.test(prev)) {
+        const tail = updateSql.slice(i);
+        if (/^(?:FROM|WHERE|RETURNING)\b/i.test(tail)) {
+          return updateSql.slice(startIdx, i);
+        }
+      }
+    }
+  }
+  return updateSql.slice(startIdx);
+}
+
+/**
+ * `UPDATE t SET "new_col" = "old_col"` with no WHERE is a whole-table backfill, not data loss, only when
+ * every assigned column was created by a preceding `ALTER TABLE t ADD COLUMN` on the same table in the
+ * same migration file (comment-free SQL statements walked in order).
+ */
+function isBackfillOfColumnsAddedOnSameTable(
+  updateSql: string,
+  addedColsByTable: ReadonlyMap<string, ReadonlySet<string>>
+): boolean {
+  const head = SQL_UPDATE_SET_RE.exec(updateSql);
+  if (!head?.[1]) return false;
+  const targetTable = normalizeTableName(head[1]);
+  const added = addedColsByTable.get(targetTable);
+  if (!added || added.size === 0) return false;
+
+  const setClause = extractUpdateSetClause(updateSql, head.index + head[0].length);
+  const parts = splitTopLevelCommas(setClause);
+  if (parts.length === 0) return false;
+  for (const part of parts) {
+    const m = /^\s*([\w."`]+)\s*=/.exec(part);
+    if (!m?.[1]) return false;
+    if (!added.has(unquoteSqlIdent(m[1]))) return false;
+  }
+  return true;
+}
 
 const ORM_ALWAYS_DANGEROUS_RE =
   /\b(?:prisma\s+db\s+push\b[^\n]*(?:--force-reset|--accept-data-loss)|drizzle-kit\s+push\b[^\n]*--force|typeorm\s+schema:drop|sequelize(?:-cli)?\s+db:drop|knex\s+migrate:rollback\s+--all)\b/gi;
@@ -363,8 +462,10 @@ export const auditor: ProdWeldRepoAuditor = {
         }
 
         if (!SQL_APPROVED_DESTRUCTIVE_RE.test(text)) {
+          const addedColsByTable = new Map<string, Set<string>>();
           for (const stmt of statements) {
             const coreSql = stripLeadingSqlCte(stmt.codeOnly);
+            recordAddedColumnsFromAlter(coreSql, addedColsByTable);
             let destructiveHit: string | null = null;
             const dropDbMatch = SQL_DROP_DB_OR_SCHEMA_RE.exec(coreSql);
             const dropColMatch = SQL_DROP_COLUMN_RE.exec(coreSql);
@@ -372,7 +473,11 @@ export const auditor: ProdWeldRepoAuditor = {
               destructiveHit = dropDbMatch[0];
             } else if (dropColMatch) {
               destructiveHit = dropColMatch[0];
-            } else if (SQL_UPDATE_SET_RE.test(coreSql) && !hasTopLevelSqlKeyword(coreSql, 'WHERE')) {
+            } else if (
+              SQL_UPDATE_SET_RE.test(coreSql) &&
+              !hasTopLevelSqlKeyword(coreSql, 'WHERE') &&
+              !isBackfillOfColumnsAddedOnSameTable(coreSql, addedColsByTable)
+            ) {
               destructiveHit = stmt.text;
             }
 

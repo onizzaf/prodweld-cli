@@ -24,7 +24,7 @@ const TRIVIAL_EXPECT_RE = new RegExp(`expect\\(\\s*(true|false|1|0)\\s*\\)\\.to(
 const EMPTY_TEST_RE = new RegExp(`\\b(?:it|test)\\s*\\([^,]+,\\s*(?:async\\s*)?\\([^)]*\\)\\s*=>\\s*\\{\\s*\\}\\s*\\)`);
 
 const SAFE_LAST_CMD_RE =
-  /^(?:(?:sudo\s+)?(?:kill|pkill|killall|rm|rmdir|unlink)\b|(?:(?:npm|pnpm|yarn)\s+outdated)\b|(?:docker(?:-compose|\s+compose)?(?:\s+-[a-z]\s+\S+|\s+--[a-z-]+(?:=\S+|\s+\S+))*\s+(?:stop|rm|kill|down)\b)|(?:docker\s+(?:logs|ps|inspect|stats)\b)|(?:helm\s+uninstall\b)|(?:kubectl\s+(?:delete|logs)\b)|(?:["']?\$[A-Za-z_][A-Za-z0-9_]*["']?\s+(?:teardown|cleanup|stop|down)(?:\s+[0-9]*>&[0-9-]+|\s*[0-9]*>\s*\/dev\/null)*\s*$)|(?:[\w./"-]+\s+(?:teardown|stop|down|cleanup)(?:\s+[0-9]*>&[0-9-]+|\s*[0-9]*>\s*\/dev\/null)*\s*$))/i;
+  /^(?:(?:sudo\s+)?(?:kill|pkill|killall|rm|rmdir|unlink)\b|(?:(?:npm|pnpm|yarn)\s+outdated)\b|(?:docker(?:-compose|\s+compose)?(?:\s+-[a-z]\s+\S+|\s+--[a-z-]+(?:=\S+|\s+\S+))*\s+(?:stop|rm|kill|down)\b)|(?:docker\s+(?:logs|ps|inspect|stats)\b)|(?:(?:cat|tail|head)(?:\s+-{1,2}[A-Za-z0-9=-]+(?:\s+\d+)?)*\s+["']?[^\s;|&"'`()]*(?:\.log|\/logs?\/[^\s;|&"'`()]*)["']?\s*$)|(?:helm\s+uninstall\b)|(?:kubectl\s+(?:delete|logs)\b)|(?:["']?\$[A-Za-z_][A-Za-z0-9_]*["']?\s+(?:teardown|cleanup|stop|down)(?:\s+[0-9]*>&[0-9-]+|\s*[0-9]*>\s*\/dev\/null)*\s*$)|(?:[\w./"-]+\s+(?:teardown|stop|down|cleanup)(?:\s+[0-9]*>&[0-9-]+|\s*[0-9]*>\s*\/dev\/null)*\s*$))/i;
 const SAFE_DOCKER_CLEANUP_ACTION_RE = /^(?:teardown|cleanup|stop|down)$/i;
 const DOCKER_RUN_VALUE_FLAGS = new Set([
   '-e', '--env', '--env-file', '-v', '--volume', '-p', '--publish',

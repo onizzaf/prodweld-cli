@@ -173,7 +173,7 @@ export function buildWeldedShutProofModel(input: WeldedShutProofInput): WeldedSh
     );
     const scope: ScopeCoverageReport | undefined = diff.afterScopeCoverage;
     const isPartialOutOfLane = scope?.tier === 'PARTIAL_STACK_OUT_OF_LANE';
-    const scopeLabel = scope?.badgeScopeLabel ?? 'Full-Stack Verified';
+    const scopeLabel = scope?.badgeScopeLabel ?? 'Hardening Diff Scope';
     const scopeNote = cleanText(
       scope?.disclosureNote ?? 'Repository hardened and re-verified with WeldDiff.',
       redactPaths
@@ -291,9 +291,11 @@ export function buildWeldedShutProofModel(input: WeldedShutProofInput): WeldedSh
   const chainZeroProven = chainsAfter === 0 && report.summary.p0Count === 0;
   const scope = report.scopeCoverage;
   const isPartialOutOfLane = scope?.tier === 'PARTIAL_STACK_OUT_OF_LANE';
-  const scopeLabel = scope?.badgeScopeLabel ?? 'Full-Stack Verified';
+  const scopeLabel =
+    scope?.badgeScopeLabel ??
+    (report.target.url || report.target.staticDir ? 'Verified Scope' : 'Code-Only (No Live URL)');
   const scopeNote = cleanText(
-    scope?.disclosureNote ?? 'Automated full-stack security, reliability, and launch verification.',
+    scope?.disclosureNote ?? 'Automated security and reliability verification.',
     allRedact
   );
   const fp = report.edgeFingerprint;

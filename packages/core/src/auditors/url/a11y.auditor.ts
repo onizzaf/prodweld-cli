@@ -28,6 +28,7 @@ interface A11ySnapshot {
   axeChecksCount?: number;
   liveRegionOrPrintIssues?: string[];
   forcedColorsOrMotionIssues?: string[];
+  unexplainedDisabledButtons?: string[];
 }
 
 interface AxeRunResult {
@@ -88,7 +89,8 @@ export const auditor: ProdWeldUrlAuditor = {
     'a11y-color-contrast',
     'a11y-axe-violation',
     'persistent-aria-live-region-and-print-chrome',
-    'forced-colors-and-reduced-motion-audit'
+    'forced-colors-and-reduced-motion-audit',
+    'live-unexplained-disabled-button'
   ],
   async run(ctx) {
     const snap = await ctx.page.evaluate((): A11ySnapshot => {
@@ -269,6 +271,81 @@ export const auditor: ProdWeldUrlAuditor = {
         );
       }
 
+      const unexplainedDisabledButtons: string[] = [];
+      const EXPLAINED_DISABLED_LABEL_RE =
+        /\b(?:loading|saving|submitting|processing|pending|coming\s+soon|sold\s+out|out\s+of\s+stock|unavailable|current|selected|completed|done|sent|saved|copied|previous|prev|next|first|last|page\s+\d+)\b|[‹›«»←→]/i;
+      const disabledBtnSelector =
+        'button:disabled, button[aria-disabled="true"], input[type="submit"]:disabled, input[type="button"]:disabled, [role="button"][aria-disabled="true"]';
+      for (const btn of document.querySelectorAll(disabledBtnSelector)) {
+        if (unexplainedDisabledButtons.length >= 5) break;
+        if (btn.hasAttribute('data-prodweld-ignore') || btn.closest('[aria-hidden="true"]')) continue;
+        const st = window.getComputedStyle(btn);
+        if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+        const rect = btn.getBoundingClientRect();
+        if (rect.width < 4 || rect.height < 4) continue;
+
+        const hasTitle = Boolean((btn.getAttribute('title') ?? '').trim());
+        const hasBusy = btn.getAttribute('aria-busy') === 'true';
+        const hasTooltipAttr = Boolean(
+          (btn.getAttribute('data-tooltip') ?? '').trim() ||
+            (btn.getAttribute('data-disabled-reason') ?? '').trim()
+        );
+        const describedByIds = [
+          ...(btn.getAttribute('aria-describedby') ?? '').split(/\s+/),
+          ...(btn.getAttribute('aria-errormessage') ?? '').split(/\s+/)
+        ].filter(Boolean);
+        const hasDescribedByText = describedByIds.some((id) => {
+          const el = document.getElementById(id);
+          return Boolean(el && (el.textContent ?? '').trim().length > 0);
+        });
+        if (hasTitle || hasBusy || hasTooltipAttr || hasDescribedByText) continue;
+
+        const label = (
+          btn.getAttribute('aria-label') ||
+          btn.textContent ||
+          (btn.tagName.toLowerCase() === 'input' ? btn.getAttribute('value') : '') ||
+          ''
+        )
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 80);
+        if (EXPLAINED_DISABLED_LABEL_RE.test(label)) continue;
+
+        const enclosingForm = btn.closest('form');
+        const tagLower = btn.tagName.toLowerCase();
+        const btnType = (btn.getAttribute('type') ?? '').toLowerCase();
+        const isFormSubmit =
+          Boolean(enclosingForm) &&
+          ((tagLower === 'button' && (btnType === '' || btnType === 'submit')) ||
+            (tagLower === 'input' && btnType === 'submit'));
+        if (isFormSubmit && enclosingForm) {
+          const checkedRadioNames = new Set<string>();
+          for (const radio of enclosingForm.querySelectorAll('input[type="radio"]:checked')) {
+            const name = (radio as HTMLInputElement).name;
+            if (name) checkedRadioNames.add(name);
+          }
+          const hasUnfilledRequired = [
+            ...enclosingForm.querySelectorAll('input[required], select[required], textarea[required]')
+          ].some((field) => {
+            const inp = field as HTMLInputElement;
+            if (inp.type === 'radio') {
+              return inp.name ? !checkedRadioNames.has(inp.name) : !inp.checked;
+            }
+            if (inp.type === 'checkbox') return !inp.checked;
+            return !String(inp.value ?? '').trim();
+          });
+          if (hasUnfilledRequired) continue;
+        }
+
+        const disabledAttr =
+          btn.getAttribute('aria-disabled') === 'true' && !btn.matches(':disabled')
+            ? '[aria-disabled="true"]'
+            : '[disabled]';
+        unexplainedDisabledButtons.push(
+          `${tagLower}${disabledAttr}: "${label || '(unlabeled)'}"`
+        );
+      }
+
       return {
         hasLang,
         hasMain,
@@ -277,7 +354,8 @@ export const auditor: ProdWeldUrlAuditor = {
         unlabeledControls,
         headingSkips,
         liveRegionOrPrintIssues,
-        forcedColorsOrMotionIssues
+        forcedColorsOrMotionIssues,
+        unexplainedDisabledButtons
       };
     });
 
@@ -461,6 +539,25 @@ export const auditor: ProdWeldUrlAuditor = {
         url: ctx.url,
         recommendation:
           'Add @media (forced-colors: active) focus/active border overrides using Highlight/CanvasText, and reset html { scroll-behavior: auto; } and transition-duration inside @media (prefers-reduced-motion: reduce).'
+      });
+    }
+
+    const unexplainedDisabledButtons = Array.isArray(snap.unexplainedDisabledButtons)
+      ? snap.unexplainedDisabledButtons
+      : [];
+    if (unexplainedDisabledButtons.length > 0) {
+      findings.push({
+        id: 'a11y-unexplained-disabled-buttons',
+        auditorId: 'a11y',
+        bugClass: 'live-unexplained-disabled-button',
+        severity: 'P2',
+        title: `Visible disabled button${unexplainedDisabledButtons.length === 1 ? '' : 's'} without explanation (${unexplainedDisabledButtons.length})`,
+        detail:
+          'Visible disabled buttons without a title, aria-describedby explanation, aria-busy state, or unfilled required form fields leave users guessing why an action is locked or broken.',
+        evidence: unexplainedDisabledButtons.join(' | ').slice(0, 220),
+        url: ctx.url,
+        recommendation:
+          'Provide a clear explanation via aria-describedby or title (or keep the button interactive and surface inline validation feedback when clicked).'
       });
     }
 

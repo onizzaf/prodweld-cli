@@ -4,6 +4,12 @@ export type ExchangeSchemaVersion = typeof AUDIT_EXCHANGE_SCHEMA_VERSION;
 export type ExchangeSeverity = 'P0' | 'P1' | 'P2';
 export type ExchangeGapStatus = 'proposed' | 'accepted' | 'implemented' | 'wont-fix';
 export type ExchangeFpStatus = 'open' | 'confirmed-fix' | 'wont-fix' | 'resolved';
+export type ExchangeProvenanceTier =
+  | 'deterministic-advisory'
+  | 'executable-repro'
+  | 'frontier-verified'
+  | 'local-llm-patch-verified'
+  | 'local-llm-unverified';
 
 export interface ExchangeAuditorBrand {
   name: string;
@@ -98,6 +104,10 @@ export interface RuleGapProposal {
   triageRationale?: string;
   implementedByAuditorId?: string;
   implementedBugClass?: string;
+  provenanceTier?: ExchangeProvenanceTier;
+  distinctRepos?: number;
+  evidenceQuote?: string;
+  reproCommand?: string;
 }
 
 export interface FalsePositiveProposal {
@@ -130,6 +140,44 @@ const VALID_GAP_STATUSES = new Set<ExchangeGapStatus>([
   'implemented',
   'wont-fix'
 ]);
+const VALID_PROVENANCE_TIERS = new Set<ExchangeProvenanceTier>([
+  'deterministic-advisory',
+  'executable-repro',
+  'frontier-verified',
+  'local-llm-patch-verified',
+  'local-llm-unverified'
+]);
+const DETERMINISTIC_ADVISORY_SOURCE_RE =
+  /(?:^prodweld-rule-feed|rule-feed|cisa-kev|ghsa|osv|semgrep|codeql|npm-audit|advisory|\bcve\b|arcbeacon|beacon|weldchain|fusion-mine|corpus-harvest|weldcorpus|lab-mine|weldlab)/i;
+const LOCAL_LLM_SOURCE_RE =
+  /(?:local-ollama|local-14b|local-llm|qwen|ollama|evo-lab|reality-war)/i;
+const FRONTIER_VERIFIED_SOURCE_RE =
+  /(?:frontier-verified|frontier|manual-audit|human-verified|verified-audit|red-team-verified)/i;
+
+export function inferGapProvenanceTier(
+  proposal: Pick<RuleGapProposal, 'sourceTool' | 'provenanceTier' | 'reproCommand'>
+): ExchangeProvenanceTier {
+  if (
+    typeof proposal.provenanceTier === 'string' &&
+    VALID_PROVENANCE_TIERS.has(proposal.provenanceTier as ExchangeProvenanceTier)
+  ) {
+    return proposal.provenanceTier;
+  }
+  if (typeof proposal.reproCommand === 'string' && proposal.reproCommand.trim().length > 0) {
+    return 'executable-repro';
+  }
+  const src = String(proposal.sourceTool ?? '').trim();
+  if (DETERMINISTIC_ADVISORY_SOURCE_RE.test(src)) {
+    return 'deterministic-advisory';
+  }
+  if (LOCAL_LLM_SOURCE_RE.test(src)) {
+    return 'local-llm-unverified';
+  }
+  if (FRONTIER_VERIFIED_SOURCE_RE.test(src)) {
+    return 'frontier-verified';
+  }
+  return 'local-llm-unverified';
+}
 const VALID_FP_STATUSES = new Set<ExchangeFpStatus>([
   'open',
   'confirmed-fix',
@@ -619,6 +667,10 @@ export function validateRuleGapProposal(input: unknown): ExchangeValidationResul
     }
   }
 
+  if (isNonEmptyString(input.gapId) && !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(input.gapId.trim())) {
+    errors.push('gapId must contain only safe identifier characters (max 160 chars).');
+  }
+
   if (!isValidIsoTimestamp(input.discoveredAt)) {
     errors.push('discoveredAt must be a valid ISO timestamp string.');
   }
@@ -665,6 +717,33 @@ export function validateRuleGapProposal(input: unknown): ExchangeValidationResul
     typeof input.implementedBugClass !== 'string'
   ) {
     errors.push('implementedBugClass must be a string when provided.');
+  }
+
+  if (
+    input.provenanceTier !== undefined &&
+    (typeof input.provenanceTier !== 'string' ||
+      !VALID_PROVENANCE_TIERS.has(input.provenanceTier as ExchangeProvenanceTier))
+  ) {
+    errors.push(
+      'provenanceTier must be one of "deterministic-advisory", "executable-repro", "frontier-verified", "local-llm-patch-verified", or "local-llm-unverified" when provided.'
+    );
+  }
+
+  if (
+    input.distinctRepos !== undefined &&
+    (typeof input.distinctRepos !== 'number' ||
+      !Number.isInteger(input.distinctRepos) ||
+      input.distinctRepos < 0)
+  ) {
+    errors.push('distinctRepos must be an integer >= 0 when provided.');
+  }
+
+  if (input.evidenceQuote !== undefined && typeof input.evidenceQuote !== 'string') {
+    errors.push('evidenceQuote must be a string when provided.');
+  }
+
+  if (input.reproCommand !== undefined && typeof input.reproCommand !== 'string') {
+    errors.push('reproCommand must be a string when provided.');
   }
 
   if (errors.length > 0) {

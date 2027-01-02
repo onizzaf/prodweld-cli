@@ -218,8 +218,22 @@ function detectStubInFunction(
     };
   }
 
+  // A body with a boolean-deniable predicate return (`return !hasActiveSubscription`, `return a === b`,
+  // `return count > 0`) can evaluate to `false` to reject, distinguishing computed business predicates
+  // (e.g. `isPurchasableForUser`) from always-allow auth stubs like `if (req.user) return req.user; return true;`.
+  const hasBooleanDeniableReturn = [...meaningfulCode.matchAll(/\breturn\b[ \t]*([^;\n}]*)/g)].some((rm) => {
+    const expr = (rm[1] ?? '').trim();
+    if (!expr || /\|\|\s*true\b/.test(expr)) return false;
+    return (
+      /^!(?!=)/.test(expr) ||
+      /(?:===|!==|==|!=|<=|>=|<|>|\binstanceof\b|\bin\b|&&)/.test(expr) ||
+      /\.(?:some|every|includes|has|test|startsWith|endsWith)\s*\(/.test(expr)
+    );
+  });
+
   if (
     !hasDenyOrVerify &&
+    !hasBooleanDeniableReturn &&
     (returnsAllow || /^(?:return\s+\{\s*(?:id|role|user)\s*:|const\s+\w+\s*=[\s\S]*return\s+true)/i.test(meaningfulCode))
   ) {
     // Allow small structural wrappers only if they call another real guard

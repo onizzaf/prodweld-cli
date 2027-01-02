@@ -681,21 +681,59 @@ export async function runLiveBundleAndApiProbe(
     const acac = (res.headers['access-control-allow-credentials'] ?? '').trim().toLowerCase();
     const vary = (res.headers['vary'] ?? '').trim().toLowerCase();
     const contentType = (res.headers['content-type'] ?? '').toLowerCase();
+    const parsedProbeUrl = (() => {
+      try {
+        return new URL(probeUrl);
+      } catch {
+        return null;
+      }
+    })();
+    const isLoopbackHost =
+      parsedProbeUrl !== null &&
+      /^(?:(?:.+\.)?localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\]|::1)$/i.test(
+        parsedProbeUrl.hostname
+      );
+    const probePathname = parsedProbeUrl?.pathname ?? '/';
 
-    if (acao === UNTRUSTED_ORIGIN.toLowerCase() && (acac === 'true' || contentType.includes('application/json'))) {
+    if (
+      acao === UNTRUSTED_ORIGIN.toLowerCase() &&
+      (acac === 'true' || contentType.includes('application/json') || isLoopbackHost)
+    ) {
       findings.push({
         id: `live-cors-reflection-${probeUrl}`,
         auditorId: 'live-bundle-api-probe',
         bugClass: 'live-cors-origin-reflection',
         severity: 'P0',
         findingScope: 'origin',
-        title: `Live endpoint reflects untrusted CORS Origin (${new URL(probeUrl).pathname})`,
-        detail: acac === 'true'
-          ? 'The server reflects an arbitrary untrusted Origin with Access-Control-Allow-Credentials: true, allowing any malicious site to read authenticated responses.'
-          : 'An API/JSON response dynamically reflects an arbitrary untrusted Origin header in Access-Control-Allow-Origin.',
+        title: `Live endpoint reflects untrusted CORS Origin (${probePathname})`,
+        detail:
+          acac === 'true'
+            ? 'The server reflects an arbitrary untrusted Origin with Access-Control-Allow-Credentials: true, allowing any malicious site to read authenticated responses.'
+            : isLoopbackHost
+              ? 'A loopback/local server reflects an arbitrary untrusted Origin header, allowing any website open in the browser to read local responses.'
+              : 'An API/JSON response dynamically reflects an arbitrary untrusted Origin header in Access-Control-Allow-Origin.',
         evidence: `Origin: ${UNTRUSTED_ORIGIN} -> ACAO: ${acao}${acac ? `, ACAC: ${acac}` : ''}`,
         url: probeUrl,
         recommendation: 'Restrict Access-Control-Allow-Origin to an explicit allowlist of trusted origins and never reflect arbitrary request Origin headers.'
+      });
+    } else if (acao === '*' && (isLoopbackHost || acac === 'true')) {
+      findings.push({
+        id: `live-cors-wildcard-${probeUrl}`,
+        auditorId: 'live-bundle-api-probe',
+        bugClass: 'live-cors-origin-reflection',
+        severity: acac === 'true' ? 'P0' : 'P1',
+        findingScope: 'origin',
+        title: isLoopbackHost
+          ? `Loopback endpoint allows wildcard CORS Access-Control-Allow-Origin: * (${probePathname})`
+          : `CORS wildcard combined with Access-Control-Allow-Credentials: true (${probePathname})`,
+        detail: isLoopbackHost
+          ? 'Returning Access-Control-Allow-Origin: * from a loopback server (localhost / 127.0.0.1) permits any hostile website in the user\'s browser to read local responses cross-origin.'
+          : 'Returning Access-Control-Allow-Origin: * alongside Access-Control-Allow-Credentials: true is a broken and unsafe credentialed CORS configuration.',
+        evidence: `Origin: ${UNTRUSTED_ORIGIN} -> ACAO: *${acac ? `, ACAC: ${acac}` : ''}`,
+        url: probeUrl,
+        recommendation: isLoopbackHost
+          ? 'Reject untrusted Origin headers (HTTP 403) and never emit Access-Control-Allow-Origin: * on local/loopback servers.'
+          : 'Replace Access-Control-Allow-Origin: * with an explicit trusted origin allowlist whenever credentials are enabled.'
       });
     } else if (acao && acao !== '*' && !/\borigin\b/i.test(vary)) {
       findings.push({
@@ -704,7 +742,7 @@ export async function runLiveBundleAndApiProbe(
         bugClass: 'live-cors-origin-reflection',
         severity: 'P2',
         findingScope: 'origin',
-        title: `CORS response missing Vary: Origin header (${new URL(probeUrl).pathname})`,
+        title: `CORS response missing Vary: Origin header (${probePathname})`,
         detail:
           'Endpoint returned a specific Access-Control-Allow-Origin header without Vary: Origin, exposing shared caches/CDNs to cross-origin CORS header poisoning.',
         evidence: `ACAO: ${acao}; Vary: ${vary || '(missing)'}`,

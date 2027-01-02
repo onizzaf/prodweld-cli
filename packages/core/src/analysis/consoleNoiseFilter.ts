@@ -5,7 +5,7 @@
  */
 
 export const CLOUDFLARE_TURNSTILE_DECOY_CONSOLE_RE =
-  /^%c%[doOsfi]\s+font-size:\s*0;\s*color:\s*transparent;?(?:\s+(?:\d+(?:\.\d+)?|\{\}|\[object\s+[a-zA-Z0-9_]+\]|JSHandle@\w+|null|undefined))?$/i;
+  /^%c%[doOsfi]\s+font-size:\s*0;\s*color:\s*transparent;?(?:\s+(?:-?\d+(?:\.\d+)?|NaN|-?Infinity|\{\}|\[object\s+[a-zA-Z0-9_]+\]|JSHandle@\w+|null|undefined))?$/i;
 
 function isTurnstileOriginUrl(sourceUrl: string): boolean {
   try {

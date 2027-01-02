@@ -1,6 +1,7 @@
 import { parseSourceFile, type ParsedSourceFile } from '../../analysis/astHelper.js';
 import type { ArcContextGraphV2, AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
 import { hostHeaderRebindingChecks } from './checks/hostHeaderRebindingChecks.js';
+import { checkoutIdorChecks } from './checks/checkoutIdorCheck.js';
 import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
 import { getStrippedCode } from './lexingHelpers.js';
 import { isBrowserClientFile } from './sharedClientPath.js';
@@ -297,7 +298,8 @@ export const auditor: ProdWeldRepoAuditor = {
     'missing-api-rate-limit',
     'idor-missing-owner-scope',
     'rate-limiter-quadratic-eviction-dos',
-    ...hostHeaderRebindingChecks.bugClasses
+    ...hostHeaderRebindingChecks.bugClasses,
+    ...checkoutIdorChecks.bugClasses
   ],
   async run(ctx) {
     const findings: AuditFinding[] = [];
@@ -558,6 +560,7 @@ export const auditor: ProdWeldRepoAuditor = {
       findings
     };
     const hostHeaderOut = await hostHeaderRebindingChecks.run(ctx);
+    const checkoutIdorOut = await checkoutIdorChecks.run(ctx);
     return mergeRepoAuditorOutputs('api-abuse-cors', [
       {
         output: hostOut,
@@ -569,7 +572,8 @@ export const auditor: ProdWeldRepoAuditor = {
           'rate-limiter-quadratic-eviction-dos'
         ]
       },
-      { output: hostHeaderOut, bugClasses: hostHeaderRebindingChecks.bugClasses }
+      { output: hostHeaderOut, bugClasses: hostHeaderRebindingChecks.bugClasses },
+      { output: checkoutIdorOut, bugClasses: checkoutIdorChecks.bugClasses }
     ]);
   }
 };

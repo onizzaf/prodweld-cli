@@ -8,6 +8,7 @@ import {
 import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
 import { findLineNumber, getStrippedCode } from './lexingHelpers.js';
 import { getProductionFiles, isEphemeralVerificationScriptPath } from '../../runner/posixPathUtils.js';
+import { hasHostGuardHelperCall } from './checks/hostHeaderRebindingChecks.js';
 
 const AUDITOR_ID = 'desktop-companion-security';
 const BUG_ELECTRON_PREFS = 'electron-insecure-webpreferences';
@@ -16,6 +17,10 @@ const BUG_NON_LOOPBACK = 'local-server-non-loopback-bind';
 const BUG_MISSING_GUARD = 'local-server-missing-host-or-token-guard';
 const BUG_TOKEN_OR_EXPORT_LEAK = 'local-server-token-or-export-leak';
 const BUG_HOST_HEADER_REBINDING = 'host-header-dns-rebinding';
+const BUG_LOCALHOST_ORIGIN_REJECT = 'localhost-bridge-missing-origin-rejection';
+
+const ORIGIN_REJECTION_GUARD_RE =
+  /headers\.origin\b|headers\[['"]origin['"]\]|getHeader\s*\(\s*['"]origin['"]\s*\)|headers\.get\s*\(\s*['"]origin['"]\s*\)|\b(?:isAllowedOrigin|originHeader|rejectOrigin|checkOrigin|assertOriginAndFetchMetadata|assertAllowedOrigin|validateOrigin)\b/i;
 
 const HOST_HEADER_URL_BUILD_RE =
   /(?:https?:\/\/[^`"'\n]{0,8}\$\{[^}\n]*(?:req\.headers(?:\.host|\[['"](?:x-forwarded-)?host['"]\])|headers\.get\s*\(\s*['"](?:x-forwarded-)?host['"]\s*\))|new\s+URL\s*\([^,\n]+,\s*(?:`https?:\/\/\$\{|['"]https?:\/\/['"]\s*\+)[^)\n]*(?:req\.headers(?:\.host|\[['"](?:x-forwarded-)?host['"]\])|headers\.get\s*\(\s*['"](?:x-forwarded-)?host['"]\s*\)))/i;
@@ -160,7 +165,8 @@ export const auditor: ProdWeldRepoAuditor = {
     BUG_NON_LOOPBACK,
     BUG_MISSING_GUARD,
     BUG_TOKEN_OR_EXPORT_LEAK,
-    BUG_HOST_HEADER_REBINDING
+    BUG_HOST_HEADER_REBINDING,
+    BUG_LOCALHOST_ORIGIN_REJECT
   ],
   run(ctx) {
     if (!isTypeScriptAstAvailable()) {
@@ -407,7 +413,7 @@ export const auditor: ProdWeldRepoAuditor = {
           !isReadOnlyLoopbackScript &&
           MUTATING_OR_API_SERVER_RE.test(stripped)
         ) {
-          const hasHostGuard = HOST_GUARD_RE.test(stripped);
+          const hasHostGuard = HOST_GUARD_RE.test(stripped) || hasHostGuardHelperCall(stripped);
           const hasTokenGuard = TOKEN_OR_AUTH_GUARD_RE.test(stripped);
           if (!hasHostGuard && !hasTokenGuard) {
             const createMatch = CREATE_SERVER_RE.exec(stripped);
@@ -488,6 +494,31 @@ export const auditor: ProdWeldRepoAuditor = {
               recommendation: 'Reject /api/ requests when req.headers["sec-fetch-site"] is not "same-origin".'
             });
           }
+
+          const hasConstTimeHeaderAuth =
+            /\b(?:constantTimeTokenMatch|timingSafeEqual)\s*\([\s\S]{0,120}\bauthorization\b/i.test(stripped);
+          if (
+            LOOPBACK_BIND_RE.test(stripped) &&
+            !ORIGIN_REJECTION_GUARD_RE.test(stripped) &&
+            !(hasConstTimeHeaderAuth && SEC_FETCH_SITE_GUARD_RE.test(stripped))
+          ) {
+            const createMatch = CREATE_SERVER_RE.exec(stripped);
+            const line = createMatch ? findLineNumber(raw, createMatch.index) : 1;
+            findings.push({
+              id: `${BUG_LOCALHOST_ORIGIN_REJECT}-${normPath}-${line}`,
+              auditorId: AUDITOR_ID,
+              bugClass: BUG_LOCALHOST_ORIGIN_REJECT,
+              severity: 'P1',
+              title: `Loopback HTTP bridge lacks browser Origin header rejection in ${normPath}`,
+              detail:
+                'A loopback HTTP control server accepting browser requests without validating or rejecting the Origin header is vulnerable to cross-site localhost CSRF from any webpage the user visits.',
+              evidence: `Loopback createServer() handles API/mutating requests at line ${line} without checking Origin header`,
+              filePath: normPath,
+              line,
+              recommendation:
+                'Reject requests with a disallowed or unexpected req.headers.origin header (HTTP 403) before executing any control or API handler.'
+            });
+          }
         }
       }
 
@@ -499,7 +530,7 @@ export const auditor: ProdWeldRepoAuditor = {
             Math.max(0, hit.index - 220),
             Math.min(stripped.length, hit.index + hit[0].length + 180)
           );
-          if (!HOST_ALLOWLIST_GUARD_RE.test(localWindow)) {
+          if (!HOST_ALLOWLIST_GUARD_RE.test(localWindow) && !hasHostGuardHelperCall(localWindow)) {
             checksEvaluated++;
             const line = findLineNumber(raw, hit.index);
             findings.push({

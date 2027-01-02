@@ -32,6 +32,7 @@ import {
 } from './report/prCommentRenderer.js';
 import { planAutoFixBundle } from './autofix/verifiedFixRunner.js';
 import { renderCursorClaudeFixPlan } from './report/fixPlanRenderer.js';
+import { groupFindingsForHumanView } from './report/findingGrouping.js';
 import { renderRedTeamHuntPrompt } from './report/redTeamPromptRenderer.js';
 import { checkBadgeEligibility, renderVerifiedBadge } from './report/badgeRenderer.js';
 import {
@@ -48,6 +49,16 @@ import { validateInvariantsFile } from './invariants/invariantsSchema.js';
 import { loadOrRefreshWarmContext } from './mcp/warmContextCache.js';
 import { simulateKeystoneFix } from './runner/counterfactualSimulator.js';
 import { DEFAULT_IGNORE_DIRS, collectRepoFiles, loadProdWeldConfig, runAudit } from './runner/runAudit.js';
+import {
+  evaluateReportAgainstBaseline,
+  formatBaselineSummaryLine,
+  isIncompleteOrUnverifiedReport,
+  loadLegacyBaseline,
+  resolveDefaultBaselinePath,
+  saveLegacyBaseline,
+  updateBaselineFromReport,
+  type LegacyBaselineFile
+} from './runner/legacyBaseline.js';
 import { addSuppressionToFile } from './runner/suppressions.js';
 import { runAutoFixLoop } from './loops/autoFixLoop.js';
 import { runCanaryCheck } from './loops/canaryCheck.js';
@@ -74,7 +85,13 @@ import {
   validateWeldBenchPublicScorecard,
   type WeldBenchPublicScorecard
 } from './calibration/publicBenchmarkSchema.js';
-import type { AuditReport, AuditTier, BrowserEngineName, ProdWeldConfig } from './types.js';
+import type {
+  AuditReport,
+  AuditTier,
+  BaselineEvaluationSummary,
+  BrowserEngineName,
+  ProdWeldConfig
+} from './types.js';
 import { installClientKit } from '../../client-kit/installClientKit.js';
 import { resolveCliVersion } from './version.js';
 
@@ -322,6 +339,273 @@ const AUDIT_VALUE_FLAGS = new Set([
   '--webhook'
 ]);
 
+const AUDIT_BOOLEAN_FLAGS = new Set([
+  '--crawl',
+  '--pdf',
+  '--online',
+  '--semgrep',
+  '--public',
+  '--weldshield',
+  '--red-team',
+  '--perf-budget',
+  '--check-print',
+  '--fuzz',
+  '--passive-only',
+  '--verify-secrets',
+  '--export-graph',
+  '--strict-cve',
+  '--bola',
+  '--trust-target-scripts',
+  '--untrusted',
+  '--trust-config',
+  '--sarif',
+  '--pr-comment',
+  '--fix-plan',
+  '--badge',
+  '--json',
+  '--verbose'
+]);
+
+/** `--sbom`, `--baseline`, and `--update-baseline` take an optional file path value. */
+const AUDIT_OPTIONAL_VALUE_FLAGS = new Set(['--sbom', '--baseline', '--update-baseline']);
+const BASELINE_OPTIONAL_FLAGS = new Set(['--baseline', '--update-baseline']);
+
+function isBaselineFilePathArg(arg: string): boolean {
+  if (!arg || !arg.trim() || arg.startsWith('-')) return false;
+  if (arg === '.' || arg === '..') return false;
+  if (/\.json$/i.test(arg)) return true;
+  try {
+    if (fs.existsSync(arg) && fs.statSync(arg).isDirectory()) {
+      return false;
+    }
+  } catch {
+    // Treat unreadable candidate as a path so baseline loader fails closed.
+    return true;
+  }
+  return true;
+}
+
+export interface ParsedBaselineFlags {
+  mode: 'none' | 'check' | 'update';
+  explicitPath?: string;
+}
+
+export function parseBaselineFlags(rawArgs: readonly string[]): ParsedBaselineFlags {
+  let hasCheck = false;
+  let hasUpdate = false;
+  let checkPath: string | undefined;
+  let updatePath: string | undefined;
+
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    const arg = rawArgs[i]!;
+    if (arg === '--') break;
+    if (arg.startsWith('--baseline=')) {
+      const value = arg.slice('--baseline='.length).trim();
+      if (!value) {
+        throw new Error(`--baseline requires a non-empty file path when "=" is used (received "${arg}").`);
+      }
+      hasCheck = true;
+      checkPath = value;
+      continue;
+    }
+    if (arg === '--baseline') {
+      hasCheck = true;
+      const next = rawArgs[i + 1];
+      if (next !== undefined && !next.trim()) {
+        throw new Error('--baseline requires a non-empty file path.');
+      }
+      if (next && isBaselineFilePathArg(next)) {
+        checkPath = next.trim();
+        i += 1;
+      }
+      continue;
+    }
+    if (arg.startsWith('--update-baseline=')) {
+      const value = arg.slice('--update-baseline='.length).trim();
+      if (!value) {
+        throw new Error(`--update-baseline requires a non-empty file path when "=" is used (received "${arg}").`);
+      }
+      hasUpdate = true;
+      updatePath = value;
+      continue;
+    }
+    if (arg === '--update-baseline') {
+      hasUpdate = true;
+      const next = rawArgs[i + 1];
+      if (next !== undefined && !next.trim()) {
+        throw new Error('--update-baseline requires a non-empty file path.');
+      }
+      if (next && isBaselineFilePathArg(next)) {
+        updatePath = next.trim();
+        i += 1;
+      }
+      continue;
+    }
+    if (AUDIT_VALUE_FLAGS.has(arg)) {
+      i += 1;
+    }
+  }
+
+  if (hasCheck && hasUpdate) {
+    if (checkPath && updatePath && path.resolve(checkPath) !== path.resolve(updatePath)) {
+      throw new Error(
+        `Conflicting paths for --baseline ("${checkPath}") and --update-baseline ("${updatePath}").`
+      );
+    }
+    const chosen = updatePath ?? checkPath;
+    return { mode: 'update', ...(chosen ? { explicitPath: chosen } : {}) };
+  }
+  if (hasUpdate) {
+    return { mode: 'update', ...(updatePath ? { explicitPath: updatePath } : {}) };
+  }
+  if (hasCheck) {
+    return { mode: 'check', ...(checkPath ? { explicitPath: checkPath } : {}) };
+  }
+  return { mode: 'none' };
+}
+
+const FLAGS_WITH_DEDICATED_VALUE_ERRORS = new Set(['--storage-state', '--max-pages', '--browsers']);
+
+/** Flags that only affect live URL / static-build auditors or release-only outputs; no-ops on check:fast / check:push. */
+const RELEASE_ONLY_AUDIT_FLAGS = new Set([
+  '--url',
+  '--dir',
+  '--routes',
+  '--crawl',
+  '--max-pages',
+  '--browsers',
+  '--perf-budget',
+  '--check-print',
+  '--storage-state',
+  '--fuzz',
+  '--fuzz-seed',
+  '--passive-only',
+  '--bola',
+  '--tenant-a-token',
+  '--tenant-b-token',
+  '--preview-url',
+  '--preview-bypass-header-name',
+  '--preview-bypass-header-value',
+  '--badge',
+  '--badge-url'
+]);
+
+/** Flags check:fast forces off (network and external scanners never run in the fast tier). */
+const PUSH_OR_RELEASE_ONLY_AUDIT_FLAGS = new Set(['--online', '--semgrep']);
+
+function editDistance(a: string, b: string): number {
+  const dp: number[] = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i += 1) {
+    let prev = dp[0]!;
+    dp[0] = i;
+    for (let j = 1; j <= b.length; j += 1) {
+      const tmp = dp[j]!;
+      dp[j] = Math.min(dp[j]! + 1, dp[j - 1]! + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+      prev = tmp;
+    }
+  }
+  return dp[b.length]!;
+}
+
+function suggestAuditFlag(unknown: string): string | undefined {
+  let best: { flag: string; dist: number } | undefined;
+  for (const flag of [...AUDIT_VALUE_FLAGS, ...AUDIT_BOOLEAN_FLAGS, ...AUDIT_OPTIONAL_VALUE_FLAGS]) {
+    const dist = editDistance(unknown, flag);
+    if (!best || dist < best.dist) best = { flag, dist };
+  }
+  return best && best.dist <= Math.max(2, Math.floor(unknown.length / 4)) ? best.flag : undefined;
+}
+
+/**
+ * Strict audit flag validation: unknown/typo flags, missing values, `--bool=value`, and flags that would be
+ * silently ignored by the selected command all fail with a non-zero exit instead of changing what gets scanned.
+ */
+export function validateAuditCliFlags(
+  mode: 'audit' | 'check:fast' | 'check:push' | 'check:release',
+  rawArgs: readonly string[],
+  explicitTier?: AuditTier
+): void {
+  const effectiveTier: AuditTier | undefined =
+    mode === 'check:fast' ? 'fast' : mode === 'check:push' ? 'push' : mode === 'check:release' ? 'release' : explicitTier;
+  let seenJson = false;
+  let seenFormat = false;
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    const rawArg = rawArgs[i]!;
+    if (rawArg === '--') break;
+    if (!rawArg.startsWith('-') || rawArg === '-') continue;
+
+    let arg = rawArg;
+    if (rawArg.startsWith('--') && rawArg.includes('=')) {
+      const eqIdx = rawArg.indexOf('=');
+      const name = rawArg.slice(0, eqIdx);
+      const val = rawArg.slice(eqIdx + 1);
+      if (AUDIT_BOOLEAN_FLAGS.has(name)) {
+        throw new Error(`${name} is a switch and does not take a value (received "${rawArg}").`);
+      }
+      if (BASELINE_OPTIONAL_FLAGS.has(name)) {
+        if (!val.trim()) {
+          throw new Error(`${name} requires a non-empty file path when "=" is used (received "${rawArg}").`);
+        }
+        continue;
+      }
+      if (AUDIT_VALUE_FLAGS.has(name)) {
+        if (name === '--format') seenFormat = true;
+        const missingValue = !val.trim();
+        if (missingValue && !FLAGS_WITH_DEDICATED_VALUE_ERRORS.has(name)) {
+          throw new Error(`${name} requires a value.`);
+        }
+        arg = name;
+      } else if (AUDIT_OPTIONAL_VALUE_FLAGS.has(name)) {
+        arg = name;
+      } else {
+        const hint = suggestAuditFlag(name);
+        throw new Error(
+          `Unknown option "${name}" for ${mode}.${hint ? ` Did you mean ${hint}?` : ''} Run "prodweld ${mode} --help" for supported flags.`
+        );
+      }
+    } else if (AUDIT_VALUE_FLAGS.has(rawArg)) {
+      const next = rawArgs[i + 1];
+      const missingValue = next === undefined || !next.trim() || next.startsWith('--');
+      if (missingValue) {
+        // These flags have dedicated parsers with more specific error messages; let them report.
+        if (FLAGS_WITH_DEDICATED_VALUE_ERRORS.has(rawArg)) continue;
+        throw new Error(`${rawArg} requires a value.`);
+      }
+      i += 1;
+    } else if (BASELINE_OPTIONAL_FLAGS.has(rawArg)) {
+      const next = rawArgs[i + 1];
+      if (next !== undefined && !next.trim()) {
+        throw new Error(`${rawArg} requires a non-empty file path.`);
+      }
+      if (next && isBaselineFilePathArg(next)) i += 1;
+    } else if (AUDIT_OPTIONAL_VALUE_FLAGS.has(rawArg)) {
+      const next = rawArgs[i + 1];
+      if (next && !next.startsWith('--') && /\.(?:json|cdx|xml)$/i.test(next)) i += 1;
+    } else if (!AUDIT_BOOLEAN_FLAGS.has(rawArg)) {
+      const hint = rawArg.startsWith('--') ? suggestAuditFlag(rawArg) : undefined;
+      throw new Error(
+        `Unknown option "${rawArg}" for ${mode}.${hint ? ` Did you mean ${hint}?` : ''} Run "prodweld ${mode} --help" for supported flags.`
+      );
+    }
+
+    if (arg === '--json') seenJson = true;
+    if (arg === '--format') seenFormat = true;
+
+    if ((effectiveTier === 'fast' || effectiveTier === 'push') && RELEASE_ONLY_AUDIT_FLAGS.has(arg)) {
+      throw new Error(
+        `${arg} only applies to live URL / static-build audits and would be ignored by ${mode}${mode === 'audit' ? ` --tier ${effectiveTier}` : ''}. Use check:release (or audit --tier release) instead.`
+      );
+    }
+    if (effectiveTier === 'fast' && PUSH_OR_RELEASE_ONLY_AUDIT_FLAGS.has(arg)) {
+      throw new Error(`${arg} is disabled in the fast tier (offline, local-only). Use check:push or check:release instead.`);
+    }
+  }
+
+  if (seenJson && seenFormat) {
+    throw new Error('--json and --format are mutually exclusive; choose one machine-readable output.');
+  }
+}
+
 export function expandEqualsFlags(args: readonly string[]): string[] {
   const expanded: string[] = [];
   for (const arg of args) {
@@ -350,9 +634,19 @@ function extractAuditPositionalRepo(args: readonly string[]): string | undefined
       break;
     }
     if (arg.startsWith('--')) {
+      if (arg.includes('=')) {
+        continue;
+      }
       if (arg === '--sbom') {
         const next = args[i + 1];
         if (next && !next.startsWith('--') && /\.(?:json|cdx|xml)$/i.test(next)) {
+          i += 1;
+        }
+        continue;
+      }
+      if (BASELINE_OPTIONAL_FLAGS.has(arg)) {
+        const next = args[i + 1];
+        if (next && isBaselineFilePathArg(next)) {
           i += 1;
         }
         continue;
@@ -412,11 +706,12 @@ export function maybeEmitVerifiedBadge(
   report: AuditReport,
   outDir: string,
   scorecardUrl: string | undefined,
-  label: string | undefined
+  label: string | undefined,
+  log: (msg: string) => void = console.log
 ): void {
   const eligibility = checkBadgeEligibility(report);
   if (!eligibility.eligible) {
-    console.log(`[ProdWeld Badge] Omitted — ${eligibility.reason ?? 'Ineligible for Verified Clean badge.'}`);
+    log(`[ProdWeld Badge] Omitted — ${eligibility.reason ?? 'Ineligible for Verified Clean badge.'}`);
     return;
   }
   const bundle = renderVerifiedBadge(report, {
@@ -428,24 +723,53 @@ export function maybeEmitVerifiedBadge(
   const mdPath = path.join(outDir, 'badge-embed.md');
   fs.writeFileSync(svgPath, bundle.svg, 'utf8');
   fs.writeFileSync(mdPath, bundle.embedMarkdown, 'utf8');
-  console.log(`Generated Verified Badge: ${svgPath}`);
-  console.log(`Generated Badge Embed Guide: ${mdPath}`);
+  log(`Generated Verified Badge: ${svgPath}`);
+  log(`Generated Badge Embed Guide: ${mdPath}`);
 }
 
-export function printSummary(report: AuditReport, outDir?: string): void {
+export function printSummary(
+  report: AuditReport,
+  outDir?: string,
+  opts?: { minScore?: number; verbose?: boolean }
+): void {
   const { summary } = report;
   console.log(`\n=== ProdWeld Scorecard: ${report.target.label} ===`);
   console.log(`Score: ${summary.score}/100  Grade: ${summary.grade}  Status: ${summary.status}`);
   if (summary.categorySubscores) {
     const sub = summary.categorySubscores;
-    const fmt = (s: { label: string; score: number; unverified?: boolean }) =>
-      `${s.label} ${s.score}/100${s.unverified ? ' (unverified)' : ''}`;
+    const fmt = (s: { label: string; score: number | null; unverified?: boolean; notRun?: boolean }) =>
+      s.unverified
+        ? `${s.label} ${s.score ?? 0}/100 (unverified)`
+        : s.notRun || s.score === null
+          ? `${s.label} N/A (not run)`
+          : `${s.label} ${s.score}/100`;
     console.log(
       `Subscores: ${fmt(sub.security)} | ${fmt(sub.packagesReliability)} | ${fmt(sub.accessibilityMobile)} | ${fmt(sub.launchPerf)}`
     );
+    const notRun = [sub.security, sub.packagesReliability, sub.accessibilityMobile, sub.launchPerf].filter(
+      (s) => !s.unverified && s.notRun
+    );
+    for (const s of notRun) {
+      console.log(`  N/A ${s.label}: ${s.notRunReason ?? 'no auditor for this category executed in this run'}`);
+    }
   }
-  console.log(`P0: ${summary.p0Count} | P1: ${summary.p1Count} | P2: ${summary.p2Count} | Checks: ${summary.totalChecksEvaluated}`);
-  console.log(`Auditors: ${summary.auditorsRun} run (${summary.auditorsPassed} pass, ${summary.auditorsFailed} fail, ${summary.auditorsSkipped} skip, ${summary.auditorsErrored} error)`);
+  const mergedNote =
+    (summary.corroboratedDuplicatesMerged ?? 0) > 0
+      ? ` (${summary.corroboratedDuplicatesMerged} corroborated duplicate${summary.corroboratedDuplicatesMerged === 1 ? '' : 's'} merged across ${report.findings.length} raw findings)`
+      : '';
+  console.log(
+    `P0: ${summary.p0Count} | P1: ${summary.p1Count} | P2: ${summary.p2Count}${mergedNote} | Checks: ${summary.totalChecksEvaluated}`
+  );
+  const executedAuditors = summary.auditorsPassed + summary.auditorsFailed;
+  console.log(`Auditors: ${executedAuditors} of ${summary.auditorsRun} executed (${summary.auditorsPassed} pass, ${summary.auditorsFailed} fail, ${summary.auditorsSkipped} skipped as not applicable or not configured, ${summary.auditorsErrored} error)`);
+  if (report.baseline) {
+    console.log(formatBaselineSummaryLine(report.baseline));
+    if (report.baseline.p0RailProtectedCount > 0) {
+      console.log(
+        `  Hard P0 Rail: ${report.baseline.p0RailProtectedCount} critical P0 finding${report.baseline.p0RailProtectedCount === 1 ? '' : 's'} cannot be baselined or silenced.`
+      );
+    }
+  }
   if (report.wafBlocked?.blocked) {
     console.log(
       `Note: Target URL was blocked by a bot-protection/WAF challenge (${report.wafBlocked.vendor ?? 'WAF'}: ${report.wafBlocked.indicator}) — audit score is unverified (anti-false-green guard).`
@@ -481,22 +805,34 @@ export function printSummary(report: AuditReport, outDir?: string): void {
     }
   }
   if (findings.length > 0) {
-    const sevOrder = { P0: 0, P1: 1, P2: 2 } as const;
-    const top = [...findings].sort((a, b) => sevOrder[a.severity] - sevOrder[b.severity]).slice(0, 3);
-    console.log(`\nTop Failing Findings:`);
-    for (const f of top) {
-      const loc = f.filePath
-        ? `${f.filePath}${f.line ? `:${f.line}` : ''}`
-        : f.url
-          ? f.url
-          : 'repo';
-      console.log(`  • [${f.severity}] [${getPlainAuditorLabel(f.auditorId)}] ${f.bugClass} (${loc}): ${f.title}`);
+    const groups = groupFindingsForHumanView(findings, {
+      maxPerClass: 3,
+      verbose: opts?.verbose
+    });
+    const heading = opts?.verbose
+      ? `\nAll Findings (verbose — ${findings.length} ungrouped):`
+      : `\nTop Failing Findings:`;
+    console.log(heading);
+    let shownCount = 0;
+    for (const g of groups) {
+      for (const f of g.shownFindings) {
+        const loc = f.filePath
+          ? `${f.filePath}${f.line ? `:${f.line}` : ''}`
+          : f.url
+            ? f.url
+            : 'repo';
+        console.log(`  • [${f.severity}] [${getPlainAuditorLabel(f.auditorId)}] ${f.bugClass} (${loc}): ${f.title}`);
+        shownCount += 1;
+      }
+      if (g.hiddenCount > 0) {
+        console.log(`    ↳ ${g.summarySuffix} — pass --verbose to expand`);
+      }
     }
-    if (findings.length > 3) {
+    if (!opts?.verbose && shownCount < findings.length && !groups.some((g) => g.hiddenCount > 0)) {
       console.log(
         outDir
-          ? `  … +${findings.length - 3} more finding${findings.length - 3 === 1 ? '' : 's'} in scorecard.html`
-          : `  … +${findings.length - 3} more finding${findings.length - 3 === 1 ? '' : 's'} (pass --out <dir> for full report)`
+          ? `  … +${findings.length - shownCount} more finding${findings.length - shownCount === 1 ? '' : 's'} in scorecard.html`
+          : `  … +${findings.length - shownCount} more finding${findings.length - shownCount === 1 ? '' : 's'} (pass --out <dir> or --verbose for full report)`
       );
     }
   }
@@ -526,14 +862,32 @@ export function printSummary(report: AuditReport, outDir?: string): void {
 
   if (outDir) {
     console.log(`\nArtifacts: ${outDir}`);
-    if (summary.status === 'FAIL') {
+    if (report.baseline) {
+      const scoreBelowMin = opts?.minScore !== undefined && summary.score < opts.minScore;
+      if (report.baseline.passed && !scoreBelowMin) {
+        console.log(`Next: baseline gate PASS (real repo score preserved) — open ${path.join(outDir, 'scorecard.html')}\n`);
+      } else if (scoreBelowMin) {
+        console.log(`Next: threshold gate FAIL (score ${summary.score}/100 < minScore ${opts!.minScore}) — open ${path.join(outDir, 'scorecard.html')}\n`);
+      } else {
+        console.log(`Next: baseline gate FAIL — open ${path.join(outDir, 'scorecard.html')}  |  preview safe fixes: prodweld autofix .\n`);
+      }
+    } else if (summary.status === 'FAIL') {
       console.log(`Next: open ${path.join(outDir, 'scorecard.html')}  |  preview safe fixes: prodweld autofix .\n`);
     } else {
       console.log(`Next: all release gates clean — open ${path.join(outDir, 'scorecard.html')}\n`);
     }
   } else {
     console.log(`\nTip: pass --out <dir> to write scorecard.html and scorecard.json`);
-    if (summary.status === 'FAIL') {
+    if (report.baseline) {
+      const scoreBelowMin = opts?.minScore !== undefined && summary.score < opts.minScore;
+      if (report.baseline.passed && !scoreBelowMin) {
+        console.log(`Next: baseline gate PASS (real repo score preserved).\n`);
+      } else if (scoreBelowMin) {
+        console.log(`Next: threshold gate FAIL (score ${summary.score}/100 < minScore ${opts!.minScore}).\n`);
+      } else {
+        console.log(`Next: baseline gate FAIL — preview safe fixes: prodweld autofix .\n`);
+      }
+    } else if (summary.status === 'FAIL') {
       console.log(`Next: preview safe fixes: prodweld autofix .\n`);
     } else {
       console.log(`Next: all gates clean.\n`);
@@ -564,15 +918,15 @@ export function printPublicFullUsage(): void {
 
 Core Developer Commands:
   --version, -v
-  check:fast [repoPath] [--changed-files a,b] [--base-ref ref] [--git-history-limit N] [--verify-secrets] [--export-graph] [--strict-cve] [--trust-target-scripts] [--untrusted] [--exclude dir] [--out dir] [--public | --weldshield] [--sarif] [--pr-comment] [--format audit-exchange-v1] [--exchange-dir dir]
-  check:push [repoPath] [--changed-files a,b] [--base-ref ref] [--git-history-limit N] [--verify-secrets] [--export-graph] [--strict-cve] [--trust-target-scripts] [--untrusted] [--exclude dir] [--out dir] [--online] [--semgrep] [--public | --weldshield] [--sarif] [--pr-comment] [--format audit-exchange-v1] [--exchange-dir dir]
-  check:release [--repo path] [--url url | --dir staticDir] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--browsers chromium,firefox,webkit] [--perf-budget] [--check-print] [--changed-files a,b] [--base-ref ref] [--git-history-limit N] [--verify-secrets] [--export-graph] [--strict-cve] [--bola] [--passive-only] [--trust-target-scripts] [--untrusted] [--exclude dir] [--out dir] [--storage-state path] [--online] [--semgrep] [--public | --weldshield] [--pdf] [--sarif] [--pr-comment] [--fix-plan] [--red-team] [--badge] [--badge-url url] [--webhook url] [--format audit-exchange-v1] [--exchange-dir dir]
+  check:fast [repoPath] [--baseline [path]] [--update-baseline [path]] [--changed-files a,b] [--base-ref ref] [--git-history-limit N] [--verify-secrets] [--export-graph] [--strict-cve] [--trust-target-scripts] [--untrusted] [--exclude dir] [--out dir] [--public | --weldshield] [--sarif] [--pr-comment] [--verbose] [--json] [--format audit-exchange-v1] [--exchange-dir dir]
+  check:push [repoPath] [--baseline [path]] [--update-baseline [path]] [--changed-files a,b] [--base-ref ref] [--git-history-limit N] [--verify-secrets] [--export-graph] [--strict-cve] [--trust-target-scripts] [--untrusted] [--exclude dir] [--out dir] [--online] [--semgrep] [--public | --weldshield] [--sarif] [--pr-comment] [--verbose] [--json] [--format audit-exchange-v1] [--exchange-dir dir]
+  check:release [--repo path] [--url url | --dir staticDir] [--baseline [path]] [--update-baseline [path]] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--browsers chromium,firefox,webkit] [--perf-budget] [--check-print] [--changed-files a,b] [--base-ref ref] [--git-history-limit N] [--verify-secrets] [--export-graph] [--strict-cve] [--bola] [--passive-only] [--trust-target-scripts] [--untrusted] [--exclude dir] [--out dir] [--storage-state path] [--online] [--semgrep] [--public | --weldshield] [--pdf] [--sarif] [--pr-comment] [--fix-plan] [--red-team] [--badge] [--badge-url url] [--webhook url] [--verbose] [--json] [--format audit-exchange-v1] [--exchange-dir dir]
   autofix <repoPath> [--dir staticDir] [--apply]
   mcp [--profile full|agent] [--allowed-root <path>]
   bench:verify [--file <path>] [--json]
 
 Advanced Audit, Guardrails & Verification:
-  audit [--repo path] [--tier fast|push|release] [--url url | --dir staticDir] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--browsers chromium,firefox,webkit] [--perf-budget] [--check-print] [--exclude dir] [--storage-state path] [--online] [--semgrep] [--export-graph] [--strict-cve] [--bola] [--passive-only] [--trust-target-scripts] [--untrusted] [--public | --weldshield] [--format audit-exchange-v1] [--exchange-dir dir] [--out path]
+  audit [--repo path] [--tier fast|push|release] [--url url | --dir staticDir] [--baseline [path]] [--update-baseline [path]] [--routes /,/pricing] [--crawl] [--max-pages N] [--concurrency N] [--browsers chromium,firefox,webkit] [--perf-budget] [--check-print] [--exclude dir] [--storage-state path] [--online] [--semgrep] [--export-graph] [--strict-cve] [--bola] [--passive-only] [--trust-target-scripts] [--untrusted] [--public | --weldshield] [--verbose] [--json] [--format audit-exchange-v1] [--exchange-dir dir] [--out path]
   guard [--file <path> | --staged | --stdin-hook <claude|cursor>] [--phase pre-tool|post-edit|pre-commit] [--auto-heal] [--json] [--repo <path>]
   init-hooks --ide <claude|cursor|windsurf|antigravity|git> [--mcp-tool] [--write] [--repo <path>]
   suppress --bug-class <id> --reason "<why>" --owner "<team>" --expires <YYYY-MM-DD> [--file <relPath>] [--repo <path>]
@@ -599,8 +953,22 @@ async function runAuditCliCommand(params: {
   const rawOut = parseOutPathFlag(rest);
   const exchangeDir = parseExchangeDirFlag(rest);
   const explicitTier = mode === 'audit' ? parseAuditTierFlag(rest) : undefined;
+  const wantJson = hasFlag(rest, '--json');
+  const wantVerbose = hasFlag(rest, '--verbose');
+  const provisionalHasUrlOrDir = hasFlag(rest, '--url') || hasFlag(rest, '--dir');
+  const tier: AuditTier =
+    mode === 'check:fast'
+      ? 'fast'
+      : mode === 'check:push'
+        ? 'push'
+        : mode === 'check:release'
+          ? 'release'
+          : (explicitTier ?? (provisionalHasUrlOrDir ? 'release' : 'push'));
 
-  const firstPositional = extractAuditPositionalRepo(rest);
+  validateAuditCliFlags(mode, params.rest, tier);
+
+  const baselineFlags = parseBaselineFlags(params.rest);
+  const firstPositional = extractAuditPositionalRepo(params.rest);
   const url = mode === 'audit' && hasFlag(rest, '--url') ? getRequiredFlagValue(rest, '--url') : getFlag(rest, '--url');
   const staticDir = mode === 'audit' && hasFlag(rest, '--dir') ? getRequiredFlagValue(rest, '--dir') : getFlag(rest, '--dir');
   const hasUrlOrDir = Boolean(url || staticDir);
@@ -615,14 +983,18 @@ async function runAuditCliCommand(params: {
       ? (explicitRepo ?? firstPositional ?? (hasUrlOrDir ? undefined : '.'))
       : (explicitRepo ?? firstPositional ?? '.');
 
-  const tier: AuditTier =
-    mode === 'check:fast'
-      ? 'fast'
-      : mode === 'check:push'
-        ? 'push'
-        : mode === 'check:release'
-          ? 'release'
-          : (explicitTier ?? (hasUrlOrDir ? 'release' : 'push'));
+  const baselineFilePath =
+    baselineFlags.mode !== 'none'
+      ? baselineFlags.explicitPath
+        ? path.resolve(baselineFlags.explicitPath)
+        : resolveDefaultBaselinePath(repoPath)
+      : undefined;
+  let loadedBaseline: LegacyBaselineFile | undefined;
+  if (baselineFlags.mode === 'check' && baselineFilePath) {
+    loadedBaseline = loadLegacyBaseline(baselineFilePath);
+  } else if (baselineFlags.mode === 'update' && baselineFilePath && fs.existsSync(baselineFilePath)) {
+    loadedBaseline = loadLegacyBaseline(baselineFilePath);
+  }
 
   const label = getFlag(rest, '--label');
   const routes = parseRoutesFlag(getFlag(rest, '--routes'));
@@ -734,13 +1106,51 @@ async function runAuditCliCommand(params: {
       fs.rmSync(scratchOutDir, { recursive: true, force: true });
     }
 
+    let exchangeBaselineEval: BaselineEvaluationSummary | undefined;
+    let exchangeBaselineWriteSkipped = false;
+    if (baselineFlags.mode === 'update' && baselineFilePath) {
+      const updated = updateBaselineFromReport(report, {
+        filePath: baselineFilePath,
+        existing: loadedBaseline,
+        ...(repoPath ? { repoRoot: repoPath } : {}),
+        ...(strictCve ? { strictCve: true } : {})
+      });
+      if (isIncompleteOrUnverifiedReport(report)) {
+        exchangeBaselineWriteSkipped = true;
+      } else {
+        saveLegacyBaseline(baselineFilePath, updated.baseline);
+      }
+      exchangeBaselineEval = updated.summary;
+    } else if (baselineFlags.mode === 'check' && baselineFilePath && loadedBaseline) {
+      exchangeBaselineEval = evaluateReportAgainstBaseline(report, {
+        baseline: loadedBaseline,
+        filePath: baselineFilePath,
+        ...(repoPath ? { repoRoot: repoPath } : {}),
+        ...(strictCve ? { strictCve: true } : {})
+      });
+    }
+
     const outputReport = publicMode ? applyWeldShieldPublicTransform(report) : report;
     const ruleCatalog = await buildRuleCatalog({ ...(exchangeDir ? { exchangeDir } : {}) });
     const exchangeReport = assertValidExchangeReport(
       mapAuditReportToExchangeReport(outputReport, { ruleCatalog })
     );
 
+    const minScore = cfg.thresholds?.minScore ?? 0;
+    const maxP0 = cfg.thresholds?.maxP0 ?? 0;
+    const maxP1 = cfg.thresholds?.maxP1 ?? 0;
+    const exchangeScoreBelowMin = Boolean(exchangeBaselineEval && report.summary.score < minScore);
+
     if (!rawOut) {
+      if (exchangeBaselineEval) {
+        if (exchangeBaselineWriteSkipped) {
+          console.error('Baseline update skipped: scan was incomplete or unverified (existing baseline preserved).');
+        }
+        console.error(formatBaselineSummaryLine(exchangeBaselineEval));
+        if (exchangeScoreBelowMin) {
+          console.error(`Threshold gate FAIL: score ${report.summary.score}/100 < configured minScore ${minScore}.`);
+        }
+      }
       console.log(JSON.stringify(exchangeReport, null, 2));
     } else {
       const hasTrailingSep = rawOut.endsWith('/') || rawOut.endsWith('\\');
@@ -753,12 +1163,28 @@ async function runAuditCliCommand(params: {
       fs.mkdirSync(path.dirname(targetFile), { recursive: true });
       fs.writeFileSync(targetFile, `${JSON.stringify(exchangeReport, null, 2)}\n`, 'utf8');
       console.log(`Wrote audit-exchange/v1 report: ${targetFile}`);
+      if (exchangeBaselineEval) {
+        if (exchangeBaselineWriteSkipped) {
+          console.log('Baseline update skipped: scan was incomplete or unverified (existing baseline preserved).');
+        }
+        console.log(formatBaselineSummaryLine(exchangeBaselineEval));
+        if (exchangeScoreBelowMin) {
+          console.log(`Threshold gate FAIL: score ${report.summary.score}/100 < configured minScore ${minScore}.`);
+        }
+      }
     }
 
-    const minScore = cfg.thresholds?.minScore ?? 0;
-    const maxP0 = cfg.thresholds?.maxP0 ?? 0;
-    const maxP1 = cfg.thresholds?.maxP1 ?? 0;
-    if (
+    if (exchangeBaselineEval) {
+      const unfixedP0 = exchangeBaselineEval.newP0Count + exchangeBaselineEval.p0RailProtectedCount;
+      if (
+        !exchangeBaselineEval.passed ||
+        exchangeScoreBelowMin ||
+        unfixedP0 > maxP0 ||
+        exchangeBaselineEval.newP1Count > maxP1
+      ) {
+        process.exitCode = 1;
+      }
+    } else if (
       report.summary.status === 'FAIL' ||
       report.summary.score < minScore ||
       report.summary.p0Count > maxP0 ||
@@ -775,7 +1201,7 @@ async function runAuditCliCommand(params: {
   );
   const needsDiskArtifacts = Boolean(
     rawOut ||
-      tier === 'release' ||
+      (tier === 'release' && !wantJson) ||
       wantPdf ||
       rest.includes('--sarif') ||
       rest.includes('--pr-comment') ||
@@ -784,9 +1210,21 @@ async function runAuditCliCommand(params: {
       exportGraph ||
       (hasFlag(rest, '--sbom') && repoPath && !hasExplicitSbomFile)
   );
+  // Never write into the caller's working directory implicitly: without --out, artifacts go to a fresh
+  // temp directory whose path is announced (stderr) and printed in the summary.
   const outDir = needsDiskArtifacts
-    ? path.resolve(rawOut ?? path.join('out', `audit-${tier}`))
+    ? rawOut
+      ? path.resolve(rawOut)
+      : fs.mkdtempSync(path.join(os.tmpdir(), `prodweld-audit-${tier}-`))
     : undefined;
+  if (outDir && !rawOut) {
+    console.error(`[ProdWeld] No --out given; writing artifacts to ${outDir} (pass --out <dir> to choose a location).`);
+  }
+  // With --json, stdout carries only the report JSON; human-readable notices move to stderr.
+  const info = (msg: string): void => {
+    if (wantJson) console.error(msg);
+    else console.log(msg);
+  };
   const wantPrComment = rest.includes('--pr-comment');
   const prewarmedContext =
     wantPrComment && repoPath
@@ -835,6 +1273,32 @@ async function runAuditCliCommand(params: {
     ...(cfg.ignoreFiles ? { ignoreFiles: cfg.ignoreFiles } : {}),
     ...(prewarmedContext ? { warmContext: prewarmedContext } : {})
   });
+
+  let baselineEval: BaselineEvaluationSummary | undefined;
+  let baselineWriteSkipped = false;
+  if (baselineFlags.mode === 'update' && baselineFilePath) {
+    const updated = updateBaselineFromReport(report, {
+      filePath: baselineFilePath,
+      existing: loadedBaseline,
+      ...(repoPath ? { repoRoot: repoPath } : {}),
+      ...(strictCve ? { strictCve: true } : {})
+    });
+    if (isIncompleteOrUnverifiedReport(report)) {
+      baselineWriteSkipped = true;
+    } else {
+      saveLegacyBaseline(baselineFilePath, updated.baseline);
+    }
+    baselineEval = updated.summary;
+    report.baseline = baselineEval;
+  } else if (baselineFlags.mode === 'check' && baselineFilePath && loadedBaseline) {
+    baselineEval = evaluateReportAgainstBaseline(report, {
+      baseline: loadedBaseline,
+      filePath: baselineFilePath,
+      ...(repoPath ? { repoRoot: repoPath } : {}),
+      ...(strictCve ? { strictCve: true } : {})
+    });
+    report.baseline = baselineEval;
+  }
 
   const outputReport = publicMode ? applyWeldShieldPublicTransform(report) : report;
 
@@ -898,7 +1362,7 @@ async function runAuditCliCommand(params: {
       fs.writeFileSync(path.join(outDir, 'RED_TEAM_HUNT.md'), renderRedTeamHuntPrompt(outputReport), 'utf8');
     }
     if (tier === 'release' && hasFlag(rest, '--badge')) {
-      maybeEmitVerifiedBadge(outputReport, outDir, getFlag(rest, '--badge-url'), label);
+      maybeEmitVerifiedBadge(outputReport, outDir, getFlag(rest, '--badge-url'), label, info);
     }
   }
   if (hasFlag(rest, '--sbom') && repoPath) {
@@ -909,20 +1373,50 @@ async function runAuditCliCommand(params: {
     const bom = renderCycloneDxSbom(repoFiles, { appName: label ?? report.target.label });
     fs.mkdirSync(path.dirname(sbomPath), { recursive: true });
     fs.writeFileSync(sbomPath, `${JSON.stringify(bom, null, 2)}\n`, 'utf8');
-    console.log(`Generated CycloneDX 1.5 SBOM (${bom.components.length} components): ${sbomPath}`);
+    info(`Generated CycloneDX 1.5 SBOM (${bom.components.length} components): ${sbomPath}`);
   }
   const webhookUrl = getFlag(rest, '--webhook');
   if (webhookUrl) {
     const hookRes = await sendWebhookAlert(webhookUrl, outputReport);
-    console.log(`Webhook alert (${hookRes.kind}): HTTP ${hookRes.status}`);
+    info(`Webhook alert (${hookRes.kind}): HTTP ${hookRes.status}`);
   }
-
-  printSummary(outputReport, outDir);
 
   const minScore = cfg.thresholds?.minScore ?? 0;
   const maxP0 = cfg.thresholds?.maxP0 ?? 0;
   const maxP1 = cfg.thresholds?.maxP1 ?? 0;
-  if (
+  const baselineScoreBelowMin = Boolean(baselineEval && report.summary.score < minScore);
+
+  if (wantJson) {
+    process.stdout.write(`${JSON.stringify(outputReport, null, 2)}\n`);
+  } else {
+    printSummary(outputReport, outDir, { minScore, verbose: wantVerbose });
+    if (baselineWriteSkipped) {
+      console.error('Baseline update skipped: scan was incomplete or unverified (existing baseline preserved).');
+    }
+    if (baselineEval && !outputReport.baseline) {
+      console.error(formatBaselineSummaryLine(baselineEval));
+      if (baselineEval.p0RailProtectedCount > 0) {
+        console.error(
+          `  Hard P0 Rail: ${baselineEval.p0RailProtectedCount} critical P0 finding${baselineEval.p0RailProtectedCount === 1 ? '' : 's'} cannot be baselined or silenced.`
+        );
+      }
+      if (baselineScoreBelowMin) {
+        console.error(`Threshold gate FAIL: score ${report.summary.score}/100 < configured minScore ${minScore}.`);
+      }
+    }
+  }
+
+  if (baselineEval) {
+    const unfixedP0 = baselineEval.newP0Count + baselineEval.p0RailProtectedCount;
+    if (
+      !baselineEval.passed ||
+      baselineScoreBelowMin ||
+      unfixedP0 > maxP0 ||
+      baselineEval.newP1Count > maxP1
+    ) {
+      process.exitCode = 1;
+    }
+  } else if (
     report.summary.status === 'FAIL' ||
     report.summary.score < minScore ||
     report.summary.p0Count > maxP0 ||

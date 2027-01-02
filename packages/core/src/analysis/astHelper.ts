@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createRequire } from 'node:module';
 import path from 'node:path';
+// Statically imported so the standalone CLI bundle carries the TypeScript parser itself (only the
+// parser APIs such as createSourceFile are used; the type checker is never invoked).
+import * as typescriptNamespace from 'typescript';
 
 export interface ParsedSourceFile {
   sourceFile: any;
@@ -57,8 +59,9 @@ function loadTypeScript(): any | null {
     return cachedTs;
   }
   try {
-    const req = createRequire(import.meta.url);
-    const mod = req('typescript');
+    // CommonJS interop: Node ESM and esbuild expose the module object as `default` (named exports may be absent).
+    const ns = typescriptNamespace as unknown as { default?: unknown };
+    const mod = (ns.default ?? ns) as { createSourceFile?: unknown } | undefined;
     cachedTs = mod && typeof mod.createSourceFile === 'function' ? mod : null;
   } catch {
     cachedTs = null;

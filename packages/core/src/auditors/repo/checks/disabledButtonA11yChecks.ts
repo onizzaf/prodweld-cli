@@ -17,7 +17,7 @@ const MODAL_ACTIVE_ELEMENT_CAPTURE_RE = /(?<![=!<>])=\s*(?:\(\s*)?document\.acti
 const MODAL_ESCAPE_HANDLER_RE = /['"]Escape['"]/;
 const MODAL_FOCUS_RESTORE_CALL_RE = /\.focus\s*\(/;
 const MODAL_EXPLICIT_OPENER_GUARD_RE =
-  /\b(?:openerRef|triggerRef|returnFocusRef|returnFocusTo|openerEl|triggerEl|openerElement|triggerElement|fallbackFocus|restoreFocusTo|lastFocusedTrigger)\b|activeElement\s*!==\s*document\.body|document\.body\s*!==\s*activeElement|instanceof\s+HTMLButtonElement/;
+  /\b(?:openerRef|triggerRef|returnFocusRef|returnFocusTo|openerEl|triggerEl|openerElement|triggerElement|fallbackFocus|restoreFocusTo|lastFocusedTrigger|captureModalOpener|restoreModalOpener|restoreFocus|previousOpener)\b|activeElement\s*!==\s*document\.body|document\.body\s*!==\s*activeElement|instanceof\s+HTMLButtonElement/;
 const VIRTUAL_KEYPAD_FILE_RE =
   /\b(?:registerKeypadHandler|onKeypadPress|handleKeypadKey|virtualKeypad)\b/;
 const DECIMAL_INPUT_SIGNAL_RE =

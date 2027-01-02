@@ -33,8 +33,49 @@ const HOST_VAR_ASSIGN_RE = new RegExp(
   'gi'
 );
 
+// Named Host-header guard helpers are recognized by shape rather than an exact name list, so
+// `isAllowedHostHeader(req.headers.host)`, `isLoopbackHost(...)`, `validateHostHeader(...)`,
+// `assertTrustedHostname(...)` etc. all count. The helper must be *called* (trailing `(`).
+export const HOST_GUARD_HELPER_CALL_RE =
+  /\b(?:(?:is|has)(?:Allowed|Valid|Trusted|Permitted|Safe|Loopback|Local|Known|Expected)\w*|(?:validate|assert|check|verify|ensure|require|guard|enforce)(?:Allowed|Valid|Trusted|Loopback|Local|Expected)?)Host(?:Header|name)?(?:Allowed|Valid|Trusted)?\s*\(/;
+
+const DECL_PREFIX_RE =
+  /(?:\bfunction\s*\*?\s*|(?:^|[;{}\n])\s*(?:(?:export|default|public|private|protected|static|async|override|readonly|declare)\s+)*)$/;
+
+/**
+ * True only when a named Host-header guard helper is actually *invoked* somewhere in `code`.
+ * A bare declaration (`function isAllowedHostHeader(h) {`, `private isAllowedHostHeader(h): boolean {`)
+ * that is never called does not protect any route and must not suppress the finding.
+ */
+export function hasHostGuardHelperCall(code: string): boolean {
+  const re = new RegExp(HOST_GUARD_HELPER_CALL_RE.source, 'g');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(code)) !== null) {
+    const before = code.slice(Math.max(0, m.index - 80), m.index);
+    if (/\bfunction\s*\*?\s*$/.test(before)) continue;
+    if (DECL_PREFIX_RE.test(before)) {
+      // Method/function-shaped position: a declaration is followed by `{` or a `: Type {` after the params.
+      let depth = 1;
+      let i = m.index + m[0].length;
+      for (; i < code.length && depth > 0; i++) {
+        const ch = code[i];
+        if (ch === '(') depth++;
+        else if (ch === ')') depth--;
+      }
+      const after = code.slice(i, i + 200);
+      if (/^\s*(?:\{|:[^;\n=]*\{)/.test(after)) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 const HOST_ALLOWLIST_GUARD_RE =
   /\b(?:ALLOWED_HOSTS|ALLOWLIST|VALID_HOSTS|TRUSTED_HOSTS|isAllowed(?:Local)?Host|assertLocalHostHeader|validateHost|allowedHosts\.has|CANONICAL_ORIGIN|PUBLIC_BASE_URL)\b|host\s*(?:===|!==)\s*['"](?:127\.0\.0\.1|localhost)/i;
+
+function hasHostAllowlistGuard(clean: string): boolean {
+  return HOST_ALLOWLIST_GUARD_RE.test(clean) || hasHostGuardHelperCall(clean);
+}
 
 const LOOPBACK_SERVER_LISTEN_RE =
   /\.listen\s*\(\s*[^,\n)]+,\s*['"](?:127\.0\.0\.1|localhost|::1)['"]|\.listen\s*\(\s*\{[^}]*\bhost(?:name)?\s*:\s*['"](?:127\.0\.0\.1|localhost|::1)['"]|\bserve\s*\(\s*\{[^}]*\bhost(?:name)?\s*:\s*['"](?:127\.0\.0\.1|localhost|::1)['"]/;
@@ -100,7 +141,7 @@ export const hostHeaderRebindingChecks: ProdWeldRepoAuditor = {
 
       // 1. Untrusted Host / X-Forwarded-Host URL construction (CWE-644 / CWE-346)
       const hostUrlHit = findUntrustedHostUrlHit(clean);
-      if (hostUrlHit && !HOST_ALLOWLIST_GUARD_RE.test(clean)) {
+      if (hostUrlHit && !hasHostAllowlistGuard(clean)) {
         const line = findLineNumber(raw, hostUrlHit.index);
         findings.push({
           id: `archost-untrusted-url-${norm}-${line}`,
@@ -128,7 +169,7 @@ export const hostHeaderRebindingChecks: ProdWeldRepoAuditor = {
         LOOPBACK_SERVER_LISTEN_RE.test(clean) &&
         MUTATING_OR_API_ROUTE_RE.test(clean) &&
         !STRICT_GET_ONLY_RE.test(clean) &&
-        !HOST_ALLOWLIST_GUARD_RE.test(clean)
+        !hasHostAllowlistGuard(clean)
       ) {
         const listenIdx = clean.search(/\.listen\s*\(/);
         const line = listenIdx >= 0 ? findLineNumber(raw, listenIdx) : 1;

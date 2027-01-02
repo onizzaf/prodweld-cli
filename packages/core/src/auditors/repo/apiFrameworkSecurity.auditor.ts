@@ -1,7 +1,8 @@
-import { findTaintedSinkCalls } from '../../analysis/astHelper.js';
+import { findTaintedSinkCalls, parseSourceFile, walkAst } from '../../analysis/astHelper.js';
 import { getImportedSanitizersForFile } from '../../runner/appContextGraph.js';
 import type { ArcContextGraphV2, AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
 import { graphqlTrpcSecurityChecks } from './checks/graphqlTrpcSecurityChecks.js';
+import { openRedirectChecks } from './checks/openRedirectCheck.js';
 import { getStrippedCode } from './lexingHelpers.js';
 import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
 import { getProductionFiles } from '../../runner/posixPathUtils.js';
@@ -15,6 +16,61 @@ const CHILD_PROCESS_IMPORT_RE =
 const SHELL_EXEC_CALL_RE = /(?<!\.)\b(?:exec|execSync)\s*\(/g;
 const SPAWN_CALL_RE = /(?<!\.)\b(?:spawn|spawnSync)\s*\(/g;
 const UNTRUSTED_INPUT_RE = /\b(?:req\.|request\.|searchParams|body\.|query\.|params\.)/;
+const LOCAL_TOOL_PATH_RE =
+  /^(?:(?:packages|apps|libs|modules)\/[^/]+\/)?(?:scripts|cli|bin|tools|tooling|generators|scaffolds|codemods)\/|^(?:[^/]+\/)?(?:scripts|cli|bin|tools|tooling|turbo\/generators)\/|(?:^|\/)(?:plopfile|gulpfile|gruntfile)\.[a-z]+$/i;
+const SERVER_API_ROUTE_PATH_RE =
+  /(?:^|\/)(?:api|routes|controllers|handlers|endpoints)\/|\/route\.[cm]?[jt]sx?$/i;
+const DEV_SCAFFOLD_GENERATOR_RE =
+  /(?:from\s+|require\s*\(\s*)['"](?:@turbo\/gen|plop|node-plop|hygen|yeoman-generator)['"]|\bplop\.setGenerator\s*\(/;
+
+/**
+ * True when an UPPER_SNAKE name is bound dynamically in the file (function parameter or assigned a
+ * non-literal value such as `process.argv[2]`, `process.env.*`, or another variable).
+ */
+function isDynamicallyBoundConstantName(name: string, source: string): boolean {
+  // Parameter in a function declaration, method, or arrow function
+  const paramRe = new RegExp(
+    `(?:\\bfunction(?:\\s+[A-Za-z_$][\\w$]*)?\\s*\\([^)]{0,240}\\b${name}\\b|\\([^)\\n]{0,240}\\b${name}\\b[^)\\n]{0,240}\\)\\s*(?::[^={;\\n]{1,80})?\\s*(?:=>|\\{))`
+  );
+  if (paramRe.test(source)) return true;
+
+  // Declaration or assignment whose RHS is not a static string/number literal
+  const assignRe = new RegExp(
+    `(?:\\b(?:const|let|var)\\s+${name}\\s*(?::[^=\\n;]{1,80})?|\\b${name}\\s*)=(?!=)\\s*([^;\\n]+)`,
+    'g'
+  );
+  const staticLiteralRe = /^(?:['"`][^'"`$]*['"`]|-?\d+(?:\.\d+)?)(?:\s+as\s+const)?\s*$/;
+  let am: RegExpExecArray | null;
+  while ((am = assignRe.exec(source)) !== null) {
+    const rhs = (am[1] ?? '').trim();
+    if (!staticLiteralRe.test(rhs)) return true;
+  }
+  return false;
+}
+
+/**
+ * True when every `${...}` in an exec() call window is an UPPER_SNAKE constant (e.g. `${BASELINE_REF}`)
+ * that is not dynamically bound in the file (never a parameter or runtime/argv/env assignment).
+ */
+function allInterpolationsAreConstants(win: string, source: string): boolean {
+  const exprs: string[] = [];
+  let i = win.indexOf('${');
+  while (i >= 0) {
+    let depth = 1;
+    let j = i + 2;
+    while (j < win.length && depth > 0) {
+      if (win[j] === '{') depth++;
+      else if (win[j] === '}') depth--;
+      j++;
+    }
+    exprs.push(win.slice(i + 2, j - 1).trim());
+    i = win.indexOf('${', j);
+  }
+  return (
+    exprs.length > 0 &&
+    exprs.every((e) => /^[A-Z][A-Z0-9_]*$/.test(e) && !isDynamicallyBoundConstantName(e, source))
+  );
+}
 const TEMPLATE_INTERP_RE = /`[^`]*\$\{/;
 const STRING_CONCAT_RE = /['"`]\s*\+|\+\s*['"`]/;
 
@@ -170,6 +226,196 @@ function extractCallWindow(source: string, openParenIdx: number, maxLen = 600): 
   return source.slice(openParenIdx, limit);
 }
 
+const SYNC_SUBPROCESS_CALL_RE = /\b(?:execFileSync|execSync|spawnSync)\s*\(/;
+const SYNC_SUBPROCESS_NAMES = new Set(['execFileSync', 'execSync', 'spawnSync']);
+const HTTP_ROUTE_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete', 'all', 'use']);
+const HTTP_EXPORT_NAMES = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
+const HTTP_RECEIVER_NAMES = new Set(['app', 'router', 'server', 'fastify', 'hono']);
+
+function detectSyncSubprocessInHttpHandler(
+  raw: string,
+  normPath: string
+): { index: number; evidence: string } | null {
+  if (LOCAL_TOOL_PATH_RE.test(normPath) || DEV_SCAFFOLD_GENERATOR_RE.test(raw)) return null;
+  if (!CHILD_PROCESS_IMPORT_RE.test(raw) || !SYNC_SUBPROCESS_CALL_RE.test(raw)) return null;
+
+  const parsed = parseSourceFile(normPath, raw);
+  if (!parsed) return null;
+  const { sourceFile, ts } = parsed;
+
+  const handlerBodies: any[] = [];
+  const isResCallPresent = (node: any): boolean => {
+    let found = false;
+    walkAst(ts, node, (sub: any) => {
+      if (found || !ts.isCallExpression(sub)) return;
+      const expr = sub.expression;
+      if (
+        ts.isPropertyAccessExpression(expr) &&
+        ts.isIdentifier(expr.expression) &&
+        /^(?:res|response)$/.test(expr.expression.text) &&
+        /^(?:end|json|send|writeHead|status)$/.test(expr.name.text)
+      ) {
+        found = true;
+      }
+    });
+    return found;
+  };
+
+  walkAst(ts, sourceFile, (node: any) => {
+    if (ts.isCallExpression(node)) {
+      const expr = node.expression;
+      if (
+        ts.isPropertyAccessExpression(expr) &&
+        ts.isIdentifier(expr.expression) &&
+        HTTP_RECEIVER_NAMES.has(expr.expression.text) &&
+        HTTP_ROUTE_METHODS.has(expr.name.text)
+      ) {
+        for (const arg of node.arguments.slice(1)) {
+          if (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg)) {
+            handlerBodies.push(arg.body);
+          }
+        }
+      } else if (
+        ((ts.isIdentifier(expr) && expr.text === 'createServer') ||
+          (ts.isPropertyAccessExpression(expr) && expr.name.text === 'createServer')) &&
+        node.arguments.length >= 1
+      ) {
+        const lastArg = node.arguments[node.arguments.length - 1];
+        if (ts.isArrowFunction(lastArg) || ts.isFunctionExpression(lastArg)) {
+          handlerBodies.push(lastArg.body);
+        }
+      }
+    } else if (ts.isFunctionDeclaration(node) && node.body) {
+      const name = node.name?.text ?? '';
+      const isExported = Boolean(
+        node.modifiers?.some((m: any) => m.kind === ts.SyntaxKind.ExportKeyword)
+      );
+      if (isExported && HTTP_EXPORT_NAMES.has(name)) {
+        handlerBodies.push(node.body);
+      } else if (node.parameters.length >= 2 && isResCallPresent(node.body)) {
+        const p0 = ts.isIdentifier(node.parameters[0]?.name) ? node.parameters[0].name.text : '';
+        const p1 = ts.isIdentifier(node.parameters[1]?.name) ? node.parameters[1].name.text : '';
+        if (/^_?(?:req|request)$/.test(p0) && /^_?(?:res|response)$/.test(p1)) {
+          handlerBodies.push(node.body);
+        }
+      }
+    } else if (
+      (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) &&
+      node.parameters.length >= 2 &&
+      node.body &&
+      isResCallPresent(node.body)
+    ) {
+      const p0 = ts.isIdentifier(node.parameters[0]?.name) ? node.parameters[0].name.text : '';
+      const p1 = ts.isIdentifier(node.parameters[1]?.name) ? node.parameters[1].name.text : '';
+      if (/^_?(?:req|request)$/.test(p0) && /^_?(?:res|response)$/.test(p1)) {
+        handlerBodies.push(node.body);
+      }
+    }
+  });
+
+  for (const body of handlerBodies) {
+    let hit: { index: number; evidence: string } | null = null;
+    walkAst(ts, body, (sub: any) => {
+      if (hit || !ts.isCallExpression(sub)) return;
+      const expr = sub.expression;
+      const callee = ts.isIdentifier(expr)
+        ? expr.text
+        : ts.isPropertyAccessExpression(expr)
+          ? expr.name.text
+          : '';
+      if (SYNC_SUBPROCESS_NAMES.has(callee)) {
+        const start = sub.getStart(sourceFile);
+        hit = {
+          index: start,
+          evidence: raw.slice(start, Math.min(raw.length, sub.getEnd())).replace(/\s+/g, ' ').slice(0, 120)
+        };
+      }
+    });
+    if (hit) return hit;
+  }
+  return null;
+}
+
+const SIBLING_AUTH_GUARD_RE =
+  /\b(?:requireAuth|requireSession|requireAdmin|requireOperator|authenticate|verifySession|checkAuth|isAuthorized|ensureAuth)\b|\bstatus\s*\(\s*40[13]\s*\)|\bwriteHead\s*\(\s*40[13]\b/;
+const ROUTER_WIDE_AUTH_RE =
+  /\b(?:app|router)\.use\s*\(\s*(?:['"]\/api(?:\/[^'"]*)?['"]\s*,\s*)?(?:requireAuth|requireSession|requireAdmin|requireOperator|authenticate|verifySession|checkAuth|isAuthorized|ensureAuth)\b/;
+const EXPRESS_ROUTE_DECL_RE =
+  /\b(?:app|router)\.(get|post|put|patch|delete)\s*\(\s*['"](\/api\/[^'"]+)['"]/gi;
+const NODE_DISPATCH_ROUTE_RE =
+  /\b(?:req\.)?method\s*===\s*['"](GET|POST|PUT|PATCH|DELETE)['"]\s*&&\s*(?:url\.)?pathname\s*===\s*['"](\/api\/[^'"]+)['"]/gi;
+const STATUS_SUFFIX_RE = /\/(?:status|progress|jobs|state|poll|result)\/?$/i;
+
+function posixDirname(p: string): string {
+  const clean = p.replace(/\/+$/, '');
+  const idx = clean.lastIndexOf('/');
+  return idx <= 0 ? '/' : clean.slice(0, idx);
+}
+
+function extractRouteBlock(source: string, startIdx: number): string {
+  const openBrace = source.indexOf('{', startIdx);
+  if (openBrace === -1 || openBrace - startIdx > 180) {
+    return source.slice(startIdx, Math.min(source.length, startIdx + 240));
+  }
+  let depth = 0;
+  const limit = Math.min(source.length, openBrace + 1200);
+  for (let i = openBrace; i < limit; i++) {
+    const ch = source[i];
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return source.slice(startIdx, i + 1);
+    }
+  }
+  return source.slice(startIdx, limit);
+}
+
+function detectUnauthenticatedSiblingStatusRoute(
+  stripped: string
+): { index: number; evidence: string } | null {
+  if (!stripped.includes('/api/') || !SIBLING_AUTH_GUARD_RE.test(stripped)) return null;
+  if (ROUTER_WIDE_AUTH_RE.test(stripped)) return null;
+
+  const routes: Array<{ method: string; path: string; index: number; block: string }> = [];
+  for (const re of [EXPRESS_ROUTE_DECL_RE, NODE_DISPATCH_ROUTE_RE]) {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(stripped)) !== null) {
+      const method = (m[1] ?? '').toUpperCase();
+      const routePath = (m[2] ?? '').replace(/\/+$/, '');
+      if (!method || !routePath) continue;
+      routes.push({
+        method,
+        path: routePath,
+        index: m.index,
+        block: extractRouteBlock(stripped, m.index)
+      });
+    }
+  }
+  if (routes.length < 2) return null;
+
+  const guardedMutations = routes.filter(
+    (r) =>
+      (r.method === 'POST' || r.method === 'PUT' || r.method === 'PATCH' || r.method === 'DELETE') &&
+      SIBLING_AUTH_GUARD_RE.test(r.block)
+  );
+  if (guardedMutations.length === 0) return null;
+
+  for (const r of routes) {
+    if (r.method !== 'GET' || !STATUS_SUFFIX_RE.test(r.path)) continue;
+    if (PUBLIC_API_ROUTE_RE.test(r.path)) continue;
+    if (SIBLING_AUTH_GUARD_RE.test(r.block)) continue;
+    const getDir = posixDirname(r.path);
+    const hasGuardedSibling = guardedMutations.some(
+      (mut) => r.path.startsWith(`${mut.path}/`) || (posixDirname(mut.path) === getDir && mut.path !== r.path)
+    );
+    if (hasGuardedSibling) {
+      return { index: r.index, evidence: r.block.replace(/\s+/g, ' ').slice(0, 120) };
+    }
+  }
+  return null;
+}
+
 export const auditor: ProdWeldRepoAuditor = {
   id: AUDITOR_ID,
   scope: 'repo',
@@ -185,7 +431,10 @@ export const auditor: ProdWeldRepoAuditor = {
     'api-middleware-html-error-leak',
     'api-html-404-fallback',
     'middleware-matcher-bypass',
-    ...graphqlTrpcSecurityChecks.bugClasses
+    'http-handler-sync-subprocess-block',
+    'unauthenticated-sibling-status-route',
+    ...graphqlTrpcSecurityChecks.bugClasses,
+    ...openRedirectChecks.bugClasses
   ],
   async run(ctx) {
     const findings: AuditFinding[] = [];
@@ -418,7 +667,11 @@ export const auditor: ProdWeldRepoAuditor = {
           if (isCommentLine(text, em.index)) continue;
           const openIdx = em.index + em[0].length - 1;
           const win = extractCallWindow(text, openIdx, 400);
-          if (TEMPLATE_INTERP_RE.test(win) || STRING_CONCAT_RE.test(win)) {
+          const hasConcat = STRING_CONCAT_RE.test(win);
+          if (!hasConcat && !UNTRUSTED_INPUT_RE.test(text) && TEMPLATE_INTERP_RE.test(win) && allInterpolationsAreConstants(win, text)) {
+            continue;
+          }
+          if (TEMPLATE_INTERP_RE.test(win) || hasConcat) {
             cmdHit = { index: em.index, evidence: `${em[0]}${win.slice(1)}`.slice(0, 130) };
             break;
           }
@@ -443,12 +696,22 @@ export const auditor: ProdWeldRepoAuditor = {
         }
 
         if (cmdHit) {
-          const isLocalDevScript = /^scripts\//i.test(normPath) && !UNTRUSTED_INPUT_RE.test(text);
+          // Local CLI / dev tooling or interactive scaffold generator with no request-derived input:
+          // the shell string is built from the operator's own repo state or terminal prompts, not a
+          // remote attacker -> never P0 RCE (P2 advisory for interactive dev scaffolds, P1 for CLI scripts).
+          const hasUntrustedInput = UNTRUSTED_INPUT_RE.test(text);
+          const isServerApiRoute = SERVER_API_ROUTE_PATH_RE.test(normPath);
+          const isDevScaffoldGenerator =
+            !hasUntrustedInput && !isServerApiRoute && DEV_SCAFFOLD_GENERATOR_RE.test(text);
+          const isLocalDevScript =
+            !hasUntrustedInput &&
+            !isServerApiRoute &&
+            (LOCAL_TOOL_PATH_RE.test(normPath) || isDevScaffoldGenerator);
           findings.push({
             id: `command-injection-shell-exec-${normPath}`,
             auditorId: AUDITOR_ID,
             bugClass: 'command-injection-shell-exec',
-            severity: isLocalDevScript ? 'P1' : 'P0',
+            severity: isDevScaffoldGenerator ? 'P2' : isLocalDevScript ? 'P1' : 'P0',
             title: `Potential shell command injection in ${normPath}`,
             detail:
               'Passing interpolated/concatenated strings to exec()/execSync() or enabling shell: true in spawn()/spawnSync() exposes remote code execution if input reaches the shell.',
@@ -698,6 +961,44 @@ export const auditor: ProdWeldRepoAuditor = {
           });
         }
       }
+
+      const syncSubprocessHit = detectSyncSubprocessInHttpHandler(text, normPath);
+      if (syncSubprocessHit) {
+        const line = findLineNumber(text, syncSubprocessHit.index);
+        findings.push({
+          id: `http-handler-sync-subprocess-block-${normPath}-${line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: 'http-handler-sync-subprocess-block',
+          severity: 'P1',
+          title: `Blocking synchronous subprocess call inside HTTP handler (${normPath})`,
+          detail:
+            'Invoking execFileSync, execSync, or spawnSync inside an HTTP request handler blocks the Node.js event loop for all concurrent requests and causes client or mobile timeouts.',
+          evidence: syncSubprocessHit.evidence,
+          filePath: normPath,
+          line,
+          recommendation:
+            'Spawn long-running work asynchronously (child_process.spawn or a job queue), return HTTP 202 with a job ID, and expose an authenticated status endpoint.'
+        });
+      }
+
+      const unauthSiblingHit = detectUnauthenticatedSiblingStatusRoute(getStrippedCode(file));
+      if (unauthSiblingHit) {
+        const line = findLineNumber(text, unauthSiblingHit.index);
+        findings.push({
+          id: `unauthenticated-sibling-status-route-${normPath}-${line}`,
+          auditorId: AUDITOR_ID,
+          bugClass: 'unauthenticated-sibling-status-route',
+          severity: 'P1',
+          title: `Unauthenticated sibling GET status route alongside protected mutation (${normPath})`,
+          detail:
+            'A mutating /api/* action route is protected by an authentication guard while its sibling GET status/progress polling route omits the guard, exposing operational state to unauthenticated callers.',
+          evidence: unauthSiblingHit.evidence,
+          filePath: normPath,
+          line,
+          recommendation:
+            'Apply the same authentication and authorization guard used by the mutating route to its sibling GET status/polling route (or enforce auth at the shared router level).'
+        });
+      }
     }
 
     const hasFail = findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
@@ -707,6 +1008,7 @@ export const auditor: ProdWeldRepoAuditor = {
       findings
     };
     const gqlOut = await graphqlTrpcSecurityChecks.run(ctx);
+    const redirectOut = await openRedirectChecks.run(ctx);
     return mergeRepoAuditorOutputs(AUDITOR_ID, [
       {
         output: hostOut,
@@ -717,10 +1019,13 @@ export const auditor: ProdWeldRepoAuditor = {
           'unprotected-trpc-or-cron-endpoint',
           'api-middleware-html-error-leak',
           'api-html-404-fallback',
-          'middleware-matcher-bypass'
+          'middleware-matcher-bypass',
+          'http-handler-sync-subprocess-block',
+          'unauthenticated-sibling-status-route'
         ]
       },
-      { output: gqlOut, bugClasses: graphqlTrpcSecurityChecks.bugClasses }
+      { output: gqlOut, bugClasses: graphqlTrpcSecurityChecks.bugClasses },
+      { output: redirectOut, bugClasses: openRedirectChecks.bugClasses }
     ]);
   }
 };

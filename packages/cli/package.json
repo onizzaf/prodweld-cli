@@ -1,6 +1,6 @@
 {
   "name": "prodweld",
-  "version": "2.3.3",
+  "version": "2.4.0",
   "description": "ProdWeld CLI — Anti-false-green AI-app security, reliability, and compound exploit-chain audit engine.",
   "type": "module",
   "license": "MIT",
@@ -34,9 +34,7 @@
     "ai-apps",
     "prodweld"
   ],
-  "dependencies": {
-    "typescript": "^5.8.3"
-  },
+  "dependencies": {},
   "scripts": {
     "build": "tsx ../../scripts/buildCli.ts",
     "prepack": "node -e \"const fs=require('fs'); if(!fs.existsSync('./dist/prodweld.mjs')){ console.error('Run npm run build:cli from repo root before packing.'); process.exit(1); }\""

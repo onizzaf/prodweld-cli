@@ -968,6 +968,7 @@ interface CorrelatePrecomputedIndex {
   routeIndex: CorrelateRouteIndex;
   authGuardFiles: Map<string, Set<string>>;
   getImportGraph: () => NormalizedImportGraph | null;
+  importReachByTarget: Map<string, ImportReachabilityHit[]>;
 }
 
 function buildRouteIndex(appContext?: AppContextGraph): CorrelateRouteIndex {
@@ -1336,6 +1337,98 @@ function getAdjacentImports(graph: NormalizedImportGraph, filePath: string): str
   return graph.adjacency.get(norm) ?? graph.adjacency.get(fileStemKey(norm)) ?? [];
 }
 
+function compareImportReachHits(a: ImportReachabilityHit, b: ImportReachabilityHit): number {
+  if (a.hops !== b.hops) return a.hops - b.hops;
+  return a.route.path.localeCompare(b.route.path) || a.targetFile.localeCompare(b.targetFile);
+}
+
+function collectImportReachHitsForTarget(
+  targetNorm: string,
+  routeIdx: CorrelateRouteIndex,
+  reverseAdj: Map<string, Array<{ caller: string; callerNorm: string; edgeTarget: string }>>
+): ImportReachabilityHit[] {
+  const targetStem = fileStemKey(targetNorm);
+  const directCallers = reverseAdj.get(targetNorm) ?? reverseAdj.get(targetStem);
+  if (!directCallers || directCallers.length === 0) return [];
+
+  let bestOpenPayment: ImportReachabilityHit | null = null;
+  let bestOpen: ImportReachabilityHit | null = null;
+  let bestPayment: ImportReachabilityHit | null = null;
+  let bestAny: ImportReachabilityHit | null = null;
+
+  const consider = (
+    route: AppContextRoute,
+    hopFiles: string[],
+    hops: 1 | 2,
+    targetFile: string
+  ) => {
+    const isOpen = !isRouteGuardEffective(route) && !PUBLIC_ROUTE_PATH_RE.test(route.path);
+    const isPay = Boolean(route.isPaymentRoute);
+    const candidate: ImportReachabilityHit = { route, hopFiles, hops, targetFile };
+    if (!bestAny || compareImportReachHits(candidate, bestAny) < 0) bestAny = candidate;
+    if (isPay && (!bestPayment || compareImportReachHits(candidate, bestPayment) < 0)) {
+      bestPayment = candidate;
+    }
+    if (isOpen && (!bestOpen || compareImportReachHits(candidate, bestOpen) < 0)) {
+      bestOpen = candidate;
+    }
+    if (isOpen && isPay && (!bestOpenPayment || compareImportReachHits(candidate, bestOpenPayment) < 0)) {
+      bestOpenPayment = candidate;
+    }
+  };
+
+  const targetAbs = isAbsoluteNormalizedPath(targetNorm);
+  const visited = new Set<string>([targetNorm, targetStem]);
+  const level1: Array<{ fileNorm: string; edgeTarget: string }> = [];
+  const maxOps = FORGE_V4_LIMITS.MAX_HUB_FAN_IN * 4;
+  let ops = 0;
+
+  for (const edge of directCallers) {
+    ops++;
+    if (ops > maxOps) break;
+    const matchingRoutes = lookupRoutesForNormFile(edge.callerNorm, routeIdx);
+    for (const route of matchingRoutes) {
+      const routeNorm = normalizeFileKey(route.filePath);
+      if (!routeNorm) continue;
+      if (routeNorm === targetNorm || ((targetAbs || isAbsoluteNormalizedPath(routeNorm)) && fileKeysMatch(targetNorm, routeNorm))) {
+        continue;
+      }
+      consider(route, [edge.edgeTarget], 1, edge.edgeTarget);
+    }
+    const callerStem = fileStemKey(edge.callerNorm);
+    if (!visited.has(edge.callerNorm) && !visited.has(callerStem)) {
+      visited.add(edge.callerNorm);
+      visited.add(callerStem);
+      level1.push({ fileNorm: edge.callerNorm, edgeTarget: edge.edgeTarget });
+    }
+  }
+
+  for (const l1 of level1) {
+    if (ops >= maxOps) break;
+    const callers2 = reverseAdj.get(l1.fileNorm) ?? reverseAdj.get(fileStemKey(l1.fileNorm));
+    if (!callers2 || callers2.length === 0) continue;
+    for (const edge2 of callers2) {
+      ops++;
+      if (ops > maxOps) break;
+      const matchingRoutes = lookupRoutesForNormFile(edge2.callerNorm, routeIdx);
+      for (const route of matchingRoutes) {
+        const routeNorm = normalizeFileKey(route.filePath);
+        if (!routeNorm) continue;
+        if (routeNorm === targetNorm || ((targetAbs || isAbsoluteNormalizedPath(routeNorm)) && fileKeysMatch(targetNorm, routeNorm))) {
+          continue;
+        }
+        consider(route, [edge2.edgeTarget, l1.edgeTarget], 2, l1.edgeTarget);
+      }
+    }
+  }
+
+  const out: ImportReachabilityHit[] = [];
+  for (const h of [bestOpenPayment, bestOpen, bestPayment, bestAny]) {
+    if (h && !out.includes(h)) out.push(h);
+  }
+  return out;
+}
+
 function findImportReachableRoutes(
   selected: readonly IndexedFinding[],
   appContext?: AppContextGraph,
@@ -1352,53 +1445,24 @@ function findImportReachableRoutes(
 
   const routeIdx = precomputed?.routeIndex ?? buildRouteIndex(appContext);
   const reverseAdj = graph.getReverseAdjacency();
+  const cache = precomputed?.importReachByTarget;
   const hits: ImportReachabilityHit[] = [];
-  const seen = new Set<string>();
+  const seenTargets = new Set<string>();
 
   for (const targetNorm of targetFiles) {
-    const queue: Array<{ fileNorm: string; suffix: string[]; depth: number }> = [
-      { fileNorm: targetNorm, suffix: [], depth: 0 }
-    ];
-    const visited = new Set<string>([targetNorm, fileStemKey(targetNorm)]);
-    let ops = 0;
-
-    while (queue.length > 0 && ops < FORGE_V4_LIMITS.MAX_HUB_FAN_IN * 4) {
-      const current = queue.shift()!;
-      if (current.depth >= 2) continue;
-
-      const callers =
-        reverseAdj.get(current.fileNorm) ?? reverseAdj.get(fileStemKey(current.fileNorm)) ?? [];
-      for (const edge of callers) {
-        ops++;
-        if (ops > FORGE_V4_LIMITS.MAX_HUB_FAN_IN * 4) break;
-        const hopPath = [edge.edgeTarget, ...current.suffix];
-        const nextDepth = (current.depth + 1) as 1 | 2;
-
-        const matchingRoutes = lookupRoutesForNormFile(edge.callerNorm, routeIdx);
-        for (const route of matchingRoutes) {
-          const routeNorm = normalizeFileKey(route.filePath);
-          if (!routeNorm || fileKeysMatch(targetNorm, routeNorm)) continue;
-          const key = `${route.method}::${route.path}::${route.filePath}::${hopPath.join('>')}`;
-          if (!seen.has(key)) {
-            seen.add(key);
-            hits.push({
-              route,
-              hopFiles: hopPath,
-              hops: nextDepth,
-              targetFile: hopPath[hopPath.length - 1]!
-            });
-          }
-        }
-
-        const callerStem = fileStemKey(edge.callerNorm);
-        if (nextDepth < 2 && !visited.has(edge.callerNorm) && !visited.has(callerStem)) {
-          visited.add(edge.callerNorm);
-          visited.add(callerStem);
-          queue.push({ fileNorm: edge.callerNorm, suffix: hopPath, depth: nextDepth });
-        }
-      }
+    if (seenTargets.has(targetNorm)) continue;
+    seenTargets.add(targetNorm);
+    let targetHits = cache?.get(targetNorm);
+    if (!targetHits) {
+      targetHits = collectImportReachHitsForTarget(targetNorm, routeIdx, reverseAdj);
+      cache?.set(targetNorm, targetHits);
+    }
+    for (const h of targetHits) {
+      hits.push(h);
     }
   }
+
+  if (hits.length <= 1) return hits;
 
   hits.sort((a, b) => {
     const aOpen = !isRouteGuardEffective(a.route) && !PUBLIC_ROUTE_PATH_RE.test(a.route.path) ? 0 : 1;
@@ -1415,8 +1479,7 @@ function findImportReachableRoutes(
       ? 0
       : 1;
     if (aP0 !== bP0) return aP0 - bP0;
-    if (a.hops !== b.hops) return a.hops - b.hops;
-    return a.route.path.localeCompare(b.route.path) || a.targetFile.localeCompare(b.targetFile);
+    return compareImportReachHits(a, b);
   });
 
   return hits;
@@ -2395,7 +2458,8 @@ export function correlateCompoundChains(
     get authGuardFiles() {
       return getAuthGuardFiles();
     },
-    getImportGraph
+    getImportGraph,
+    importReachByTarget: new Map<string, ImportReachabilityHit[]>()
   };
 
   // Live edge weaknesses must come from an actual live HTTP/URL finding (never static repo-only files).

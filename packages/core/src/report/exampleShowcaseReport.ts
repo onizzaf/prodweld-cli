@@ -636,7 +636,17 @@ export function buildExampleShowcaseBundle(): ExampleShowcaseBundle {
       categorySubscores: {
         security: { key: 'security', label: 'Security', score: 26, grade: 'F', p0Count: 3, p1Count: 2, p2Count: 0 },
         packagesReliability: { key: 'packagesReliability', label: 'Packages & Reliability', score: 52, grade: 'F', p0Count: 1, p1Count: 1, p2Count: 0 },
-        accessibilityMobile: { key: 'accessibilityMobile', label: 'Accessibility & Mobile', score: 100, grade: 'A', p0Count: 0, p1Count: 0, p2Count: 0 },
+        accessibilityMobile: {
+          key: 'accessibilityMobile',
+          label: 'Accessibility & Mobile',
+          score: 100,
+          grade: 'A',
+          p0Count: 0,
+          p1Count: 0,
+          p2Count: 0,
+          notRun: true,
+          notRunReason: 'live browser accessibility and mobile layout checks did not run in this sample'
+        },
         launchPerf: { key: 'launchPerf', label: 'Launch & Performance', score: 98, grade: 'A', p0Count: 0, p1Count: 0, p2Count: 1 }
       }
     },
@@ -705,7 +715,17 @@ export function buildExampleShowcaseBundle(): ExampleShowcaseBundle {
       categorySubscores: {
         security: { key: 'security', label: 'Security', score: 100, grade: 'A', p0Count: 0, p1Count: 0, p2Count: 0 },
         packagesReliability: { key: 'packagesReliability', label: 'Packages & Reliability', score: 100, grade: 'A', p0Count: 0, p1Count: 0, p2Count: 0 },
-        accessibilityMobile: { key: 'accessibilityMobile', label: 'Accessibility & Mobile', score: 100, grade: 'A', p0Count: 0, p1Count: 0, p2Count: 0 },
+        accessibilityMobile: {
+          key: 'accessibilityMobile',
+          label: 'Accessibility & Mobile',
+          score: 100,
+          grade: 'A',
+          p0Count: 0,
+          p1Count: 0,
+          p2Count: 0,
+          notRun: true,
+          notRunReason: 'live browser accessibility and mobile layout checks did not run in this sample'
+        },
         launchPerf: { key: 'launchPerf', label: 'Launch & Performance', score: 100, grade: 'A', p0Count: 0, p1Count: 0, p2Count: 0 }
       }
     },

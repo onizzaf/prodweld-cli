@@ -148,10 +148,73 @@ function normalizePosixPath(p: string): string {
   return p.replace(/\\/g, '/').replace(/^\.\//, '');
 }
 
+function buildWorkspacePackageEntries(
+  files: ReadonlyArray<{ relPath: string; readText: () => string | null }>,
+  availablePaths: ReadonlyMap<string, unknown>
+): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const file of files) {
+    const norm = normalizePosixPath(file.relPath);
+    if (!/(?:^|\/)package\.json$/i.test(norm)) continue;
+    const raw = file.readText();
+    if (!raw) continue;
+    try {
+      const pkg = JSON.parse(raw) as {
+        name?: unknown;
+        main?: unknown;
+        module?: unknown;
+        exports?: unknown;
+      };
+      if (typeof pkg.name !== 'string' || !pkg.name.trim()) continue;
+      const pkgDir = norm.includes('/') ? norm.slice(0, norm.lastIndexOf('/')) : '';
+      const rawEntries: string[] = [];
+      const ex = pkg.exports;
+      if (typeof ex === 'string') rawEntries.push(ex);
+      else if (ex && typeof ex === 'object') {
+        const dot = (ex as Record<string, unknown>)['.'];
+        if (typeof dot === 'string') rawEntries.push(dot);
+        else if (dot && typeof dot === 'object') {
+          for (const k of ['import', 'default', 'types', 'require']) {
+            const v = (dot as Record<string, unknown>)[k];
+            if (typeof v === 'string') rawEntries.push(v);
+          }
+        }
+      }
+      if (typeof pkg.module === 'string') rawEntries.push(pkg.module);
+      if (typeof pkg.main === 'string') rawEntries.push(pkg.main);
+      rawEntries.push('src/index.ts', 'src/index.js', 'index.ts', 'index.js');
+      for (const entry of rawEntries) {
+        const cleanEntry = entry.replace(/^\.\//, '');
+        const cand = pkgDir ? `${pkgDir}/${cleanEntry}` : cleanEntry;
+        if (availablePaths.has(cand)) {
+          map.set(pkg.name.trim(), cand);
+          break;
+        }
+        const noExt = cand.replace(/\.(?:ts|tsx|js|jsx|mjs|cjs)$/i, '');
+        let matched: string | null = null;
+        for (const ext of ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs']) {
+          if (availablePaths.has(`${noExt}${ext}`)) {
+            matched = `${noExt}${ext}`;
+            break;
+          }
+        }
+        if (matched) {
+          map.set(pkg.name.trim(), matched);
+          break;
+        }
+      }
+    } catch {
+      // Ignore malformed package.json
+    }
+  }
+  return map;
+}
+
 function resolveImportTargetPath(
   fromRelPath: string,
   specifier: string,
-  availablePaths: ReadonlyMap<string, unknown>
+  availablePaths: ReadonlyMap<string, unknown>,
+  workspacePackageEntries?: ReadonlyMap<string, string>
 ): string | null {
   const normFrom = normalizePosixPath(fromRelPath);
   const spec = specifier.trim();
@@ -174,7 +237,21 @@ function resolveImportTargetPath(
     const stripped = spec.replace(/^(?:@\/|~\/|#\/)/, '');
     baseCandidates.push(stripped, `src/${stripped}`);
   } else {
-    return null; // External package specifier
+    const wsExact = workspacePackageEntries?.get(spec);
+    if (wsExact) return wsExact;
+    // Fallback for workspace packages without package.json in synthetic fixtures (only matches if packages/<pkg>/... exists in repo)
+    const scopedMatch = /^@[^/]+\/([^/]+)(?:\/(.+))?$/.exec(spec);
+    if (scopedMatch?.[1]) {
+      const pkgSlug = scopedMatch[1];
+      const subPath = scopedMatch[2];
+      if (subPath) {
+        baseCandidates.push(`packages/${pkgSlug}/src/${subPath}`, `packages/${pkgSlug}/${subPath}`);
+      } else {
+        baseCandidates.push(`packages/${pkgSlug}/src/index`, `packages/${pkgSlug}/index`);
+      }
+    } else {
+      return null; // External package specifier
+    }
   }
 
   for (const rawCand of baseCandidates) {
@@ -191,7 +268,8 @@ function resolveImportTargetPath(
 function collectDelegatedImportEdges(
   code: string,
   fromRelPath: string,
-  availablePaths: ReadonlyMap<string, unknown>
+  availablePaths: ReadonlyMap<string, unknown>,
+  workspacePackageEntries?: ReadonlyMap<string, string>
 ): { named: Map<string, { targetPath: string | null; importedLower: string }>; containers: Map<string, string | null> } {
   const named = new Map<string, { targetPath: string | null; importedLower: string }>();
   const containers = new Map<string, string | null>();
@@ -201,7 +279,7 @@ function collectDelegatedImportEdges(
   let m: RegExpExecArray | null;
   while ((m = importRe.exec(code)) !== null) {
     const spec = m[5]!;
-    const targetPath = resolveImportTargetPath(fromRelPath, spec, availablePaths);
+    const targetPath = resolveImportTargetPath(fromRelPath, spec, availablePaths, workspacePackageEntries);
     if (m[1]) {
       const nsName = m[1].replace(/^\*\s+as\s+/, '').trim();
       containers.set(nsName, targetPath);
@@ -224,7 +302,7 @@ function collectDelegatedImportEdges(
 
   const reqNamedRe = /\b(?:const|let|var)\s+\{([^}]*)\}\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   while ((m = reqNamedRe.exec(code)) !== null) {
-    const targetPath = resolveImportTargetPath(fromRelPath, m[2]!, availablePaths);
+    const targetPath = resolveImportTargetPath(fromRelPath, m[2]!, availablePaths, workspacePackageEntries);
     for (const part of m[1]!.split(',')) {
       const cleaned = part.trim();
       if (!cleaned) continue;
@@ -237,7 +315,7 @@ function collectDelegatedImportEdges(
 
   const reqDefaultRe = /\b(?:const|let|var)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   while ((m = reqDefaultRe.exec(code)) !== null) {
-    containers.set(m[1]!, resolveImportTargetPath(fromRelPath, m[2]!, availablePaths));
+    containers.set(m[1]!, resolveImportTargetPath(fromRelPath, m[2]!, availablePaths, workspacePackageEntries));
   }
 
   return { named, containers };
@@ -278,6 +356,48 @@ function extractFunctionBodies(code: string): Array<{ name: string; nameLower: s
     if (body) {
       out.push({ name, nameLower: name.toLowerCase(), body });
     }
+  }
+  return out;
+}
+
+const OBJECT_METHOD_HEAD_RE =
+  /(?:^|[\n{,;])[ \t]*(?:(?:public|private|protected|static|readonly)[ \t]+)*(?:async[ \t]+)?([A-Za-z_$][\w$]*)[ \t]*(?::[ \t]*(?:async[ \t]*)?(?:function\b[^(\n]*)?)?\(/g;
+const NON_METHOD_KEYWORDS = new Set([
+  'if', 'for', 'while', 'switch', 'catch', 'function', 'return', 'await', 'typeof', 'new', 'super', 'with', 'do', 'else', 'yield', 'throw', 'case', 'void', 'delete', 'in', 'of'
+]);
+
+/**
+ * Object-literal / class methods (`async handleWebhook(body, sig) { ... }`, `verify: async (b, s) => { ... }`)
+ * that `extractFunctionBodies` does not see. Used so `Service.handleWebhook(body, sig)` member calls can be
+ * resolved to a body that actually calls constructEvent().
+ */
+function extractObjectMethodBodies(code: string): Array<{ name: string; nameLower: string; body: string }> {
+  const out: Array<{ name: string; nameLower: string; body: string }> = [];
+  OBJECT_METHOD_HEAD_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = OBJECT_METHOD_HEAD_RE.exec(code)) !== null) {
+    const name = m[1]!;
+    if (NON_METHOD_KEYWORDS.has(name)) continue;
+    const openParen = m.index + m[0].length - 1;
+    const params = extractDelimitedWindow(code, openParen, '(', ')', 600);
+    if (!params.endsWith(')')) continue;
+    const tailStart = openParen + params.length;
+    const afterParams = code.slice(tailStart, tailStart + 180);
+    const blockTail = /^\s*(?::[^={;\n]{1,80})?\s*(?:=>\s*)?\{/.exec(afterParams);
+    let body = '';
+    if (blockTail) {
+      const braceIdx = tailStart + blockTail[0].length - 1;
+      body = extractDelimitedWindow(code, braceIdx, '{', '}', 8000);
+    } else {
+      const arrowTail = /^\s*(?::[^={;\n]{1,80})?\s*=>\s*/.exec(afterParams);
+      if (arrowTail) {
+        const exprStart = tailStart + arrowTail[0].length;
+        const endSlice = code.slice(exprStart, Math.min(code.length, exprStart + 400));
+        const endIdx = endSlice.search(/[,;\n}]/);
+        body = endIdx >= 0 ? endSlice.slice(0, endIdx).trim() : endSlice.trim();
+      }
+    }
+    if (body) out.push({ name, nameLower: name.toLowerCase(), body });
   }
   return out;
 }
@@ -454,10 +574,24 @@ export const auditor: ProdWeldRepoAuditor = {
       }
     }
 
+    const workspacePackageEntries = buildWorkspacePackageEntries(ctx.files, fileDefsByPath);
+    // Track per-file factory bindings (`export const stripeOneOffProvider = createStripeOneOffProvider(...)`)
+    // so member calls on factory-created providers trace through the real workspace import graph.
+    const factoryBindingTargetByPath = new Map<string, Map<string, string>>();
+    const ambiguousFnsByPath = new Map<string, Set<string>>();
+
     for (const { normPath, code } of parsedFiles) {
       const fns = extractFunctionBodies(code);
+      const seenExact = new Set(fns.map((f) => `${f.nameLower}::${f.body}`));
+      for (const om of extractObjectMethodBodies(code)) {
+        const key = `${om.nameLower}::${om.body}`;
+        if (!seenExact.has(key)) {
+          fns.push(om);
+          seenExact.add(key);
+        }
+      }
       bodiesByPath.set(normPath, fns);
-      const edges = collectDelegatedImportEdges(code, normPath, fileDefsByPath);
+      const edges = collectDelegatedImportEdges(code, normPath, fileDefsByPath, workspacePackageEntries);
       if (arcV2?.symbolEdges) {
         for (const se of arcV2.symbolEdges) {
           if (normalizePosixPath(se.fromFile) !== normPath || !se.targetFile) continue;
@@ -479,16 +613,50 @@ export const auditor: ProdWeldRepoAuditor = {
         }
       }
       importEdgesByPath.set(normPath, edges);
+
+      const factoryBindings = new Map<string, string>();
+      const factoryAssignRe =
+        /\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=\n;]{1,80})?=\s*(?:await\s+)?([A-Za-z_$][\w$]*)\s*\(/g;
+      let fm: RegExpExecArray | null;
+      while ((fm = factoryAssignRe.exec(code)) !== null) {
+        const varLower = fm[1]!.toLowerCase();
+        const callee = fm[2]!;
+        const calleeTarget =
+          edges.named.get(callee.toLowerCase())?.targetPath ?? edges.containers.get(callee) ?? null;
+        if (calleeTarget) {
+          factoryBindings.set(varLower, calleeTarget);
+        }
+      }
+      if (factoryBindings.size > 0) {
+        factoryBindingTargetByPath.set(normPath, factoryBindings);
+      }
+
       const directVerified = new Set<string>();
+      const directUnverified = new Set<string>();
       for (const fn of fns) {
-        if (theaterStubKeys.has(`${normPath}::${fn.nameLower}`)) continue;
+        if (theaterStubKeys.has(`${normPath}::${fn.nameLower}`)) {
+          directUnverified.add(fn.nameLower);
+          continue;
+        }
         if (
           HAS_CONSTRUCT_EVENT_CALL_RE.test(fn.body) ||
           (HAS_CRYPTO_WEBHOOK_VERIFY_RE.test(fn.body) &&
             (HAS_HMAC_SIGNATURE_CONTEXT_RE.test(fn.body) || ANY_VERIFY_HELPER_NAME_RE.test(fn.name)))
         ) {
           directVerified.add(fn.nameLower);
+        } else {
+          directUnverified.add(fn.nameLower);
         }
+      }
+      const ambiguousHere = new Set<string>();
+      for (const nameLower of directVerified) {
+        if (directUnverified.has(nameLower)) {
+          directVerified.delete(nameLower);
+          ambiguousHere.add(nameLower);
+        }
+      }
+      if (ambiguousHere.size > 0) {
+        ambiguousFnsByPath.set(normPath, ambiguousHere);
       }
       if (directVerified.size > 0) {
         verifiedFnsByPath.set(normPath, directVerified);
@@ -515,6 +683,45 @@ export const auditor: ProdWeldRepoAuditor = {
       }
     }
 
+    // Resolves member calls (`BillingService.handleWebhook(body, sig)`, `stripeOneOffProvider.verifyWebhook(body, sig)`)
+    // strictly through local definitions, imported modules, and workspace-package factory bindings (never an unanchored
+    // repo-wide fallback that could let an external/unverified receiver inherit an unrelated verified method).
+    const isVerifiedInFile = (targetPath: string, methodLower: string): boolean => {
+      if (ambiguousFnsByPath.get(targetPath)?.has(methodLower)) return false;
+      return Boolean(verifiedFnsByPath.get(targetPath)?.has(methodLower));
+    };
+    const callsVerifiedMember = (
+      body: string,
+      normPath: string,
+      edges: ReturnType<typeof collectDelegatedImportEdges>
+    ): boolean => {
+      const localFns = bodiesByPath.get(normPath);
+      const memberRe = /\b([A-Za-z_$][\w$]*)\s*(?:\?\.|\.)\s*([A-Za-z_$][\w$]*)\s*\(/g;
+      let mm: RegExpExecArray | null;
+      while ((mm = memberRe.exec(body)) !== null) {
+        const objName = mm[1]!;
+        const objLower = objName.toLowerCase();
+        const methodLower = mm[2]!.toLowerCase();
+        const hasImportedBinding = edges.containers.has(objName) || edges.named.has(objLower);
+        if (hasImportedBinding) {
+          const namedEdge = edges.named.get(objLower);
+          const containerTarget = edges.containers.get(objName) ?? namedEdge?.targetPath ?? null;
+          if (!containerTarget) continue; // External npm import — never assume verified
+          if (isVerifiedInFile(containerTarget, methodLower)) return true;
+          const exportedVar = namedEdge?.importedLower ?? objLower;
+          const factoryTarget = factoryBindingTargetByPath.get(containerTarget)?.get(exportedVar) ?? null;
+          if (factoryTarget && isVerifiedInFile(factoryTarget, methodLower)) return true;
+          continue;
+        }
+        const localFactoryTarget = factoryBindingTargetByPath.get(normPath)?.get(objLower) ?? null;
+        if (localFactoryTarget && isVerifiedInFile(localFactoryTarget, methodLower)) return true;
+        if (localFns?.some((f) => f.nameLower === methodLower) && isVerifiedInFile(normPath, methodLower)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     for (let hop = 0; hop < 3; hop++) {
       let changed = false;
       for (const { normPath } of parsedFiles) {
@@ -522,8 +729,9 @@ export const auditor: ProdWeldRepoAuditor = {
         const edges = importEdgesByPath.get(normPath);
         if (!fns || !edges) continue;
         let verifiedHere = verifiedFnsByPath.get(normPath);
+        const ambiguousHere = ambiguousFnsByPath.get(normPath);
         for (const fn of fns) {
-          if (verifiedHere?.has(fn.nameLower)) continue;
+          if (verifiedHere?.has(fn.nameLower) || ambiguousHere?.has(fn.nameLower)) continue;
           let delegates = false;
           // Same-file verified helper call
           if (verifiedHere) {
@@ -538,13 +746,15 @@ export const auditor: ProdWeldRepoAuditor = {
           if (!delegates) {
             for (const [localLower, edge] of edges.named.entries()) {
               if (!edge.targetPath) continue;
-              const targetVerified = verifiedFnsByPath.get(edge.targetPath);
-              if (!targetVerified?.has(edge.importedLower)) continue;
+              if (!isVerifiedInFile(edge.targetPath, edge.importedLower)) continue;
               if (new RegExp(`\\b${localLower}\\s*\\(`, 'i').test(fn.body)) {
                 delegates = true;
                 break;
               }
             }
+          }
+          if (!delegates && callsVerifiedMember(fn.body, normPath, edges)) {
+            delegates = true;
           }
           if (delegates) {
             if (!verifiedHere) {
@@ -637,6 +847,12 @@ export const auditor: ProdWeldRepoAuditor = {
             break;
           }
         }
+      }
+
+      // Member calls into an imported service object (`BillingService.handleWebhook(body, sig)`) or a
+      // workspace-package factory verifier (`stripeOneOffProvider.verifyWebhook(body, sig)`).
+      if (!delegatesSignatureVerify && looksLikeStripeWebhook) {
+        delegatesSignatureVerify = callsVerifiedMember(code, normPath, importEdges);
       }
 
       if (looksLikeStripeWebhook && !HAS_CONSTRUCT_EVENT_CALL_RE.test(code) && !delegatesSignatureVerify) {

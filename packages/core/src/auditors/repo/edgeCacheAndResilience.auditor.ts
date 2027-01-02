@@ -8,7 +8,7 @@ import type { AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
 import { batchPromiseResilienceChecks } from './checks/batchPromiseResilienceChecks.js';
 import { crlfHashDriftChecks } from './checks/crlfHashDriftChecks.js';
 import { streamAndCallbackOrderChecks } from './checks/streamAndCallbackOrderChecks.js';
-import { findLineNumber, getStrippedCode } from './lexingHelpers.js';
+import { findLineNumber, getStrippedCode, stripJsCommentsPreserveLines } from './lexingHelpers.js';
 import { mergeRepoAuditorOutputs } from './mergedAuditorHelper.js';
 import { getProductionFiles, isEphemeralVerificationScriptPath } from '../../runner/posixPathUtils.js';
 
@@ -329,14 +329,53 @@ function detectApiErrorMissingNoStoreAst(
   const { ts, sourceFile } = parsed;
 
   const noStoreConsts = new Set<string>();
+  const helperCandidates: Array<{ name: string; bodyText: string; hasBranch: boolean }> = [];
+  const collectHelperCandidate = (name: string, bodyNode: any) => {
+    const bodyText = stripJsCommentsPreserveLines(bodyNode.getText(sourceFile));
+    let hasBranch = false;
+    walkAst(ts, bodyNode, (inner) => {
+      if (
+        ts.isIfStatement(inner) ||
+        ts.isSwitchStatement(inner) ||
+        ts.isConditionalExpression(inner) ||
+        (ts.isBinaryExpression(inner) &&
+          (inner.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+            inner.operatorToken.kind === ts.SyntaxKind.BarBarToken) &&
+          /cache-control|no-store/i.test(stripJsCommentsPreserveLines(inner.right.getText(sourceFile))))
+      ) {
+        hasBranch = true;
+        return 'stop';
+      }
+    });
+    if (/cache-control['"`]?\s*[:=,]\s*['"`][^'"`]*no-store/i.test(bodyText) && !hasBranch) {
+      noStoreConsts.add(name);
+    } else if (!hasBranch) {
+      helperCandidates.push({ name, bodyText, hasBranch });
+    }
+  };
   walkAst(ts, sourceFile, (node) => {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
-      const initText = node.initializer.getText(sourceFile);
-      if (/cache-control['"]?\s*[:=]\s*['"`][^'"`]*no-store/i.test(initText)) {
-        noStoreConsts.add(node.name.text);
+      const init = unwrapTsExpr(ts, node.initializer);
+      if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && init.body) {
+        collectHelperCandidate(node.name.text, init.body);
+      } else {
+        const initText = stripJsCommentsPreserveLines(node.initializer.getText(sourceFile));
+        if (/cache-control['"`]?\s*[:=]\s*['"`][^'"`]*no-store/i.test(initText)) {
+          noStoreConsts.add(node.name.text);
+        }
       }
+    } else if (ts.isFunctionDeclaration(node) && node.name && node.body) {
+      collectHelperCandidate(node.name.text, node.body);
     }
   });
+  // One-hop resolution for local wrapper helpers (e.g., jsonResponse() calling baseHeaders())
+  if (noStoreConsts.size > 0 && helperCandidates.length > 0) {
+    for (const cand of helperCandidates) {
+      if (hasNoStoreInTextOrConsts(cand.bodyText, noStoreConsts)) {
+        noStoreConsts.add(cand.name);
+      }
+    }
+  }
 
   let hit: { line: number; evidence: string } | null = null;
   const lineOf = (n: any): number =>
@@ -523,9 +562,36 @@ function isFetchCallNode(ts: any, node: any): boolean {
 function buildResponseGuardRe(varName: string): RegExp {
   const esc = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(
-    `\\b${esc}\\s*(?:\\?\\.|\\.)\\s*(?:ok|status)\\b|\\b${esc}\\s*(?:\\?\\.|\\.)\\s*headers\\s*(?:\\?\\.|\\.)\\s*get\\s*\\(\\s*['"\`]content-type['"\`]\\s*\\)`,
+    `\\b${esc}\\s*(?:\\?\\.|\\.)\\s*(?:ok|status)\\b|\\b${esc}\\s*(?:\\?\\.|\\.)\\s*headers\\s*(?:\\?\\.|\\.)\\s*get\\s*\\(\\s*['"\`]content-type['"\`]\\s*\\)|\\b(?:assertOk|ensureOk|checkResponse|assertResponseOk|verifyResponseOk|throwIfNotOk)\\s*\\(\\s*${esc}\\b`,
     'i'
   );
+}
+
+const LOOPBACK_LITERAL_URL_RE =
+  /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#][^\r\n]*)?$/i;
+
+function isPureLoopbackLiteralFetchArg(rawExpr: string): boolean {
+  const trimmed = rawExpr.trim();
+  if (!/^[\s(]*['"`]https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])/i.test(trimmed)) {
+    return false;
+  }
+  const parsed = parseSourceFile('__loopback_arg.ts', `(${trimmed});`);
+  if (!parsed) return false;
+  const { ts, sourceFile } = parsed;
+  const stmt = sourceFile.statements[0];
+  if (!stmt || !ts.isExpressionStatement(stmt)) return false;
+  let expr = stmt.expression;
+  while (
+    ts.isParenthesizedExpression(expr) ||
+    ts.isAsExpression(expr) ||
+    (typeof ts.isSatisfiesExpression === 'function' && ts.isSatisfiesExpression(expr))
+  ) {
+    expr = expr.expression;
+  }
+  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
+    return LOOPBACK_LITERAL_URL_RE.test(expr.text);
+  }
+  return false;
 }
 
 const EMPTY_CTYPE_FAIL_OPEN_AND_RE =
@@ -989,8 +1055,10 @@ export const auditor: ProdWeldRepoAuditor = {
           if (call.callee !== 'fetch' && call.callee !== 'globalThis.fetch') continue;
 
           const firstArg = call.argsText[0]?.trim() ?? '';
-          // Skip relative browser paths like '/api/...' and local bundled import.meta.url assets
+          // Skip relative browser paths like '/api/...', local bundled import.meta.url assets,
+          // and strictly literal loopback local-dev URLs (localhost / 127.0.0.1 / [::1]).
           if (/^['"`]\//.test(firstArg)) continue;
+          if (isPureLoopbackLiteralFetchArg(firstArg)) continue;
           if (isLocalImportMetaAssetUrl(firstArg, stripped)) continue;
 
           checksEvaluated++;
@@ -1082,8 +1150,10 @@ export const auditor: ProdWeldRepoAuditor = {
         }
       }
 
-      // 5. React.lazy() without bounded transient retry (require React/UI context for bare lazy())
-      const lazyHit = REACT_LAZY_RE.exec(stripped);
+      // 5. React.lazy() without bounded transient retry (require React/UI context for bare lazy();
+      //    skip offline Electron/Tauri desktop apps loading local disk/asar chunks)
+      const lazyHit =
+        ctx.capabilities?.isLocalDesktopApp === true ? null : REACT_LAZY_RE.exec(stripped);
       if (lazyHit && !LAZY_RETRY_GUARD_RE.test(stripped)) {
         const isExplicitReactLazy = lazyHit[0].startsWith('React.');
         const hasUiContext =

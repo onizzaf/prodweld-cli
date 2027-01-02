@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,6 +14,14 @@ import {
 import { buildAndWriteDiscoveryFeed } from '../exchange/discoveryFeed.js';
 import { loadFalsePositiveInbox, updateFalsePositiveStatus } from '../exchange/fpQueue.js';
 import { loadGapInbox, updateGapStatus } from '../exchange/gapQueue.js';
+import {
+  executeReadyApprovalBatch,
+  getLiveReadyApprovalBatch,
+  type ExecuteReadyApprovalBatchResult,
+  type ReadyApprovalBatch,
+  type ReadyApprovalDecisionInput
+} from '../exchange/readyApprovalBatch.js';
+import { sha256Utf8Hex } from './approvalsActions.js';
 import { DashboardHttpError } from './contract.js';
 import { validateOperatorPath, validateTargetUrl, type DnsLookupFn } from './validation.js';
 
@@ -86,6 +95,16 @@ export interface ApprovalsQueueResponse {
   pendingCount: number;
   warnings: string[];
   history: ApprovalHistoryRecord[];
+  readyBatch?: ReadyApprovalBatch;
+}
+
+export interface ApprovalBatchExecuteRequest {
+  decisions: readonly ReadyApprovalDecisionInput[];
+  batchDigest?: string;
+}
+
+export interface ApprovalBatchExecuteResponse extends ExecuteReadyApprovalBatchResult {
+  historyEntry: ApprovalHistoryRecord;
 }
 
 export interface ApprovalExecuteRequest {
@@ -761,12 +780,110 @@ export class ApprovalsService {
       return true;
     }).length;
 
+    let readyBatch: ReadyApprovalBatch | undefined;
+    if (this.exchangeDir) {
+      try {
+        readyBatch = await getLiveReadyApprovalBatch(this.exchangeDir);
+      } catch {
+        // Non-fatal if exchange dir is unreadable
+      }
+    }
+
     return {
       items,
       repoSnapshots,
       pendingCount,
       warnings,
-      history: this.readHistory(30)
+      history: this.readHistory(30),
+      ...(readyBatch ? { readyBatch } : {})
+    };
+  }
+
+  async executeReadyBatch(
+    req: ApprovalBatchExecuteRequest
+  ): Promise<ApprovalBatchExecuteResponse> {
+    if (!this.exchangeDir) {
+      throw new DashboardHttpError(400, 'No audit-exchange directory configured.');
+    }
+    if (!Array.isArray(req.decisions) || req.decisions.length === 0) {
+      throw new DashboardHttpError(
+        400,
+        'Select at least one Approve or Dismiss decision before executing the batch.'
+      );
+    }
+
+    const sanitized: ReadyApprovalDecisionInput[] = [];
+    for (const entry of req.decisions) {
+      if (!entry || typeof entry !== 'object') {
+        throw new DashboardHttpError(400, 'Each batch decision must be an object with gapId and decision.');
+      }
+      const gapId = typeof entry.gapId === 'string' ? entry.gapId.trim() : '';
+      if (!gapId) {
+        throw new DashboardHttpError(400, 'Each batch decision requires a non-empty gapId.');
+      }
+      if (entry.decision !== 'approve' && entry.decision !== 'dismiss') {
+        throw new DashboardHttpError(
+          400,
+          `Invalid batch decision "${String(entry.decision)}" for gap "${gapId}". Expected "approve" or "dismiss".`
+        );
+      }
+      sanitized.push({ gapId, decision: entry.decision });
+    }
+
+    const expectedDigest = typeof req.batchDigest === 'string' ? req.batchDigest.trim() : '';
+    if (expectedDigest) {
+      const liveBatch = await getLiveReadyApprovalBatch(this.exchangeDir);
+      const a = Buffer.from(liveBatch.batchDigest, 'utf8');
+      const b = Buffer.from(expectedDigest, 'utf8');
+      if (a.length !== b.length || !timingSafeEqual(a, b)) {
+        throw new DashboardHttpError(
+          409,
+          'Ready-to-Approve batch changed since last load. Review the refreshed batch and click Final Approve again.'
+        );
+      }
+    }
+
+    const result = await executeReadyApprovalBatch({
+      exchangeDir: this.exchangeDir,
+      decisions: sanitized
+    });
+
+    const digest = sha256Utf8Hex(
+      JSON.stringify({
+        approvedIds: result.approvedIds,
+        dismissedIds: result.dismissedIds,
+        skippedIds: result.skippedIds
+      })
+    );
+    const historyEntry: ApprovalHistoryRecord = {
+      timestamp: new Date().toISOString(),
+      itemId: 'batch:ready-approvals',
+      itemKind: 'gap',
+      repoName: 'ProdWeld Exchange',
+      actionKind: 'promote-gap',
+      displayLabel: `Batch Approvals (${result.approvedIds.length} approved, ${result.dismissedIds.length} dismissed)`,
+      riskTier: 'LOCAL ONLY',
+      expectedHeadSha: req.batchDigest || `batch-${digest.slice(0, 12)}`,
+      planDigest: digest,
+      status: 'SUCCESS',
+      steps: [
+        {
+          step: 'Apply Ready-to-Approve batch decisions',
+          status: 'ok',
+          output: result.summary
+        },
+        {
+          step: 'Refresh BATCH_PROMOTION_PLAN.md (code edits human-gated)',
+          status: 'ok',
+          output: `${result.eligibleForPromotionCount} eligible gap(s) queued`
+        }
+      ]
+    };
+    this.appendHistory(historyEntry);
+
+    return {
+      ...result,
+      historyEntry
     };
   }
 

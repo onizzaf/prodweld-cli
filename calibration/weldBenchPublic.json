@@ -1,10 +1,10 @@
 {
   "schemaVersion": "weldbench-public/v1",
-  "generatedAt": "2026-12-31T01:38:15.194Z",
+  "generatedAt": "2027-01-02T01:57:09.149Z",
   "manifestVersion": "weldbench-external-v2",
   "corpusManifestVersion": "weldbench-corpus/v2",
   "manifestSha256": "d878fc05fb5040586e466069d7527e0f474a26205e9b52cbb55fc3d4fd96f7ce",
-  "externalBenchSha256": "17fdd951c3653a9b4df69ba16f08d03289ce8bc77e6b98972db178371e798e42",
+  "externalBenchSha256": "4f5035300e02b585cd6a46b803f71937bff83e68332e8389906100534836f14e",
   "skippedRepos": 0,
   "allowlistedSpdx": [
     "Apache-2.0",
@@ -17,21 +17,21 @@
     "auditorCount": 38,
     "repoAuditorCount": 25,
     "urlAuditorCount": 13,
-    "bugClassCount": 290,
+    "bugClassCount": 314,
     "codemodCount": 36,
     "mcpToolCount": 18,
-    "totalPairs": 292,
-    "devTunePairs": 191,
+    "totalPairs": 331,
+    "devTunePairs": 230,
     "heldOutBlindPairs": 101,
     "corpusV2Total": 120,
     "corpusV2DevTune": 80,
     "corpusV2BlindHoldout": 40
   },
   "overall": {
-    "tp": 292,
+    "tp": 331,
     "fn": 0,
     "fp": 0,
-    "tn": 292,
+    "tn": 331,
     "tpr": 1,
     "fpr": 0,
     "precision": 1,
@@ -40,35 +40,35 @@
     "youdenJ": 1,
     "tprCi95": {
       "point": 1,
-      "low": 0.987015,
+      "low": 0.988528,
       "high": 1,
-      "successes": 292,
-      "trials": 292
+      "successes": 331,
+      "trials": 331
     },
     "fprCi95": {
       "point": 0,
       "low": 0,
-      "high": 0.012985,
+      "high": 0.011472,
       "successes": 0,
-      "trials": 292
+      "trials": 331
     },
     "precisionCi95": {
       "point": 1,
-      "low": 0.987015,
+      "low": 0.988528,
       "high": 1,
-      "successes": 292,
-      "trials": 292
+      "successes": 331,
+      "trials": 331
     },
-    "latencyP95Ms": 2643
+    "latencyP95Ms": 2594
   },
   "splits": {
     "devTune": {
-      "tp": 191,
+      "tp": 230,
       "fn": 0,
       "fp": 0,
-      "tn": 191,
-      "totalPositive": 191,
-      "totalNegative": 191,
+      "tn": 230,
+      "totalPositive": 230,
+      "totalNegative": 230,
       "tpr": 1,
       "fpr": 0,
       "precision": 1,
@@ -77,24 +77,24 @@
       "youdenJ": 1,
       "tprCi95": {
         "point": 1,
-        "low": 0.980284,
+        "low": 0.983572,
         "high": 1,
-        "successes": 191,
-        "trials": 191
+        "successes": 230,
+        "trials": 230
       },
       "fprCi95": {
         "point": 0,
         "low": 0,
-        "high": 0.019716,
+        "high": 0.016428,
         "successes": 0,
-        "trials": 191
+        "trials": 230
       },
       "precisionCi95": {
         "point": 1,
-        "low": 0.980284,
+        "low": 0.983572,
         "high": 1,
-        "successes": 191,
-        "trials": 191
+        "successes": 230,
+        "trials": 230
       }
     },
     "heldOutBlind": {
@@ -163,56 +163,56 @@
     },
     {
       "auditorClass": "api-abuse-cors",
-      "tp": 8,
+      "tp": 10,
       "fn": 0,
       "fp": 0,
-      "tn": 8,
-      "totalPositive": 8,
-      "totalNegative": 8,
+      "tn": 10,
+      "totalPositive": 10,
+      "totalNegative": 10,
       "tpr": 1,
       "fpr": 0,
       "mcc": 1,
       "youdenJ": 1,
       "tprCi95": {
         "point": 1,
-        "low": 0.675592,
+        "low": 0.722467,
         "high": 1,
-        "successes": 8,
-        "trials": 8
+        "successes": 10,
+        "trials": 10
       },
       "fprCi95": {
         "point": 0,
         "low": 0,
-        "high": 0.324408,
+        "high": 0.277533,
         "successes": 0,
-        "trials": 8
+        "trials": 10
       }
     },
     {
       "auditorClass": "api-framework-security",
-      "tp": 16,
+      "tp": 17,
       "fn": 0,
       "fp": 0,
-      "tn": 16,
-      "totalPositive": 16,
-      "totalNegative": 16,
+      "tn": 17,
+      "totalPositive": 17,
+      "totalNegative": 17,
       "tpr": 1,
       "fpr": 0,
       "mcc": 1,
       "youdenJ": 1,
       "tprCi95": {
         "point": 1,
-        "low": 0.806392,
+        "low": 0.815682,
         "high": 1,
-        "successes": 16,
-        "trials": 16
+        "successes": 17,
+        "trials": 17
       },
       "fprCi95": {
         "point": 0,
         "low": 0,
-        "high": 0.193608,
+        "high": 0.184318,
         "successes": 0,
-        "trials": 16
+        "trials": 17
       }
     },
     {
@@ -244,29 +244,29 @@
     },
     {
       "auditorClass": "auth-crypto",
-      "tp": 12,
+      "tp": 14,
       "fn": 0,
       "fp": 0,
-      "tn": 12,
-      "totalPositive": 12,
-      "totalNegative": 12,
+      "tn": 14,
+      "totalPositive": 14,
+      "totalNegative": 14,
       "tpr": 1,
       "fpr": 0,
       "mcc": 1,
       "youdenJ": 1,
       "tprCi95": {
         "point": 1,
-        "low": 0.757506,
+        "low": 0.784689,
         "high": 1,
-        "successes": 12,
-        "trials": 12
+        "successes": 14,
+        "trials": 14
       },
       "fprCi95": {
         "point": 0,
         "low": 0,
-        "high": 0.242494,
+        "high": 0.215311,
         "successes": 0,
-        "trials": 12
+        "trials": 14
       }
     },
     {
@@ -406,29 +406,29 @@
     },
     {
       "auditorClass": "desktop-companion-security",
-      "tp": 6,
+      "tp": 7,
       "fn": 0,
       "fp": 0,
-      "tn": 6,
-      "totalPositive": 6,
-      "totalNegative": 6,
+      "tn": 7,
+      "totalPositive": 7,
+      "totalNegative": 7,
       "tpr": 1,
       "fpr": 0,
       "mcc": 1,
       "youdenJ": 1,
       "tprCi95": {
         "point": 1,
-        "low": 0.609666,
+        "low": 0.64567,
         "high": 1,
-        "successes": 6,
-        "trials": 6
+        "successes": 7,
+        "trials": 7
       },
       "fprCi95": {
         "point": 0,
         "low": 0,
-        "high": 0.390334,
+        "high": 0.35433,
         "successes": 0,
-        "trials": 6
+        "trials": 7
       }
     },
     {
@@ -460,60 +460,33 @@
     },
     {
       "auditorClass": "edge-cache-and-resilience",
-      "tp": 8,
+      "tp": 13,
       "fn": 0,
       "fp": 0,
-      "tn": 8,
-      "totalPositive": 8,
-      "totalNegative": 8,
+      "tn": 13,
+      "totalPositive": 13,
+      "totalNegative": 13,
       "tpr": 1,
       "fpr": 0,
       "mcc": 1,
       "youdenJ": 1,
       "tprCi95": {
         "point": 1,
-        "low": 0.675592,
+        "low": 0.771905,
         "high": 1,
-        "successes": 8,
-        "trials": 8
+        "successes": 13,
+        "trials": 13
       },
       "fprCi95": {
         "point": 0,
         "low": 0,
-        "high": 0.324408,
+        "high": 0.228095,
         "successes": 0,
-        "trials": 8
+        "trials": 13
       }
     },
     {
       "auditorClass": "false-green",
-      "tp": 6,
-      "fn": 0,
-      "fp": 0,
-      "tn": 6,
-      "totalPositive": 6,
-      "totalNegative": 6,
-      "tpr": 1,
-      "fpr": 0,
-      "mcc": 1,
-      "youdenJ": 1,
-      "tprCi95": {
-        "point": 1,
-        "low": 0.609666,
-        "high": 1,
-        "successes": 6,
-        "trials": 6
-      },
-      "fprCi95": {
-        "point": 0,
-        "low": 0,
-        "high": 0.390334,
-        "successes": 0,
-        "trials": 6
-      }
-    },
-    {
-      "auditorClass": "github-actions-security",
       "tp": 7,
       "fn": 0,
       "fp": 0,
@@ -540,84 +513,111 @@
       }
     },
     {
-      "auditorClass": "hygiene",
-      "tp": 9,
+      "auditorClass": "github-actions-security",
+      "tp": 8,
       "fn": 0,
       "fp": 0,
-      "tn": 9,
-      "totalPositive": 9,
-      "totalNegative": 9,
+      "tn": 8,
+      "totalPositive": 8,
+      "totalNegative": 8,
       "tpr": 1,
       "fpr": 0,
       "mcc": 1,
       "youdenJ": 1,
       "tprCi95": {
         "point": 1,
-        "low": 0.700855,
+        "low": 0.675592,
         "high": 1,
-        "successes": 9,
-        "trials": 9
+        "successes": 8,
+        "trials": 8
       },
       "fprCi95": {
         "point": 0,
         "low": 0,
-        "high": 0.299145,
+        "high": 0.324408,
         "successes": 0,
-        "trials": 9
+        "trials": 8
+      }
+    },
+    {
+      "auditorClass": "hygiene",
+      "tp": 10,
+      "fn": 0,
+      "fp": 0,
+      "tn": 10,
+      "totalPositive": 10,
+      "totalNegative": 10,
+      "tpr": 1,
+      "fpr": 0,
+      "mcc": 1,
+      "youdenJ": 1,
+      "tprCi95": {
+        "point": 1,
+        "low": 0.722467,
+        "high": 1,
+        "successes": 10,
+        "trials": 10
+      },
+      "fprCi95": {
+        "point": 0,
+        "low": 0,
+        "high": 0.277533,
+        "successes": 0,
+        "trials": 10
       }
     },
     {
       "auditorClass": "infra-config",
-      "tp": 6,
+      "tp": 7,
       "fn": 0,
       "fp": 0,
-      "tn": 6,
-      "totalPositive": 6,
-      "totalNegative": 6,
+      "tn": 7,
+      "totalPositive": 7,
+      "totalNegative": 7,
       "tpr": 1,
       "fpr": 0,
       "mcc": 1,
       "youdenJ": 1,
       "tprCi95": {
         "point": 1,
-        "low": 0.609666,
+        "low": 0.64567,
         "high": 1,
-        "successes": 6,
-        "trials": 6
+        "successes": 7,
+        "trials": 7
       },
       "fprCi95": {
         "point": 0,
         "low": 0,
-        "high": 0.390334,
+        "high": 0.35433,
         "successes": 0,
-        "trials": 6
+        "trials": 7
       }
     },
     {
       "auditorClass": "injection-and-upload",
-      "tp": 14,
+      "tp": 33,
       "fn": 0,
       "fp": 0,
-      "tn": 14,
-      "totalPositive": 14,
-      "totalNegative": 14,
+      "tn": 33,
+      "totalPositive": 33,
+      "totalNegative": 33,
       "tpr": 1,
       "fpr": 0,
       "mcc": 1,
       "youdenJ": 1,
       "tprCi95": {
         "point": 1,
-        "low": 0.784689,
+        "low": 0.89573,
         "high": 1,
-        "successes": 14,
-        "trials": 14
+        "successes": 33,
+        "trials": 33
       },
       "fprCi95": {
         "point": 0,
         "low": 0,
-        "high": 0.215311,
+        "high": 0.10427,
         "successes": 0,
-        "trials": 14
+        "trials": 33
       }
     },
     {
@@ -973,29 +973,29 @@
     },
     {
       "auditorClass": "secrets",
-      "tp": 6,
+      "tp": 8,
       "fn": 0,
       "fp": 0,
-      "tn": 6,
-      "totalPositive": 6,
-      "totalNegative": 6,
+      "tn": 8,
+      "totalPositive": 8,
+      "totalNegative": 8,
       "tpr": 1,
       "fpr": 0,
       "mcc": 1,
       "youdenJ": 1,
       "tprCi95": {
         "point": 1,
-        "low": 0.609666,
+        "low": 0.675592,
         "high": 1,
-        "successes": 6,
-        "trials": 6
+        "successes": 8,
+        "trials": 8
       },
       "fprCi95": {
         "point": 0,
         "low": 0,
-        "high": 0.390334,
+        "high": 0.324408,
         "successes": 0,
-        "trials": 6
+        "trials": 8
       }
     },
     {
@@ -1081,56 +1081,56 @@
     },
     {
       "auditorClass": "supabase-firebase-rules",
-      "tp": 8,
+      "tp": 9,
       "fn": 0,
       "fp": 0,
-      "tn": 8,
-      "totalPositive": 8,
-      "totalNegative": 8,
+      "tn": 9,
+      "totalPositive": 9,
+      "totalNegative": 9,
       "tpr": 1,
       "fpr": 0,
       "mcc": 1,
       "youdenJ": 1,
       "tprCi95": {
         "point": 1,
-        "low": 0.675592,
+        "low": 0.700855,
         "high": 1,
-        "successes": 8,
-        "trials": 8
+        "successes": 9,
+        "trials": 9
       },
       "fprCi95": {
         "point": 0,
         "low": 0,
-        "high": 0.324408,
+        "high": 0.299145,
         "successes": 0,
-        "trials": 8
+        "trials": 9
       }
     },
     {
       "auditorClass": "vibe-code-structural",
-      "tp": 17,
+      "tp": 19,
       "fn": 0,
       "fp": 0,
-      "tn": 17,
-      "totalPositive": 17,
-      "totalNegative": 17,
+      "tn": 19,
+      "totalPositive": 19,
+      "totalNegative": 19,
       "tpr": 1,
       "fpr": 0,
       "mcc": 1,
       "youdenJ": 1,
       "tprCi95": {
         "point": 1,
-        "low": 0.815682,
+        "low": 0.831821,
         "high": 1,
-        "successes": 17,
-        "trials": 17
+        "successes": 19,
+        "trials": 19
       },
       "fprCi95": {
         "point": 0,
         "low": 0,
-        "high": 0.184318,
+        "high": 0.168179,
         "successes": 0,
-        "trials": 17
+        "trials": 19
       }
     },
     {

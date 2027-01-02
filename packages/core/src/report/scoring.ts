@@ -149,6 +149,7 @@ const SECURITY_AUDITORS = new Set([
   'websocket-security',
   'python-backend',
   'infra-config',
+  'semgrep',
   'semgrep-sast',
   'auth-flows',
   'privacy-consent',
@@ -167,6 +168,26 @@ const LAUNCH_PERF_AUDITORS = new Set([
   'launch-exposure',
   'pwa-service-worker'
 ]);
+
+/**
+ * Auditors whose execution is required before a category may show a numeric score with zero findings.
+ * packagesReliability is the catch-all bucket for findings, but it is only "covered" once the dependency /
+ * supply-chain auditor actually ran; accessibility and launch/perf need live URL or static-build auditors.
+ */
+const CATEGORY_COVERAGE_AUDITORS: Readonly<Record<AuditScoreCategoryKey, ReadonlySet<string>>> = {
+  security: new Set([...SECURITY_AUDITORS, 'security-perf']),
+  packagesReliability: new Set(['dependencies']),
+  accessibilityMobile: ACCESSIBILITY_MOBILE_AUDITORS,
+  launchPerf: new Set(['launch-exposure', 'security-perf'])
+};
+
+const CATEGORY_NOT_RUN_REASONS: Readonly<Record<AuditScoreCategoryKey, string>> = {
+  security: 'no security auditor executed in this run',
+  packagesReliability: 'dependency audit did not run (it runs in check:push and check:release)',
+  accessibilityMobile:
+    'live accessibility/mobile auditors did not run (needs check:release with --url or --dir and the optional browser-audit packages installed)',
+  launchPerf: 'live launch/performance auditors did not run (needs check:release with --url or --dir)'
+};
 
 const SECURITY_PERF_LAUNCH_BUG_CLASSES = new Set([
   'missing-seo-meta',
@@ -210,6 +231,46 @@ export function classifyFindingCategory(finding: AuditFinding): AuditScoreCatego
     return 'security';
   }
   return 'packagesReliability';
+}
+
+export const MAX_PENALTY_INSTANCES_PER_P1_P2_CLASS = 3;
+
+/**
+ * Caps how many findings of any single P1 or P2 `(auditorId, bugClass)` contribute
+ * to the diminishing-returns score math (P0 remains completely uncapped) while
+ * keeping raw `summary.p1Count` / `summary.p2Count` totals honest.
+ */
+function computeCappedPenaltyCounts(
+  entries: ReadonlyArray<{ finding: AuditFinding; effectiveSeverity: FindingSeverity }>,
+  maxPerClass = MAX_PENALTY_INSTANCES_PER_P1_P2_CLASS
+): { p0: number; p1: number; p2: number } {
+  let p0 = 0;
+  let p1 = 0;
+  let p2 = 0;
+  const p1ByClass = new Map<string, number>();
+  const p2ByClass = new Map<string, number>();
+
+  for (const entry of entries) {
+    if (entry.effectiveSeverity === 'P0') {
+      p0 += 1;
+      continue;
+    }
+    const key = `${entry.finding.auditorId}::${entry.finding.bugClass}`;
+    if (entry.effectiveSeverity === 'P1') {
+      const seen = p1ByClass.get(key) ?? 0;
+      if (seen < maxPerClass) {
+        p1ByClass.set(key, seen + 1);
+        p1 += 1;
+      }
+    } else {
+      const seen = p2ByClass.get(key) ?? 0;
+      if (seen < maxPerClass) {
+        p2ByClass.set(key, seen + 1);
+        p2 += 1;
+      }
+    }
+  }
+  return { p0, p1, p2 };
 }
 
 function computeDiminishingScore(
@@ -358,6 +419,7 @@ export function computeScoreSummary(
   opts?: { strictCve?: boolean }
 ): AuditReportSummary {
   const dedupedFindings = deduplicateCorroboratedFindings(findings, compoundChains, opts);
+  const corroboratedDuplicatesMerged = Math.max(0, findings.length - dedupedFindings.length);
   const p0Count = dedupedFindings.filter((e) => e.effectiveSeverity === 'P0').length;
   const p1Count = dedupedFindings.filter((e) => e.effectiveSeverity === 'P1').length;
   const p2Count = dedupedFindings.filter((e) => e.effectiveSeverity === 'P2').length;
@@ -388,11 +450,18 @@ export function computeScoreSummary(
   const hasBlockingChain = blockingChains.length > 0;
 
   // Diminishing-returns per-severity saturation (caps sum to 100: 66 + 24 + 10)
-  // Exact continuity at n=1 (P0=-15 capped<=74, P1=-6, P2=-2) while preventing
-  // multi-finding repos from collapsing identically to 0/100 and rewarding every P0 fixed.
+  // Per-class cap: max 3 counted instances per P1/P2 (auditorId, bugClass) in the score math
+  // so 20 copies of one repetitive warning cannot dominate a repo's score; P0 stays uncapped.
+  // Raw totals (`summary.p1Count` / `summary.p2Count`) remain honest un-capped counts.
+  const cappedCounts = computeCappedPenaltyCounts(dedupedFindings);
   const hasFatalNavigationFailure = findings.some((f) => /(?:^|--)nav-(?:tls|network|http)-error-/.test(f.id));
   const unlockedSecurityCap = computeUnlockedSecurityHeaderCap(findings);
-  let score = computeDiminishingScore(p0Count, p1Count, p2Count, p0Count > 0 || hasBlockingChain);
+  let score = computeDiminishingScore(
+    cappedCounts.p0,
+    cappedCounts.p1,
+    cappedCounts.p2,
+    p0Count > 0 || hasBlockingChain
+  );
   if (unlockedSecurityCap !== undefined) {
     score = Math.min(score, unlockedSecurityCap);
   }
@@ -425,29 +494,56 @@ export function computeScoreSummary(
     accessibilityMobile: { p0: 0, p1: 0, p2: 0 },
     launchPerf: { p0: 0, p1: 0, p2: 0 }
   };
+  const catEntries: Record<
+    AuditScoreCategoryKey,
+    Array<{ finding: AuditFinding; effectiveSeverity: FindingSeverity }>
+  > = {
+    security: [],
+    packagesReliability: [],
+    accessibilityMobile: [],
+    launchPerf: []
+  };
   for (const entry of dedupedFindings) {
     const cat = classifyFindingCategory(entry.finding);
+    catEntries[cat].push(entry);
     if (entry.effectiveSeverity === 'P0') catBuckets[cat].p0++;
     else if (entry.effectiveSeverity === 'P1') catBuckets[cat].p1++;
     else catBuckets[cat].p2++;
   }
   const buildSubscore = (key: AuditScoreCategoryKey, label: string): AuditCategorySubscore => {
     const b = catBuckets[key];
-    let catScore = computeDiminishingScore(b.p0, b.p1, b.p2, b.p0 > 0);
+    const catCapped = computeCappedPenaltyCounts(catEntries[key]);
+    let catScore = computeDiminishingScore(catCapped.p0, catCapped.p1, catCapped.p2, b.p0 > 0);
     if (key === 'security' && unlockedSecurityCap !== undefined) {
       catScore = Math.min(catScore, unlockedSecurityCap);
     }
     if (hasFatalNavigationFailure && auditorsPassed === 0) {
       catScore = 0;
     }
+    // Per-category coverage: a category with zero findings whose owning auditors never executed is
+    // "not run" (rendered N/A), never a free 100/100. Skipped when no auditor results were supplied.
+    // Offline runs of `dependencies` skip known-dependency-cve lookups; avoid printing a clean 100/100.
+    const hasFindings = b.p0 + b.p1 + b.p2 > 0;
+    const owners = CATEGORY_COVERAGE_AUDITORS[key];
+    const executedOwners = results.filter((r) => owners.has(r.auditorId) && (r.status === 'PASS' || r.status === 'FAIL'));
+    const skippedOfflineCve =
+      key === 'packagesReliability' &&
+      !hasFindings &&
+      executedOwners.length > 0 &&
+      executedOwners.some((r) => r.auditorId === 'dependencies' && r.skippedBugClasses?.includes('known-dependency-cve'));
+    const notRun = results.length > 0 && !hasFindings && (executedOwners.length === 0 || skippedOfflineCve);
+    const notRunReason = skippedOfflineCve
+      ? 'offline run skipped known-dependency CVE lookup (pass --online to query OSV / CISA KEV)'
+      : CATEGORY_NOT_RUN_REASONS[key];
     return {
       key,
       label,
-      score: catScore,
-      grade: computeGrade(catScore),
+      score: notRun ? null : catScore,
+      grade: notRun ? null : computeGrade(catScore),
       p0Count: b.p0,
       p1Count: b.p1,
-      p2Count: b.p2
+      p2Count: b.p2,
+      ...(notRun ? { notRun: true, notRunReason } : {})
     };
   };
   const categorySubscores: AuditCategorySubscores = {
@@ -476,6 +572,7 @@ export function computeScoreSummary(
           compoundChainCount: exploitChains.length,
           p0ChainCount,
           ...(corroboratedRootCauseCount > 0 ? { corroboratedRootCauseCount } : {}),
+          ...(corroboratedDuplicatesMerged > 0 ? { corroboratedDuplicatesMerged } : {}),
           ...(liveConfirmedChainCount > 0 ? { liveConfirmedChainCount } : {}),
           chainZeroStatus: hasBlockingChain ? ('BLOCKED' as const) : ('PASS' as const)
         }

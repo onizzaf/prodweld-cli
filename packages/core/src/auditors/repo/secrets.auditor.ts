@@ -6,6 +6,7 @@ import { parseSourceFile, type ParsedSourceFile } from '../../analysis/astHelper
 import type { ArcContextGraphV2, AuditFinding, ProdWeldRepoAuditor } from '../../types.js';
 import { getStrippedCode } from './lexingHelpers.js';
 import { CURATED_SECRET_PATTERNS, type SecretPattern } from './secretPatterns.js';
+import { apiResponseSecretEgressChecks } from './checks/apiResponseSecretEgressCheck.js';
 import { getProductionFiles } from '../../runner/posixPathUtils.js';
 
 const GIT_LOG_TIMEOUT_MS = 15_000;
@@ -1064,7 +1065,28 @@ function isPlaceholderDbCredential(user: string, pass: string, host: string, rel
       return true;
     }
   }
-  if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '0.0.0.0' || hostname === '::1') {
+  const isLoopbackHost =
+    hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '0.0.0.0' || hostname === '::1';
+  // Self-named throwaway credentials (`chat_test:chat_test@127.0.0.1`, `harness_demo:harness_demo@postgres`)
+  // on a loopback host or a docker-compose/local container DB service name are local fixtures, not leaked
+  // secrets. Dotted (routable) hosts and arbitrary internal VPC hostnames in production code never qualify.
+  const normRel = relPath.replace(/\\/g, '/');
+  const isComposeOrLocalConfig =
+    /(?:^|\/)(?:docker-)?compose[^/]*\.ya?ml$|(?:^|\/)\.github\/workflows\/|(?:^|\/)scripts\//i.test(normRel) ||
+    CI_OR_TEST_CONFIG_PATH_RE.test(normRel);
+  const isLocalContainerDbHost =
+    /^(?:postgres(?:ql)?|pg|db|database|mysql|mariadb|mongo(?:db)?|redis|clickhouse)(?:[-_](?:dev|local|test|demo))?$/i.test(
+      hostname
+    );
+  const isSingleLabelServiceHost = /^[a-z][a-z0-9_-]{0,62}$/.test(hostname);
+  if (
+    user &&
+    lowerPass === user.toLowerCase() &&
+    (isLoopbackHost || (isSingleLabelServiceHost && (isComposeOrLocalConfig || isLocalContainerDbHost)))
+  ) {
+    return true;
+  }
+  if (isLoopbackHost) {
     if (LOCALHOST_PLACEHOLDER_PASSWORDS.has(lowerPass)) {
       return true;
     }
@@ -2158,7 +2180,7 @@ export function createSecretsAuditor(deps?: {
     displayName: 'ArcVault — Secrets & Env Leak Scanner',
     description:
       'Detects committed .env files, 100+ provider API/cloud/private keys, high-entropy secret assignments, client-exposed server secrets, and live secrets lingering in git history.',
-    bugClasses: ['secret-exposure', 'committed-env', 'client-bundle-secret-leak', 'git-history-secret', 'log-secret-leakage'],
+    bugClasses: ['secret-exposure', 'committed-env', 'client-bundle-secret-leak', 'git-history-secret', 'log-secret-leakage', ...apiResponseSecretEgressChecks.bugClasses],
     async run(ctx) {
       const findings: AuditFinding[] = [];
       let checksEvaluated = 0;
@@ -2601,6 +2623,10 @@ export function createSecretsAuditor(deps?: {
           // Fail-safe cleanly if git runner rejects unexpectedly
         }
       }
+
+      const egressOut = await apiResponseSecretEgressChecks.run(ctx);
+      findings.push(...egressOut.findings);
+      checksEvaluated += egressOut.checksEvaluated;
 
       const hasFail = findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
       return {

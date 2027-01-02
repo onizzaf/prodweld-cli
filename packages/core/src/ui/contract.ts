@@ -366,6 +366,7 @@ export interface ExchangeOverviewCounts {
   openGaps: number;
   promotedGaps: number;
   openFalsePositivesCount: number;
+  openWeldBenchCandidatesCount?: number;
   weldLabCatchRate: number | null;
   osvKevStatus: string;
   virtualPatchCount: number;
@@ -412,6 +413,7 @@ export interface ExchangeOverviewResponse {
   backlogMarkdown: string;
   loops: AutonomousLoopSummary;
   coverageGaps?: StackCoverageGap[];
+  weldBenchCandidates?: import('../exchange/weldBenchCandidatesQueue.js').WeldBenchCandidateRecord[];
 }
 
 export interface TaxonomyCoverageResponse {
@@ -507,8 +509,14 @@ export interface DashboardServerOptions {
   evoLabRunner?: import('./evoLabZeroQuotaRunner.js').EvoLabZeroQuotaRunner;
   /** Optional Evo Lab base directory override (used by tests). */
   evoLabBaseDir?: string;
+  /** Optional custom Node script executor for Evo Lab orchestration actions (used by tests). */
+  evoLabExecNodeFn?: (scriptPath: string, args: string[], cwd: string) => string;
   /** Optional custom fetch implementation for explicit on-demand ArcBeacon intel refresh (used by tests). */
   beaconFetchFn?: typeof fetch;
+  /** Optional custom SitePolishManager (used by tests for isolated Site Polish runs). */
+  sitePolishManager?: import('./sitePolishService.js').SitePolishManager;
+  /** Optional override path for 5th-Grade-Math-Studio checkout (used by tests). */
+  sitePolishRepoDir?: string;
   onLog?: (message: string) => void;
 }
 
@@ -592,10 +600,21 @@ export interface DiscoveryRunResponse {
 
 export interface BridgeSyncResponse {
   ok: boolean;
-  status: 'COMPLETED' | 'NO_PARTNERS';
+  exitCode?: number;
+  status: 'COMPLETED' | 'COMPLETED_WITH_ERRORS' | 'FAILED' | 'NO_PARTNERS';
   ranAt: string;
   durationMs: number;
   sourcesScanned: string[];
+  ingestedNew?: number;
+  duplicatesSkipped?: number;
+  rejectedInvalid?: number;
+  quarantined?: number;
+  fileErrors?: Array<{
+    file: string;
+    kind: 'gap' | 'fp' | 'weldbench' | 'source' | 'ledger';
+    code: string;
+    message: string;
+  }>;
   gaps: {
     filesScanned: number;
     totalReceived: number;
@@ -614,6 +633,16 @@ export interface BridgeSyncResponse {
     skippedCount: number;
     openCount: number;
     closedCount: number;
+    totalInInbox: number;
+  };
+  weldbench?: {
+    filesScanned: number;
+    totalReceived: number;
+    ingestedNew: number;
+    mergedExisting: number;
+    ignoredAlreadyClosed: number;
+    skippedCount: number;
+    openCount: number;
     totalInInbox: number;
   };
   outputLines: string[];
@@ -743,6 +772,7 @@ export interface EvoLabHubSummary {
   updatedAtUtc: string | null;
   paused: boolean;
   championId: string | null;
+  championName?: string | null;
   bestFitness: number | null;
   activeRunningCount: number;
   cyclesCompleted: number;
@@ -752,6 +782,7 @@ export interface EvoLabHubSummary {
 
 export interface EvoLabBloodlineNode {
   lineageId: string;
+  displayName?: string | null;
   generation: number;
   parentIds: string[];
   status: string;
@@ -763,13 +794,19 @@ export interface EvoLabBloodlineNode {
 }
 
 export interface EvoLabRunSummary {
+  conversationId?: string | null;
   role: string;
   lineageId: string;
+  lineageName?: string | null;
   repoSlug: string | null;
+  targetMode?: 'roster' | 'local' | null;
+  runDirName?: string | null;
+  model?: string | null;
   status: string;
   startedAtUtc: string | null;
   completedAtUtc: string | null;
   resultChildId: string | null;
+  resultChildName?: string | null;
   fitness: number | null;
   failureReason: string | null;
 }
@@ -807,13 +844,19 @@ export interface EvoLabLiveSnapshot {
   hubSlug: string;
   updatedAtUtc: string | null;
   paused: boolean;
+  autoFrozen?: boolean;
+  autoFreezeReason?: string | null;
+  consecutiveFailedGenerations?: number;
+  autoRotateSeason?: boolean;
   maxConcurrent: number;
   maxCycles: number;
   cyclesCompleted: number;
   championId: string | null;
+  championName?: string | null;
   scopedChampions: Record<string, string>;
   bloodlineSummary: EvoLabBloodlineNode[];
   activeRunsCount: number;
+  activeRuns?: EvoLabRunSummary[];
   recentRuns: EvoLabRunSummary[];
   latestBout: EvoLabLatestBout | null;
   factoryDeliverables: EvoLabFactoryDeliverables;
@@ -830,6 +873,7 @@ export interface EvoLabRunnerConfig {
 export interface EvoLabRosterTarget {
   repoSlug: string;
   slug: string;
+  pinnedSha?: string | null;
   repoUrl: string;
   installCmd: string | null;
   buildCmd: string | null;
@@ -871,6 +915,7 @@ export interface EvoLabHistoryEntry {
   stagedGapCount: number;
   stagedFpCount: number;
   weldbenchCount: number;
+  baselineRelPath?: string | null;
   bundleRelPath: string | null;
   winnerPatchRelPath: string | null;
   autoIngested: boolean;
@@ -916,6 +961,335 @@ export interface EvoLabStartRunResponse {
   job: EvoLabRunJobState;
 }
 
+export type EvoLabArenaTargetMode = 'roster' | 'local';
+export type EvoLabArenaModelTier = 'local-ollama' | 'pro' | 'flash';
+
+export interface EvoLabArenaLauncherReadiness {
+  ready: boolean;
+  cloudBridgeReady?: boolean;
+  localOllamaReady?: boolean;
+  statusLabel: string;
+  detail: string;
+}
+
+export interface EvoLabLaunchArenaHuntRequest {
+  hubSlug: string;
+  lineageId?: string;
+  targetMode: EvoLabArenaTargetMode;
+  targetSlug?: string;
+  localRepoPath?: string;
+  model?: EvoLabArenaModelTier;
+  dryRun?: boolean;
+}
+
+export interface EvoLabLaunchedArenaHunt {
+  hubSlug: string;
+  lineageId: string;
+  lineageName?: string | null;
+  targetMode: EvoLabArenaTargetMode;
+  targetRepoSlug: string;
+  targetSlug: string;
+  conversationId: string | null;
+  conversationRef: string | null;
+  runDirName: string | null;
+  model: EvoLabArenaModelTier;
+  status: string;
+  startedAtUtc: string | null;
+  dryRun: boolean;
+}
+
+export interface EvoLabLaunchArenaHuntResponse {
+  ok: true;
+  message: string;
+  hunt: EvoLabLaunchedArenaHunt;
+  overview: EvoLabOverviewResponse;
+}
+
+export interface EvoLabPoolCandidate {
+  repoSlug: string;
+  slug: string;
+  category: string;
+  spdxLicense: string;
+  pinnedSha: string | null;
+  source: string;
+}
+
+export interface EvoLabRosterPoolSummary {
+  poolSize: number;
+  blindReposLocked: number;
+  quarantinedCount: number;
+  activeCount: number;
+  availableFreshCount: number;
+  suggestedTargets: EvoLabPoolCandidate[];
+}
+
+export interface EvoLabAddTargetRequest {
+  hubSlug?: string;
+  repoSlug: string;
+}
+
+export interface EvoLabAddTargetResponse {
+  ok: true;
+  added: boolean;
+  repoSlug: string;
+  targetSlug: string;
+  message: string;
+  overview: EvoLabOverviewResponse;
+}
+
+export interface EvoLabRotateSeasonRequest {
+  hubSlug: string;
+  replaceCount?: number;
+  maxCachedClones?: number;
+  dryRun?: boolean;
+}
+
+export interface EvoLabRotateSeasonResponse {
+  ok: true;
+  dryRun: boolean;
+  hubSlug: string;
+  poolSize: number;
+  blindReposLocked: number;
+  rotatedOut: string[];
+  admitted: Array<{ repoSlug: string; category: string; split: string }>;
+  newlyQuarantined: Array<{ repoSlug: string; reason: string }>;
+  activeTargets: Array<{ repoSlug: string; category: string; split: string }>;
+  prunedClones: string[];
+  message: string;
+  overview: EvoLabOverviewResponse;
+}
+
+export interface EvoLabSetAutoRotateRequest {
+  hubSlug: string;
+  enabled: boolean;
+}
+
+export interface EvoLabSetAutoRotateResponse {
+  ok: true;
+  hubSlug: string;
+  autoRotateSeason: boolean;
+  message: string;
+  overview: EvoLabOverviewResponse;
+}
+
+export type EvoLabTournamentWatchStatus = 'IDLE' | 'RUNNING' | 'STOPPED' | 'COMPLETED' | 'FAILED';
+
+export interface EvoLabTournamentWatchState {
+  status: EvoLabTournamentWatchStatus;
+  hubSlug: string | null;
+  model: EvoLabArenaModelTier | null;
+  maxConcurrent: number;
+  intervalSec: number;
+  maxTicks: number;
+  ticksCompleted: number;
+  lastAction: string | null;
+  lastSummary: string | null;
+  startedAtUtc: string | null;
+  updatedAtUtc: string | null;
+  finishedAtUtc: string | null;
+  stopReason: string | null;
+  error: string | null;
+  lastAutoIngestAtUtc?: string | null;
+  totalAutoIngestedGaps?: number;
+  totalAutoIngestedFps?: number;
+  totalAutoIngestedWeldbench?: number;
+  logs: string[];
+}
+
+export interface EvoLabStartWatchRequest {
+  hubSlug: string;
+  model?: EvoLabArenaModelTier;
+  maxConcurrent?: number;
+  intervalSec?: number;
+  maxTicks?: number;
+}
+
+export interface EvoLabWatchActionResponse {
+  ok: true;
+  message: string;
+  watch: EvoLabTournamentWatchState;
+  overview?: EvoLabOverviewResponse;
+}
+
+export interface EvoLabInitHubRequest {
+  hubSlug: string;
+  benchmarkMode?: 'paired-dev-holdout' | 'rotating';
+  maxConcurrent?: number;
+  maxCycles?: number;
+  model?: EvoLabArenaModelTier;
+}
+
+export interface EvoLabPromoteChampionRequest {
+  fromHub: string;
+  toHub?: string;
+  lineageId?: string;
+  dryRun?: boolean;
+}
+
+export type EvoLabBridgeActionKind =
+  | 'evo_tick'
+  | 'evo_pause_resume'
+  | 'evo_new_cycle'
+  | 'evo_watch_start'
+  | 'evo_rotate_season'
+  | 'evo_mine_fresh_wild';
+
+export interface EvoLabMineFreshWildStepResult {
+  step: string;
+  ok: boolean;
+  detail?: string;
+}
+
+export type EvoLabMineFreshWildStatus = 'idle' | 'running' | 'completed' | 'failed';
+
+export interface EvoLabMineFreshWildJobState {
+  jobId: string | null;
+  hubSlug: string;
+  status: EvoLabMineFreshWildStatus;
+  offset: number;
+  nextOffset: number;
+  totalRuns: number;
+  currentStep: string | null;
+  stepsCompleted: number;
+  stepsTotal: number;
+  steps: EvoLabMineFreshWildStepResult[];
+  startedAtUtc: string | null;
+  updatedAtUtc: string | null;
+  finishedAtUtc: string | null;
+  message: string;
+  error: string | null;
+}
+
+export interface EvoLabMineFreshWildResponse {
+  ok: boolean;
+  started: boolean;
+  alreadyRunning?: boolean;
+  status: EvoLabMineFreshWildStatus;
+  hubSlug: string;
+  offset: number;
+  nextOffset: number;
+  message: string;
+  stepsCompleted: number;
+  stepsTotal: number;
+  steps: EvoLabMineFreshWildStepResult[];
+  job: EvoLabMineFreshWildJobState;
+  overview?: EvoLabOverviewResponse;
+}
+
+export interface EvoLabMineFreshWildStatusResponse {
+  ok: boolean;
+  job: EvoLabMineFreshWildJobState;
+}
+
+export interface EvoLabPendingBridgeCommand {
+  commandId: string;
+  actionKind: EvoLabBridgeActionKind;
+  hubSlug: string;
+  displayLabel: string;
+  createdAt?: string;
+}
+
+export interface EvoLabCloudBridgeMeta {
+  online: boolean;
+  statusLabel: string;
+  lastSeenAt: string | null;
+  syncedAtUtc: string | null;
+  readOnlyCached: boolean;
+  localGpuReady: boolean;
+  localGpuStatusLabel: string;
+  pendingCommands: EvoLabPendingBridgeCommand[];
+}
+
+export interface EvoLabCommandPlan {
+  hubSlug: string;
+  actionKind: EvoLabBridgeActionKind;
+  displayLabel: string;
+  riskTier: 'LOCAL ONLY';
+  willRunSteps: string[];
+  willNotDo: string[];
+  confirmButtonLabel: string;
+  planDigest: string;
+  paused?: boolean;
+  model?: EvoLabArenaModelTier;
+  maxConcurrent?: number;
+  intervalSec?: number;
+  maxTicks?: number;
+  replaceCount?: number;
+}
+
+export interface EvoLabCloudCommandRequest {
+  mode: 'preview' | 'execute';
+  hubSlug: string;
+  actionKind: EvoLabBridgeActionKind;
+  planDigest?: string;
+  paused?: boolean;
+  model?: EvoLabArenaModelTier;
+  maxConcurrent?: number;
+  intervalSec?: number;
+  maxTicks?: number;
+  replaceCount?: number;
+}
+
+export interface EvoLabCloudCommandResponse {
+  ok: boolean;
+  queuedOnBridge?: boolean;
+  commandId?: string;
+  plan: EvoLabCommandPlan;
+  message?: string;
+}
+
+export interface EvoLabFlywheelSummary {
+  hubSlug: string;
+  localLab: {
+    model: string;
+    totalBouts: number;
+    championId: string;
+    championName: string;
+    lineagesCount: number;
+    tombstonesCount: number;
+    cyclesCompleted: number;
+    maxCycles: number;
+    allHubsWinnerPatches: number;
+    allHubsStagedBundles: number;
+  };
+  foodStaged: {
+    filesChecked: number;
+    verifiedBugs: number;
+    p0: number;
+    p1: number;
+    p2: number;
+    winnerPatches: number;
+    disprovedClaims: number;
+    stagedGapFiles: number;
+    stagedFpFiles: number;
+    stagedWeldbenchFiles: number;
+  };
+  firewall: {
+    integrityOk: boolean;
+    opsecLeaks: number;
+    rejectedInvalid: number;
+    quarantinedLocalCount: number;
+    receiverQuarantined: number;
+    bridgeQuarantineCount: number;
+    warningsCount: number;
+    duplicatesSkipped: number;
+    tier1Approve: number;
+    tier2Review: number;
+    tier3Dismiss: number;
+  };
+  prodweldCore: {
+    bugClassCount: number;
+    processedFilesCount: number;
+    digestEvaluated: number;
+    digestNew: number;
+    digestUpgrades: number;
+    digestCovered: number;
+    digestNoise: number;
+    queuedTotal: number;
+    lastIngestAtUtc: string | null;
+  };
+}
+
 export interface EvoLabOverviewResponse {
   available: boolean;
   message?: string;
@@ -926,9 +1300,15 @@ export interface EvoLabOverviewResponse {
   activeHub: EvoLabLiveSnapshot | null;
   runnerConfig: EvoLabRunnerConfig;
   roster?: EvoLabRosterTarget[];
+  rosterPool?: EvoLabRosterPoolSummary | null;
   runJob?: EvoLabRunJobState;
+  watchState?: EvoLabTournamentWatchState;
+  goldMineJob?: EvoLabMineFreshWildJobState | null;
+  flywheel?: EvoLabFlywheelSummary | null;
   engineReadiness?: EvoLabEngineReadiness;
+  arenaLauncher?: EvoLabArenaLauncherReadiness;
   history?: EvoLabHistoryEntry[];
+  cloudBridge?: EvoLabCloudBridgeMeta;
 }
 
 export interface EvoLabDeliverablePreviewResponse {
@@ -940,11 +1320,45 @@ export interface EvoLabDeliverablePreviewResponse {
   content: string;
 }
 
+export interface EvoLabTickTournamentRequest {
+  hubSlug: string;
+  model?: EvoLabArenaModelTier;
+  maxConcurrent?: number;
+  dryRun?: boolean;
+}
+
+export interface EvoLabTickTournamentResponse {
+  ok: true;
+  action: 'tick-tournament';
+  hubSlug: string;
+  planAction: string;
+  summary: string;
+  executedCount: number;
+  reconciledCount: number;
+  dryRun: boolean;
+  autoIngested?: { gapsNew: number; fpsNew: number; filesScanned: number } | null;
+  message: string;
+  overview: EvoLabOverviewResponse;
+}
+
 export interface EvoLabActionResponse {
   ok: boolean;
-  action: 'sync-feed' | 'pause' | 'resume';
+  action:
+    | 'sync-feed'
+    | 'pause'
+    | 'resume'
+    | 'reconcile-hunts'
+    | 'tick-tournament'
+    | 'new-cycle'
+    | 'retry-failed'
+    | 'clear-failed'
+    | 'promote-champion'
+    | 'init-hub';
   hubSlug: string | null;
   paused?: boolean;
+  affected?: number;
+  promotedId?: string | null;
+  autoIngested?: { gapsNew: number; fpsNew: number; filesScanned: number } | null;
   message: string;
   overview: EvoLabOverviewResponse;
 }
@@ -952,10 +1366,20 @@ export interface EvoLabActionResponse {
 export interface EvoLabBridgeIngestResponse {
   ok: boolean;
   hubSlug: string;
-  status: 'COMPLETED' | 'NO_PACKETS';
+  status: 'COMPLETED' | 'COMPLETED_WITH_ERRORS' | 'FAILED' | 'NO_PACKETS';
   ranAt: string;
   durationMs: number;
   filesScanned: number;
+  ingestedNew?: number;
+  duplicatesSkipped?: number;
+  rejectedInvalid?: number;
+  quarantined?: number;
+  fileErrors?: Array<{
+    file: string;
+    kind: 'gap' | 'fp' | 'weldbench' | 'source' | 'ledger';
+    code: string;
+    message: string;
+  }>;
   gaps: {
     filesScanned: number;
     totalReceived: number;
@@ -976,9 +1400,31 @@ export interface EvoLabBridgeIngestResponse {
     closedCount: number;
     totalInInbox: number;
   };
+  weldbench?: {
+    filesScanned: number;
+    totalReceived: number;
+    ingestedNew: number;
+    mergedExisting: number;
+    ignoredAlreadyClosed: number;
+    skippedCount: number;
+    openCount: number;
+    totalInInbox: number;
+  };
   message: string;
   warnings: string[];
 }
+
+export type {
+  ExecuteReadyApprovalBatchResult,
+  ReadyApprovalBatch,
+  ReadyApprovalBatchCounts,
+  ReadyApprovalBatchItem,
+  ReadyApprovalDecision,
+  ReadyApprovalDecisionInput,
+  ReadyApprovalIngestSummary,
+  ReadyApprovalSource,
+  ReadyApprovalTier
+} from '../exchange/readyApprovalBatch.js';
 
 export class DashboardHttpError extends Error {
   readonly statusCode: number;

@@ -24,6 +24,8 @@ export interface ScopeCoverageReport {
   badgeScopeLabel:
     | 'Full-Stack Verified'
     | 'Full-Stack Verified (In-Lane)'
+    | 'Source-Only Verified'
+    | 'Source-Only Verified (In-Lane)'
     | 'Edge Verified'
     | 'Partial Stack · Universal Only';
   badgeEligibleByScope: boolean;
@@ -41,6 +43,12 @@ export interface ClassifyScopeCoverageInput {
   hasUrl?: boolean;
   hasStaticDir?: boolean;
   isCloudEdge?: boolean;
+  /**
+   * Whether live URL / static-build auditors actually executed (not merely whether a target was configured).
+   * Defaults to `hasUrl || hasStaticDir || isCloudEdge` when omitted. A repository scan without an audited
+   * live surface is never labeled "Full-Stack".
+   */
+  liveSurfaceAudited?: boolean;
   /** Full unfiltered repo file relative paths (never --base-ref PR slices). */
   repoFilePaths?: readonly string[];
 }
@@ -48,12 +56,12 @@ export interface ClassifyScopeCoverageInput {
 const IGNORED_PATH_RE =
   /(?:^|\/)(?:node_modules|\.git|dist|out|build|coverage|\.next|\.svelte-kit|\.astro|\.nuxt|\.output|\.vercel|\.wrangler|\.turbo|\.cache|fixtures?|__tests__|__mocks__|tests?|e2e|stories|\.storybook|vendor|third_party|__generated__)\/|\.(?:test|spec|stor(?:y|ies)|generated|min|bundle)\.[a-z0-9]+$|\.d\.ts$/i;
 
-const IN_LANE_APP_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|py|svelte|astro|vue|html?)$/i;
-const IN_LANE_EDGE_CONFIG_RE =
+export const IN_LANE_APP_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|py|svelte|astro|vue|html?)$/i;
+export const IN_LANE_EDGE_CONFIG_RE =
   /(?:^|\/)(?:_headers|_redirects|robots\.txt|llms\.txt|wrangler\.(?:toml|jsonc?)|vercel\.json|netlify\.toml)$/i;
-const UNIVERSAL_SCHEMA_IAC_EXT_RE = /\.(?:sql|tf|tfvars|graphql|gql|prisma)$/i;
+export const UNIVERSAL_SCHEMA_IAC_EXT_RE = /\.(?:sql|tf|tfvars|graphql|gql|prisma)$/i;
 
-const OUT_OF_LANE_EXT_MAP: Readonly<Record<string, string>> = {
+export const OUT_OF_LANE_EXT_MAP: Readonly<Record<string, string>> = {
   '.go': 'Go',
   '.rs': 'Rust',
   '.java': 'Java',
@@ -171,6 +179,11 @@ export function classifyScopeCoverage(input: ClassifyScopeCoverageInput): ScopeC
     };
   }
 
+  const liveSurfaceAudited =
+    input.liveSurfaceAudited ?? Boolean(input.hasUrl || input.hasStaticDir || input.isCloudEdge);
+  const sourceOnlyNote =
+    ' Live URL / static-build checks did not run (no audited --url or --dir surface), so runtime headers, browser, accessibility, and live API behavior are not covered.';
+
   if (
     input.hasRepoPath &&
     outOfLaneCount >= 5 &&
@@ -179,7 +192,7 @@ export function classifyScopeCoverage(input: ClassifyScopeCoverageInput): ScopeC
   ) {
     return {
       tier: 'HYBRID_IN_LANE_WITH_NOTE',
-      badgeScopeLabel: 'Full-Stack Verified (In-Lane)',
+      badgeScopeLabel: liveSurfaceAudited ? 'Full-Stack Verified (In-Lane)' : 'Source-Only Verified (In-Lane)',
       badgeEligibleByScope: true,
       inLaneAppFileCount: effectiveInLaneCount,
       universalSchemaIacFileCount: universalSchemaIacCount,
@@ -187,7 +200,7 @@ export function classifyScopeCoverage(input: ClassifyScopeCoverageInput): ScopeC
       outOfLaneRatio,
       outOfLaneLanguages,
       bannerTitle: 'HYBRID STACK COVERAGE (In-Lane Web/AI Audited in Full + Universal Checks on Companion Code)',
-      disclosureNote: `In-lane web/AI stack audited in full (${effectiveInLaneCount} source files); ${outOfLaneCount} out-of-lane ${langSummary} files covered by Universal Checks only (Secrets, Supply Chain, IaC, CI).`
+      disclosureNote: `In-lane web/AI stack audited in full (${effectiveInLaneCount} source files); ${outOfLaneCount} out-of-lane ${langSummary} files covered by Universal Checks only (Secrets, Supply Chain, IaC, CI).${liveSurfaceAudited ? '' : sourceOnlyNote}`
     };
   }
 
@@ -228,13 +241,13 @@ export function classifyScopeCoverage(input: ClassifyScopeCoverageInput): ScopeC
 
   return {
     tier: 'FULL_IN_LANE',
-    badgeScopeLabel: 'Full-Stack Verified',
+    badgeScopeLabel: liveSurfaceAudited ? 'Full-Stack Verified' : 'Source-Only Verified',
     badgeEligibleByScope: true,
     inLaneAppFileCount: effectiveInLaneCount,
     universalSchemaIacFileCount: universalSchemaIacCount,
     outOfLaneAppFileCount: outOfLaneCount,
     outOfLaneRatio,
     outOfLaneLanguages,
-    disclosureNote: 'Repository falls within ProdWeld’s owned modern web, edge, and AI application lane.'
+    disclosureNote: `Repository falls within ProdWeld’s owned modern web, edge, and AI application lane.${liveSurfaceAudited ? '' : sourceOnlyNote}`
   };
 }

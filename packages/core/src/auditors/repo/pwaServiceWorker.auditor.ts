@@ -22,13 +22,15 @@ const BUG_VIEWPORT = 'pwa-missing-mobile-viewport-meta';
 const BUG_MANIFEST_CREDENTIALS = 'pwa-manifest-missing-credentials';
 
 const SKIP_PATH_RE =
-  /(?:^|\/)(?:node_modules|\.git|dist|out|coverage|fixtures|\.next|playwright-report|test-results|__tests__|case-studies)\/|\.(?:test|spec)\.[a-z]+$|\.auditor\.[a-z]+$|\.d\.ts$/i;
+  /(?:^|\/)(?:node_modules|\.git|dist|out|coverage|fixtures|\.next|playwright-report|test-results|__tests__|case-studies|reports)\/|\.(?:test|spec)\.[a-z]+$|\.auditor\.[a-z]+$|\.d\.ts$/i;
 const SW_FILE_RE = /(?:^|\/)(?:sw|service-worker)\.[cm]?[jt]s$/i;
 const WEBMANIFEST_RE = /(?:^|\/)(?:manifest|site)\.webmanifest$/i;
 const MANIFEST_JSON_RE = /(?:^|\/)manifest\.json$/i;
 const INDEX_HTML_RE = /(?:^|\/)index\.html$/i;
 const HTML_FILE_RE = /\.html?$/i;
 const AUTH_SIGNAL_FILE_RE = /\.(?:[cm]?[jt]sx?|jsonc?|toml|py|rb|go|php)$/i;
+const AUTH_SIGNAL_SKIP_DIR_RE = /(?:^|\/)(?:scripts|reports|benchmarks|case-studies)\//i;
+const AUTH_CONFIG_JSON_TOML_RE = /(?:^|\/)(?:package\.json|wrangler\.jsonc?|wrangler\.toml|vercel\.json|netlify\.toml|firebase\.json)$/i;
 
 const REPO_COOKIE_OR_ZT_AUTH_RE =
   /\bCf-Access-Jwt-Assertion\b|\bCF_ACCESS_(?:AUD|TEAM_DOMAIN)\b|cloudflareaccess\.com|\b(?:express-session|cookie-session|iron-session|next-auth|better-auth|@auth\/core)\b|Set-Cookie[^\n]{0,120}(?:HttpOnly|session|auth|token)|credentials\s*:\s*['"](?:include|same-origin)['"]/i;
@@ -953,6 +955,8 @@ export const auditor: ProdWeldRepoAuditor = {
       }
 
       if (!repoUsesCookieOrZeroTrustAuth && AUTH_SIGNAL_FILE_RE.test(normPath)) {
+        if (AUTH_SIGNAL_SKIP_DIR_RE.test(normPath)) continue;
+        if (/\.(?:jsonc?|toml)$/i.test(normPath) && !AUTH_CONFIG_JSON_TOML_RE.test(normPath)) continue;
         const text = file.readText();
         if (text) {
           const codeForAuthCheck = JS_LIKE_EXT_RE.test(normPath)

@@ -218,7 +218,7 @@ export function resolvePosixRelative(baseFile: string, specifier: string): strin
  * Pure zero-Node-dependency helpers safe for CLI, browser, and Cloudflare Workers (P7).
  */
 export const NON_PRODUCTION_TEST_PATH_RE =
-  /(?:^|\/)(?:__tests__|__mocks__|e2e|tests?|\.storybook|stories|seeds?|examples?|demos?|playground|benchmarks?|mocks?|_archive)\/|(?:^|\/)(?!\.env\.)[^/]+\.(?:test|spec|stor(?:y|ies))\.[a-z0-9]+$|(?:^|\/)(?:prisma\/seed\.|supabase\/seed\.sql)/i;
+  /(?:^|\/)(?:__tests__|__mocks__|e2e|tests?|\.storybook|stories|seeds?|examples?|demos?|playground|benchmarks?|mocks?|_archive)\/|(?:^|\/)(?!\.env\.)[^/]+\.(?:test|spec|stor(?:y|ies))\.[a-z0-9]+$|^test[-_][^/]+\.(?:[cm]?[jt]sx?|py)$|(?:^|\/)(?:prisma\/seed\.|supabase\/seed\.sql)/i;
 
 export const GENERATED_OR_VENDOR_PATH_RE =
   /\.(?:generated|min|bundle)\.[a-z0-9]+$|\.d\.ts$|(?:^|\/)(?:__generated__|vendor|third[_-]party)\//i;

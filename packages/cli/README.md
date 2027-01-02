@@ -36,7 +36,7 @@ Verify the published scorecard schema, SPDX allowlist, byte budget, and bundled 
 npx prodweld bench:verify
 ```
 
-The public suite covers `<!-- pw-cap:ext-bench-total -->292<!-- /pw-cap:ext-bench-total -->` synthetic unit regression fixture pairs (`<!-- pw-cap:ext-bench-dev -->191<!-- /pw-cap:ext-bench-dev -->` dev / `<!-- pw-cap:ext-bench-blind -->101<!-- /pw-cap:ext-bench-blind -->` blind — not wild repositories). In the per-auditor matrix, <!-- pw-cap:weldbench-gate-summary -->all `38/38` auditors meet `minSampleGate >= 5`<!-- /pw-cap:weldbench-gate-summary -->. Separately, the `<!-- pw-cap:corpus-v2-total -->120<!-- /pw-cap:corpus-v2-total -->`-repo list is strictly an SPDX-allowlisted OSS catalog queued for labeling (not a scored blind benchmark). Synthetic fixture scores are not a guarantee of zero false positives on arbitrary repositories. Use `npx prodweld suppress` to record reviewed exceptions with expiration dates, or open an issue to report wild false positives.
+The public suite covers `<!-- pw-cap:ext-bench-total -->331<!-- /pw-cap:ext-bench-total -->` synthetic unit regression fixture pairs (`<!-- pw-cap:ext-bench-dev -->230<!-- /pw-cap:ext-bench-dev -->` dev / `<!-- pw-cap:ext-bench-blind -->101<!-- /pw-cap:ext-bench-blind -->` blind — not wild repositories). In the per-auditor matrix, <!-- pw-cap:weldbench-gate-summary -->all `38/38` auditors meet `minSampleGate >= 5`<!-- /pw-cap:weldbench-gate-summary -->. Separately, the `<!-- pw-cap:corpus-v2-total -->120<!-- /pw-cap:corpus-v2-total -->`-repo list is strictly an SPDX-allowlisted OSS catalog queued for labeling (not a scored blind benchmark). Synthetic fixture scores are not a guarantee of zero false positives on arbitrary repositories. Use `npx prodweld suppress` to record reviewed exceptions with expiration dates, or open an issue to report wild false positives.
 
 ## Live URL & Static Build Verification
 
@@ -49,8 +49,18 @@ npx prodweld check:release --url https://your-app.example.com --passive-only --o
 
 Use `--passive-only` for non-intrusive, read-only URL checks (skips active probes, fuzzing, BOLA checks, and synthetic DOM clicks).
 
+## How ProdWeld Rules Compound (Differential Blind-Spot Hunting)
+
+ProdWeld runs locally at **$0 AI runtime cost** with zero source-code upload. Instead of bolting an LLM onto every scan, we grow the rule engine through offline **differential blind-spot hunting**:
+
+1. Run ProdWeld's deterministic baseline first and subtract everything it already catches.
+2. Hunt only the bugs ProdWeld missed on real repositories and founder audits.
+3. Verify each miss with a real fix and compile the pattern into a permanent `$0`-runtime deterministic MIT rule and regression test.
+
+If `npx prodweld check:fast .` misses a real bug or flags a false alarm on your app, report it in an issue—verified misses and false positives feed straight back into the deterministic engine.
+
 ## License, Free Founder Audits & Documentation
 
-- **MIT Open-Source CLI:** <!-- pw-cap:cli-open-core-line -->All 38 CLI auditors (`25` repo + `13` URL, `290` bug classes), `36` deterministic codemods + `6` multi-file patch recipes, and the 18-tool local stdio MCP server (plus slim 3-tool `--profile agent`)<!-- /pw-cap:cli-open-core-line --> are free & MIT-licensed (`npx prodweld`). Full CLI docs and source: [https://github.com/onizzaf/prodweld-cli](https://github.com/onizzaf/prodweld-cli).
+- **MIT Open-Source CLI:** <!-- pw-cap:cli-open-core-line -->All 38 CLI auditors (`25` repo + `13` URL, `314` bug classes), `36` deterministic codemods + `6` multi-file patch recipes, and the 18-tool local stdio MCP server (plus slim 3-tool `--profile agent`)<!-- /pw-cap:cli-open-core-line --> are free & MIT-licensed (`npx prodweld`). Full CLI docs and source: [https://github.com/onizzaf/prodweld-cli](https://github.com/onizzaf/prodweld-cli).
 - **Optional Done-For-You Sprint:** Fixed-price `$499` Hardening Sprint (by request, signed 1-page SOW first) at [https://prodweld.com](https://prodweld.com).
 - **5 Free Founder Audits:** Launching an AI-built public repo? Open a [Free Founder Audit issue](https://github.com/onizzaf/prodweld-cli/issues/new?template=free-founder-audit.yml) for a read-only scrubbed scorecard + top 3 fixes.

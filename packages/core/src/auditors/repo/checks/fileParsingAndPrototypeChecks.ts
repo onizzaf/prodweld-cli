@@ -334,7 +334,7 @@ function parseCharClass(pattern: string, pos: number): { summary: CharSummary; n
       const startCode = startCh.charCodeAt(0);
       const endCode = endCh.charCodeAt(0);
       if (startCode <= endCode) {
-        if (endCode - startCode <= 4 && !negated) {
+        if (endCode - startCode <= 10 && !negated) {
           for (let c = startCode; c <= endCode; c++) {
             const s = String.fromCharCode(c);
             exactChars.add(s);
@@ -545,11 +545,127 @@ function isNegatedVsDelimitedSafePair(a: AltState, b: AltState): boolean {
   return check(a, b) || check(b, a);
 }
 
+function altHasDisjointMandatoryFromOther(alt: AltState, other: AltState): boolean {
+  if (alt.overflowedAtoms || other.overflowedAtoms) return false;
+  let otherAll: CharSummary | null = null;
+  for (const atom of other.atoms) {
+    otherAll = mergeSummaries(otherAll, atom.summary);
+  }
+  if (!otherAll) return false;
+  return alt.atoms.some(
+    (atom) =>
+      !atom.optional &&
+      atom.canBeEmpty !== true &&
+      !summariesOverlap(atom.summary, otherAll!)
+  );
+}
+
+function areAlternativesPairwiseDisjoint(alts: readonly AltState[]): boolean {
+  if (alts.length <= 1) return true;
+  if (alts.length > 32) return false;
+  for (let aIdx = 0; aIdx < alts.length; aIdx++) {
+    for (let bIdx = aIdx + 1; bIdx < alts.length; bIdx++) {
+      const a = alts[aIdx]!;
+      const b = alts[bIdx]!;
+      if (
+        !alternativesOverlap(a, b) ||
+        isNegatedVsDelimitedSafePair(a, b) ||
+        altHasDisjointMandatoryFromOther(a, b) ||
+        altHasDisjointMandatoryFromOther(b, a)
+      ) {
+        continue;
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasSameLengthOverlappingFixedAlts(alts: readonly AltState[]): boolean {
+  if (alts.length < 2 || alts.length > 32) return false;
+  const isFixedSeq = (alt: AltState): boolean =>
+    !alt.overflowedAtoms &&
+    alt.atoms.length > 0 &&
+    alt.atoms.every(
+      (a) =>
+        !a.unbounded &&
+        !a.optional &&
+        a.canBeEmpty !== true &&
+        !a.hasFlexibleQuantifier
+    );
+  for (let aIdx = 0; aIdx < alts.length; aIdx++) {
+    const a = alts[aIdx]!;
+    if (!isFixedSeq(a)) continue;
+    for (let bIdx = aIdx + 1; bIdx < alts.length; bIdx++) {
+      const b = alts[bIdx]!;
+      if (!isFixedSeq(b) || a.atoms.length !== b.atoms.length) continue;
+      let allPosOverlap = true;
+      for (let k = 0; k < a.atoms.length; k++) {
+        if (!summariesOverlap(a.atoms[k]!.summary, b.atoms[k]!.summary)) {
+          allPosOverlap = false;
+          break;
+        }
+      }
+      if (allPosOverlap) return true;
+    }
+  }
+  return false;
+}
+
+function isInternallyLinearNonRepeatedAlt(alt: AltState): boolean {
+  if (alt.overflowedAtoms) return false;
+  if (alt.atoms.some((a) => a.ambiguousInner)) return false;
+  if (alt.unboundedCount <= 1) return true;
+  // For multiple unbounded atoms inside a non-repeated alternative (e.g. SemVer `\d*[a-zA-Z-][0-9a-zA-Z-]*`),
+  // verify that each unbounded atom reaches a mandatory non-empty disjoint barrier before the next unbounded atom.
+  for (let idx = 0; idx < alt.atoms.length; idx++) {
+    const atom = alt.atoms[idx]!;
+    if (!atom.unbounded) continue;
+    let hasLaterUnbounded = false;
+    for (let k = idx + 1; k < alt.atoms.length; k++) {
+      if (alt.atoms[k]!.unbounded) {
+        hasLaterUnbounded = true;
+        break;
+      }
+    }
+    if (!hasLaterUnbounded) continue;
+    let reachedBarrier = false;
+    for (let k = idx + 1; k < alt.atoms.length; k++) {
+      const next = alt.atoms[k]!;
+      if (summariesOverlap(atom.summary, next.summary)) {
+        return false;
+      }
+      const nextIsNonEmpty = !next.optional && next.canBeEmpty !== true;
+      if (nextIsNonEmpty) {
+        reachedBarrier = true;
+        break;
+      }
+    }
+    if (!reachedBarrier) return false;
+  }
+  return true;
+}
+
 function isDisjointDelimitedSafeAlt(alt: AltState): boolean {
-  if (!alt.unboundedAtomSummary || alt.mandatoryAtoms.length === 0) {
+  if (!alt.unboundedAtomSummary) {
     return false;
   }
   if (alt.atoms.some((a) => a.ambiguousInner)) {
+    return false;
+  }
+  // 0) Provably linear alternating non-optional disjoint sequence (e.g. `(?:[\s:,-]+[A-Z]{2,}){2,}`
+  //    or RFC SemVer `(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*`):
+  //    every atom is non-empty and non-ambiguous, and every flexible/unbounded atom hits a mandatory
+  //    disjoint barrier cyclically around the loop.
+  if (
+    !alt.overflowedAtoms &&
+    alt.atoms.length >= 2 &&
+    alt.atoms.every((a) => !a.ambiguousInner && !a.optional && a.canBeEmpty !== true) &&
+    passesCyclicDisjointBarrier(alt.atoms)
+  ) {
+    return true;
+  }
+  if (alt.mandatoryAtoms.length === 0) {
     return false;
   }
   // 1) Safe single-quantifier separator pattern (e.g. (?:\.[A-Z0-9-]+)*, (?:\s+●)*):
@@ -810,6 +926,13 @@ export function hasCatastrophicBacktracking(pattern: string): boolean {
         );
         if (hasAmbiguousInnerUnbounded) return true;
 
+        // 1b) Inner group with ambiguous overlapping alternatives inside a repeated outer loop
+        // (e.g. `(?:\.(?:a|a))*`, `(?:\.(?:a+|a+))*`): every outer iteration multiplies choices by 2x.
+        const hasAmbiguousInnerAtom = closed.alternatives.some((a) =>
+          a.atoms.some((atom) => atom.ambiguousInner)
+        );
+        if (hasAmbiguousInnerAtom) return true;
+
         // 2) Repeated overlapping alternations: (a|aa)+, (\w|\d)+ (ignoring diverging multi-char literals like (?:POST|PUT)+)
         const alts = closed.alternatives;
         if (alts.length >= 2 && alts.length <= 32) {
@@ -864,6 +987,7 @@ export function hasCatastrophicBacktracking(pattern: string): boolean {
         let mergedUnbounded: CharSummary | null = null;
         let maxInnerUnboundedCount = 0;
         let childAltsSafe = true;
+        let childAltsLinearWhenUnrepeated = true;
         let childCanBeEmpty = false;
         let childHasFlexibleQuant = false;
         for (const alt of closed.alternatives) {
@@ -879,6 +1003,9 @@ export function hasCatastrophicBacktracking(pattern: string): boolean {
           if (alt.hasUnbounded && !isDisjointDelimitedSafeAlt(alt)) {
             childAltsSafe = false;
           }
+          if (alt.hasUnbounded && !isInternallyLinearNonRepeatedAlt(alt)) {
+            childAltsLinearWhenUnrepeated = false;
+          }
           if (alt.unboundedCount > maxInnerUnboundedCount) {
             maxInnerUnboundedCount = alt.unboundedCount;
           }
@@ -886,6 +1013,11 @@ export function hasCatastrophicBacktracking(pattern: string): boolean {
         const groupCanBeEmpty = isOptional || childCanBeEmpty;
         const groupHasFlexibleQuantifier = q.hasQuant || childHasFlexibleQuant;
         const collapsedSummary = mergedAll ?? mergedUnbounded ?? mergedFirst;
+        const childAltsPairwiseDisjoint = areAlternativesPairwiseDisjoint(closed.alternatives);
+        const childHasDuplicateFixedAlts =
+          !innerHasUnbounded && hasSameLengthOverlappingFixedAlts(closed.alternatives);
+        const isSafeUnrepeatedLinearGroup =
+          !q.unbounded && childAltsLinearWhenUnrepeated && childAltsPairwiseDisjoint;
         if (collapsedSummary) {
           if (parentAlt.atoms.length < 32) {
             parentAlt.atoms.push({
@@ -895,7 +1027,10 @@ export function hasCatastrophicBacktracking(pattern: string): boolean {
               canBeEmpty: groupCanBeEmpty,
               hasFlexibleQuantifier: groupHasFlexibleQuantifier,
               flexible: groupHasFlexibleQuantifier || closed.alternatives.length > 1,
-              ambiguousInner: q.unbounded || (innerHasUnbounded && !childAltsSafe)
+              ambiguousInner:
+                q.unbounded ||
+                childHasDuplicateFixedAlts ||
+                (innerHasUnbounded && !childAltsSafe && !isSafeUnrepeatedLinearGroup)
             });
           } else {
             parentAlt.overflowedAtoms = true;
@@ -903,7 +1038,8 @@ export function hasCatastrophicBacktracking(pattern: string): boolean {
         }
         if (q.unbounded || innerHasUnbounded) {
           parentAlt.hasUnbounded = true;
-          parentAlt.unboundedCount += q.unbounded ? 1 : maxInnerUnboundedCount;
+          parentAlt.unboundedCount +=
+            q.unbounded || isSafeUnrepeatedLinearGroup ? 1 : maxInnerUnboundedCount;
           const groupAtomSummary = q.unbounded ? mergedFirst : mergedUnbounded;
           if (groupAtomSummary) {
             parentAlt.unboundedAtomSummary = mergeSummaries(
@@ -939,11 +1075,33 @@ export function hasCatastrophicBacktracking(pattern: string): boolean {
   return false;
 }
 
+const COMPILED_JS_EXT_RE = /\.(?:mjs|cjs|js)$/i;
+const ESBUILD_SHIM_RE =
+  /\bvar\s+(?:__commonJS|__getOwnPropNames|__toESM|__defProp|__copyProps)\s*=/;
+const BUNDLE_MODULE_BANNER_RE =
+  /^\/\/\s+(?:src|packages|apps|node_modules)\/[^\r\n]+\.(?:[cm]?[jt]sx?)\r?\n(?![ \t]*\/\/)/gm;
+
+function isCompiledBundledArtifact(normPath: string, raw: string): boolean {
+  if (!COMPILED_JS_EXT_RE.test(normPath)) return false;
+  const head = raw.slice(0, 8192);
+  if (ESBUILD_SHIM_RE.test(head)) return true;
+  BUNDLE_MODULE_BANNER_RE.lastIndex = 0;
+  let bannerCount = 0;
+  while (BUNDLE_MODULE_BANNER_RE.exec(head) !== null) {
+    bannerCount++;
+    if (bannerCount >= 2) return true;
+  }
+  return false;
+}
+
 function detectCatastrophicRegexInFile(
   raw: string,
   normPath: string,
   isPy: boolean
 ): { line: number; pattern: string } | null {
+  if (!isPy && isCompiledBundledArtifact(normPath, raw)) {
+    return null;
+  }
   if (!isPy) {
     const parsed = parseSourceFile(normPath, raw);
     if (parsed) {
@@ -1083,6 +1241,20 @@ function isInsideGuardedStrictIntHelper(code: string, matchIndex: number, intReg
     }
     if (/\/\^[^/\n]*\\d\+[^/\n]*\$\/\.test\s*\(/.test(helperBody) || /\b[A-Z0-9_]*(?:INT|DIGIT|WHOLE)[A-Z0-9_]*\.test\s*\(/.test(helperBody)) {
       return true;
+    }
+    // Recognize local regex alias variables assigned from a known strict-int regex name or strict-int literal
+    const aliasRe = /\b(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*([^;\n]+)/g;
+    let am: RegExpExecArray | null;
+    while ((am = aliasRe.exec(helperBody)) !== null) {
+      const aliasName = am[1]!;
+      const rhs = am[2] ?? '';
+      const referencesIntRegex =
+        intRegexNames.some((n) => new RegExp(`\\b${n}\\b`).test(rhs)) ||
+        /\b[A-Z0-9_]*(?:INT|DIGIT|WHOLE)[A-Z0-9_]*_RE(?:GEX)?\b/.test(rhs) ||
+        /\/\^[^/\n]*\\d\+[^/\n]*\$\//.test(rhs);
+      if (referencesIntRegex && new RegExp(`\\b${aliasName}\\.test\\s*\\(`).test(helperBody)) {
+        return true;
+      }
     }
   }
   return false;
@@ -1322,6 +1494,22 @@ export const fileParsingAndPrototypeChecks: ProdWeldRepoAuditor = {
           ) {
             continue;
           }
+          const scopeAliasMatch = /\b(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*([^;\n]+)/g;
+          let sam: RegExpExecArray | null;
+          let hasGuardedAlias = false;
+          while ((sam = scopeAliasMatch.exec(scope)) !== null) {
+            const aliasName = sam[1]!;
+            const rhs = sam[2] ?? '';
+            const refsIntRe =
+              moduleIntRegexNames.some((n) => new RegExp(`\\b${n}\\b`).test(rhs)) ||
+              /\b[A-Z0-9_]*(?:INT|DIGIT|WHOLE)[A-Z0-9_]*_RE(?:GEX)?\b/.test(rhs) ||
+              /\/\^[^/\n]*\\d\+[^/\n]*\$\//.test(rhs);
+            if (refsIntRe && new RegExp(`\\b${aliasName}\\.test\\s*\\(`).test(scope)) {
+              hasGuardedAlias = true;
+              break;
+            }
+          }
+          if (hasGuardedAlias) continue;
           const line = findLineNumber(raw, pm.index);
           findings.push({
             id: `${BUG_PREFIX_PARSEINT}-${normPath}-${line}`,

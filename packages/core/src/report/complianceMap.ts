@@ -452,7 +452,41 @@ export const COMPLIANCE_MAP: Record<string, ComplianceControl> = {
   'mobile-workspace-fold-starvation': { wcag: 'WCAG 2.2 AA 1.4.10 Reflow', launch: 'Launch / Mobile Workspace Usability' },
   'mobile-desktop-interaction-hint': { wcag: 'WCAG 2.2 AA 2.5.1 Pointer Gestures', launch: 'Launch / Mobile Touch UX' },
   'locale-toggle-header-desync': { wcag: 'WCAG 2.2 AA 3.1.1 Language of Page', launch: 'Launch / Internationalization Parity' },
-  'primary-cta-aborted-or-failed-post': { soc2: 'CC7.1 System Monitoring', launch: 'Launch / Primary CTA & API Reliability' }
+  'primary-cta-aborted-or-failed-post': { soc2: 'CC7.1 System Monitoring', launch: 'Launch / Primary CTA & API Reliability' },
+
+  // Tier S security upgrades (290 -> 295 bug classes)
+  'localhost-bridge-missing-origin-rejection': { owasp: 'A01:2021 Broken Access Control', soc2: 'CC6.6 Boundary Protection' },
+  'unpinned-action-in-exported-template': { owasp: 'A08:2021 Software & Data Integrity', soc2: 'CC8.1 Change Management' },
+  'upload-decompression-bomb-uncapped': { owasp: 'A04:2021 Insecure Design', soc2: 'CC7.1 System Monitoring', launch: 'Launch / Runtime Resilience' },
+  'archive-extract-path-escape': { owasp: 'A01:2021 Broken Access Control', soc2: 'CC6.6 Boundary Protection' },
+  'weak-crypto-key-or-tls-minimum': { owasp: 'A02:2021 Cryptographic Failures', soc2: 'CC6.1 Logical Access', gdpr: 'Art. 32 Security of Processing' },
+
+  // Approval Hub Tier 1 Slam Dunks (295 -> 299 bug classes)
+  'unvalidated-open-redirect': { owasp: 'A01:2021 Broken Access Control', soc2: 'CC6.6 Boundary Protection' },
+  'checkout-plan-idor': { owasp: 'A01:2021 Broken Access Control', soc2: 'CC6.1 Logical Access', pci: 'PCI Req 6.2 Payment Flow Integrity', pciScope: 'all' },
+  'api-response-secret-egress': { owasp: 'A02:2021 Cryptographic Failures', soc2: 'CC6.1 Logical Access', gdpr: 'Art. 32 Security of Processing' },
+  'unchecked-db-mutation-error': { soc2: 'CC7.1 System Monitoring', launch: 'Launch / Runtime Resilience' },
+
+  // Live Runtime & UX Hardening (299 -> 301 bug classes)
+  'live-rendered-placeholder-text': { launch: 'Launch / Live UI Data Integrity' },
+  'live-unexplained-disabled-button': { wcag: 'WCAG 2.2 AA 3.3.2 Labels or Instructions', launch: 'Launch / Interactive Control Clarity' },
+
+  // Option 1 Bridge Promotion Batch (301 -> 305 bug classes)
+  'unicode-confusable-safety-bypass': { owasp: 'A03:2021 Injection', soc2: 'CC6.6 Boundary Protection' },
+  'missing-validation': { owasp: 'A03:2021 Injection', soc2: 'CC6.6 Boundary Protection' },
+  'http-handler-sync-subprocess-block': { soc2: 'A1.2 Availability & Resilience', launch: 'Launch / Runtime Resilience' },
+  'unauthenticated-sibling-status-route': { owasp: 'A01:2021 Broken Access Control', soc2: 'CC6.1 Logical Access', gdpr: 'Art. 32 Security of Processing' },
+
+  // WeldBench 9-Gem Promotion Batch (305 -> 314 bug classes)
+  'symlink-junction-root-escape': { owasp: 'A01:2021 Broken Access Control', soc2: 'CC6.6 Boundary Protection' },
+  'prototype-pollution-and-instance-hijack': { owasp: 'A03:2021 Injection', soc2: 'CC6.6 Boundary Protection' },
+  'object-prototype-collision-bypass': { owasp: 'A04:2021 Insecure Design', soc2: 'CC6.6 Boundary Protection' },
+  'redos-quadratic-regex': { owasp: 'A05:2021 Security Misconfiguration', soc2: 'A1.2 Availability & Resilience', launch: 'Launch / Runtime Resilience' },
+  'exec-argv-eval-fork-loop': { owasp: 'A03:2021 Injection', soc2: 'A1.2 Availability & Resilience' },
+  'url-normalization-userinfo-drop-and-scheme-confusion': { owasp: 'A01:2021 Broken Access Control', soc2: 'CC6.6 Boundary Protection' },
+  'feature-flag-bypass': { owasp: 'A04:2021 Insecure Design', soc2: 'CC6.1 Logical Access' },
+  'stateful-global-regexp-lastindex': { soc2: 'CC7.1 System Monitoring', launch: 'Launch / Runtime Resilience' },
+  'ansi-control-char-injection': { owasp: 'A03:2021 Injection', soc2: 'CC6.6 Boundary Protection' }
 };
 
 export function getComplianceMapping(bugClass: string): ComplianceControl {

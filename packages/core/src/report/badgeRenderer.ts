@@ -242,6 +242,16 @@ export function checkBadgeEligibility(report: AuditReport): BadgeEligibilityResu
       report.telemetrySummary.scannedFiles <= 0 &&
       (report.telemetrySummary.routesProbed ?? 0) <= 0);
 
+  // A "Verified Clean" badge implies the shipped surface was exercised, not just the source tree.
+  // Withhold it when no live URL / static build was targeted, or when every live auditor skipped
+  // (e.g. browser automation unavailable) so a repo-only run cannot print a full-stack claim.
+  const liveResults = (report.results ?? []).filter((r) => r.scope === 'url');
+  const liveAuditorsExecuted = liveResults.filter(
+    (r) => (r.status === 'PASS' || r.status === 'FAIL') && r.checksEvaluated > 0
+  ).length;
+  const hasLiveTarget = Boolean(report.target.url || report.target.staticDir);
+  const liveSurfaceUnaudited = !hasLiveTarget || liveAuditorsExecuted === 0;
+
   const eligible =
     score >= VERIFIED_BADGE_MIN_SCORE &&
     status === 'PASS' &&
@@ -249,7 +259,8 @@ export function checkBadgeEligibility(report: AuditReport): BadgeEligibilityResu
     p1Count === 0 &&
     blockingChainCount === 0 &&
     !scopeBlocked &&
-    !unverifiedSurface;
+    !unverifiedSurface &&
+    !liveSurfaceUnaudited;
 
   if (eligible) {
     return { eligible: true, score, status };
@@ -259,6 +270,17 @@ export function checkBadgeEligibility(report: AuditReport): BadgeEligibilityResu
   if (unverifiedSurface) {
     reasons.push(
       'scan surface is empty or unverified (0 supported files/routes/checks evaluated; Verified Clean badge withheld)'
+    );
+  }
+  if (liveSurfaceUnaudited) {
+    const skipped = report.summary.auditorsSkipped;
+    const total = report.summary.auditorsRun;
+    reasons.push(
+      hasLiveTarget
+        ? liveResults.length === 0
+          ? `no live URL/static-build auditors executed with checksEvaluated > 0, so the shipped surface was not exercised (${skipped} of ${total} auditors skipped)`
+          : `all ${liveResults.length} live URL/static-build auditors skipped or evaluated 0 checks, so the shipped surface was not exercised (${skipped} of ${total} auditors skipped)`
+        : `no live URL or static build was audited (source-only run; ${skipped} of ${total} auditors skipped) — re-run check:release with --url <url> or --dir <build-dir>`
     );
   }
   if (scopeBlocked) {
@@ -292,7 +314,7 @@ export function checkBadgeEligibility(report: AuditReport): BadgeEligibilityResu
     eligible: false,
     score,
     status,
-    reason: `Verified Clean badge requires ${VERIFIED_BADGE_MIN_SCORE}-100/100 PASS with 0 P0, 0 P1, and Chain-Zero (0 active exploit chains) (actual: ${score}/100 ${status}, P0: ${p0Count}, P1: ${p1Count}, Chains: ${blockingChainCount} — ${reasons.join('; ')}).`
+    reason: `Verified Clean badge requires ${VERIFIED_BADGE_MIN_SCORE}-100/100 PASS with 0 P0, 0 P1, Chain-Zero (0 active exploit chains), and an audited live URL or static build (actual: ${score}/100 ${status}, P0: ${p0Count}, P1: ${p1Count}, Chains: ${blockingChainCount} — ${reasons.join('; ')}).`
   };
 }
 
@@ -411,7 +433,8 @@ export function renderVerifiedBadge(
     '',
     '## Issuance Threshold',
     '',
-    `The **Verified Clean by ProdWeld** badge is strictly issued only for audits scoring **${VERIFIED_BADGE_MIN_SCORE}-100/100 PASS** with **0 P0 blockers**, **0 P1 high-severity findings**, and **Chain-Zero (0 active exploit chains)**.`,
+    `The **Verified Clean by ProdWeld** badge is strictly issued only for audits scoring **${VERIFIED_BADGE_MIN_SCORE}-100/100 PASS** with **0 P0 blockers**, **0 P1 high-severity findings**, **Chain-Zero (0 active exploit chains)**, and an **audited live URL or static build** (source-only runs never receive it).`,
+    `This run: ${report.summary.auditorsRun - report.summary.auditorsSkipped} of ${report.summary.auditorsRun} auditors executed (${report.summary.auditorsSkipped} skipped as not applicable or not configured). See the scorecard for per-auditor skip reasons.`,
     'This badge reflects automated engineering pre-checks generated with ArcCore and WeldShield at the verified date above; it does not constitute formal legal or regulatory attestation.',
     ''
   ].join('\n');
